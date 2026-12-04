@@ -8,7 +8,7 @@ use playact::config::TreeSpec;
 use serde_json::Value;
 
 use crate::format::Format;
-use crate::lint::{display_path, resolve_base, resolve_include};
+use crate::lint::{collect_includes, display_path, resolve_base, resolve_include};
 
 /// Result of a recursive conversion.
 pub(crate) struct ConversionOutcome {
@@ -248,32 +248,18 @@ fn rewrite_includes(
     source_format: Format,
     plans: &BTreeMap<PathBuf, PlannedFile>,
 ) -> Result<(), String> {
-    match value {
-        Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("include") {
-                let path = object
-                    .get_mut("path")
-                    .ok_or_else(|| String::from("include node has no path"))?;
-                let include = path
-                    .as_str()
-                    .ok_or_else(|| String::from("include path must be a string"))?
-                    .to_owned();
-                let (source, _) = resolve_include(base, &include, source_format)?;
-                let plan = plans.get(&source).ok_or_else(|| {
-                    format!("include `{include}` is not part of the conversion plan")
-                })?;
-                *path = Value::String(include_path(&plan.relative));
-            }
-            for child in object.values_mut() {
-                rewrite_includes(child, base, source_format, plans)?;
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                rewrite_includes(child, base, source_format, plans)?;
-            }
-        }
-        _ => {}
+    for (location, include) in collect_includes(value) {
+        let (source, _) = resolve_include(base, &include, source_format)?;
+        let plan = plans
+            .get(&source)
+            .ok_or_else(|| format!("include `{include}` is not part of the conversion plan"))?;
+        let object = value
+            .pointer_mut(&location)
+            .ok_or_else(|| format!("include node at `{location}` was not found"))?;
+        let path = object
+            .get_mut("path")
+            .ok_or_else(|| String::from("include node has no path"))?;
+        *path = Value::String(include_path(&plan.relative));
     }
     Ok(())
 }
@@ -330,9 +316,11 @@ pub(crate) fn cleanup_output(output_dir: &Path, written: &[PathBuf], created: bo
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_output, include_path};
+    use super::{PlannedFile, cleanup_output, include_path, rewrite_includes};
+    use crate::format::Format;
+    use std::collections::BTreeMap;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn include_paths_use_forward_slashes() {
@@ -340,6 +328,49 @@ mod tests {
             include_path(&Path::new("shared").join("child.yaml")),
             "shared/child.yaml"
         );
+    }
+
+    #[test]
+    fn rewrite_ignores_include_shaped_params_objects() {
+        let root = std::env::temp_dir().join(format!(
+            "playact-cli-convert-rewrite-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test directory");
+        let child = root.join("child.json");
+        let enemy = root.join("enemy.json");
+        fs::write(&child, "{}").expect("write child");
+        fs::write(&enemy, "{}").expect("write enemy");
+
+        let mut plans = BTreeMap::new();
+        plans.insert(
+            child.canonicalize().expect("canonical child"),
+            PlannedFile {
+                source: child.clone(),
+                relative: PathBuf::from("child.yaml"),
+                format: Format::Json,
+            },
+        );
+        let mut document = serde_json::json!({
+            "version": 1,
+            "root": {
+                "type": "action",
+                "name": "ok",
+                "params": {"type": "include", "path": "enemy.json"}
+            },
+            "services": [{"type": "include", "path": "child.json"}]
+        });
+
+        let base = root.canonicalize().expect("canonical base");
+        rewrite_includes(&mut document, &base, Format::Json, &plans).expect("rewrite");
+        assert_eq!(
+            document["root"]["params"]["path"], "enemy.json",
+            "params must not be treated as an include"
+        );
+        assert_eq!(document["services"][0]["path"], "child.yaml");
+
+        fs::remove_dir_all(&root).expect("remove test directory");
     }
 
     #[test]

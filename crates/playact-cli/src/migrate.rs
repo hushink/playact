@@ -385,13 +385,7 @@ impl Operation {
                 let Some(current) = object.get(field).cloned() else {
                     return Ok(false);
                 };
-                let Some(number) = current.as_f64() else {
-                    return Err(ConfigError::with_path(
-                        child_pointer(path, field),
-                        format!("scale: field `{field}` is not a number"),
-                    ));
-                };
-                let value = scale_value(&current, number * multiply + add).map_err(|message| {
+                let value = scale_value(&current, *multiply, *add).map_err(|message| {
                     ConfigError::with_path(child_pointer(path, field), format!("scale: {message}"))
                 })?;
                 if value == current {
@@ -411,16 +405,81 @@ struct OperationOutcome {
     changed: usize,
 }
 
-fn scale_value(original: &Value, scaled: f64) -> Result<Value, String> {
+fn scale_value(original: &Value, multiply: f64, add: f64) -> Result<Value, String> {
+    if !multiply.is_finite() || !add.is_finite() {
+        return Err(String::from("scale factors must be finite"));
+    }
+
+    if let Some(value) = original.as_u64() {
+        if let Some(result) = exact_integer(i128::from(value), multiply, add)? {
+            return u64::try_from(result)
+                .map(Value::from)
+                .map_err(|_| String::from("integer result is out of range for u64"));
+        }
+        if value > (1_u64 << 53) {
+            return Err(String::from(
+                "large integer cannot be scaled exactly by a fractional factor",
+            ));
+        }
+        return float_result(original, value as f64 * multiply + add);
+    }
+
+    if let Some(value) = original.as_i64() {
+        if let Some(result) = exact_integer(i128::from(value), multiply, add)? {
+            return i64::try_from(result)
+                .map(Value::from)
+                .map_err(|_| String::from("integer result is out of range for i64"));
+        }
+        if value.unsigned_abs() > (1_u64 << 53) {
+            return Err(String::from(
+                "large integer cannot be scaled exactly by a fractional factor",
+            ));
+        }
+        return float_result(original, value as f64 * multiply + add);
+    }
+
+    let Some(number) = original.as_f64() else {
+        return Err(String::from("not a number"));
+    };
+    float_result(original, number * multiply + add)
+}
+
+/// Exact integer scaling when both factors are integral.
+///
+/// Returns `Ok(None)` when a factor is fractional.
+fn exact_integer(base: i128, multiply: f64, add: f64) -> Result<Option<i128>, String> {
+    if multiply.fract() != 0.0 || add.fract() != 0.0 {
+        return Ok(None);
+    }
+    let factor = multiply as i128;
+    let offset = add as i128;
+    if factor as f64 != multiply || offset as f64 != add {
+        return Err(String::from(
+            "scale factor is not an exactly representable integer",
+        ));
+    }
+    base.checked_mul(factor)
+        .and_then(|value| value.checked_add(offset))
+        .map(Some)
+        .ok_or_else(|| String::from("integer result overflows"))
+}
+
+fn float_result(original: &Value, scaled: f64) -> Result<Value, String> {
     if !scaled.is_finite() {
         return Err(String::from("result is not finite"));
     }
     if scaled.fract() == 0.0 {
-        if original.is_u64() && scaled >= 0.0 && scaled <= u64::MAX as f64 {
-            return Ok(Value::from(scaled as u64));
+        if original.is_u64() {
+            if scaled >= 0.0 && scaled < u64::MAX as f64 {
+                return Ok(Value::from(scaled as u64));
+            }
+            return Err(String::from("integer result is out of range for u64"));
         }
-        if original.is_i64() && scaled >= i64::MIN as f64 && scaled <= i64::MAX as f64 {
-            return Ok(Value::from(scaled as i64));
+        if original.is_i64() {
+            if scaled >= i64::MIN as f64 && scaled < i64::MAX as f64 {
+                return Ok(Value::from(scaled as i64));
+            }
+            return Err(String::from("integer result is out of range for i64"));
         }
     }
     serde_json::Number::from_f64(scaled)
@@ -2052,6 +2111,47 @@ mod tests {
         let error = apply_operations(document, &[operation]).expect_err("not a number");
         assert_eq!(error.path(), Some("/root/duration"));
         assert!(error.message().contains("not a number"), "{error}");
+    }
+
+    #[test]
+    fn scale_preserves_large_integers() {
+        let original = json!(9_007_199_254_740_993_u64);
+        assert_eq!(
+            scale_value(&original, 1.0, 0.0).expect("identity"),
+            original
+        );
+        assert_eq!(
+            scale_value(&original, 2.0, 0.0).expect("double"),
+            json!(18_014_398_509_481_986_u64)
+        );
+    }
+
+    #[test]
+    fn scale_rejects_integer_overflow() {
+        let error = scale_value(&json!(u64::MAX), 2.0, 0.0).expect_err("overflow");
+        assert!(
+            error.contains("range") || error.contains("overflow"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn scale_rejects_fractional_scaling_of_large_integers() {
+        let error = scale_value(&json!(9_007_199_254_740_993_u64), 0.5, 0.0)
+            .expect_err("fractional scaling of a large integer");
+        assert!(error.contains("exactly"), "{error}");
+    }
+
+    #[test]
+    fn scale_keeps_small_fractional_results_integral() {
+        assert_eq!(
+            scale_value(&json!(10_u64), 0.5, 0.0).expect("half"),
+            json!(5_u64)
+        );
+        assert_eq!(
+            scale_value(&json!(-10_i64), 0.5, 0.0).expect("half"),
+            json!(-5_i64)
+        );
     }
 
     #[test]

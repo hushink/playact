@@ -35,10 +35,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use playact::config::TreeSpec;
@@ -257,6 +258,12 @@ fn run_catalog(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             }
             _ => return Err(String::from("catalog accepts no positional arguments").into()),
         }
+    }
+
+    if let (Some(output), Some(schema_path)) = (output.as_deref(), schema_path.as_deref())
+        && same_existing_file(output, schema_path)
+    {
+        return Err(String::from("catalog output must differ from the schema path").into());
     }
 
     let schema = load_schema(schema_path.as_deref())?;
@@ -544,6 +551,11 @@ fn run_graph(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     if paths.len() != 1 {
         return Err(String::from("graph requires one INPUT path").into());
     }
+    if let Some(output) = output.as_deref()
+        && same_existing_file(&paths[0], output)
+    {
+        return Err(String::from("graph output must differ from the input configuration").into());
+    }
 
     let rendered = graph::render(&paths[0], include_base.as_deref(), graph_format)?;
     write_output(output.as_deref(), rendered.as_bytes())?;
@@ -622,7 +634,7 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
 
     let mut pending = Vec::new();
     for path in targets.values() {
-        match pending_write(path) {
+        match pending_write(path, &schema) {
             Ok(Some(item)) => pending.push(item),
             Ok(None) => {}
             Err(error) => {
@@ -671,7 +683,7 @@ fn add_target(targets: &mut BTreeMap<PathBuf, PathBuf>, path: &Path) {
     targets.entry(key).or_insert_with(|| path.to_path_buf());
 }
 
-fn pending_write(path: &Path) -> Result<Option<PendingWrite>, String> {
+fn pending_write(path: &Path, schema: &serde_json::Value) -> Result<Option<PendingWrite>, String> {
     let text =
         fs::read_to_string(path).map_err(|error| format!("read `{}`: {error}", path.display()))?;
     let format = format::Format::from_path(path)?;
@@ -679,6 +691,11 @@ fn pending_write(path: &Path) -> Result<Option<PendingWrite>, String> {
     let spec = format
         .parse_spec(&text)
         .map_err(|error| error.to_string())?;
+    spec.validate(&playact::config::ValidationLimits::default())
+        .map_err(|error| format!("validation: {error}"))?;
+    if let Some(issue) = lint::schema_issues(schema, &document).first() {
+        return Err(format!("schema at `{}`: {}", issue.path, issue.message));
+    }
     let formatted = format.format_config(&document, &spec)?;
     let original = text.into_bytes();
     if formatted == original {
@@ -695,17 +712,17 @@ fn pending_write(path: &Path) -> Result<Option<PendingWrite>, String> {
 pub(crate) fn apply_writes(pending: &[PendingWrite]) -> Result<(), String> {
     let mut written: Vec<&PendingWrite> = Vec::new();
     for item in pending {
-        if let Err(error) = fs::write(&item.path, &item.formatted) {
+        if let Err(error) = write_replacing(&item.path, &item.display, &item.formatted) {
             let mut rollback_errors = Vec::new();
-            if let Err(rollback) = fs::write(&item.path, &item.original) {
-                rollback_errors.push(format!("{}: {rollback}", item.display));
+            if let Err(rollback) = write_replacing(&item.path, &item.display, &item.original) {
+                rollback_errors.push(rollback);
             }
             for done in written.iter().rev() {
-                if let Err(rollback) = fs::write(&done.path, &done.original) {
-                    rollback_errors.push(format!("{}: {rollback}", done.display));
+                if let Err(rollback) = write_replacing(&done.path, &done.display, &done.original) {
+                    rollback_errors.push(rollback);
                 }
             }
-            let mut message = format!("write `{}`: {error}", item.display);
+            let mut message = error;
             if !rollback_errors.is_empty() {
                 message.push_str("; rollback failed for ");
                 message.push_str(&rollback_errors.join(", "));
@@ -715,6 +732,89 @@ pub(crate) fn apply_writes(pending: &[PendingWrite]) -> Result<(), String> {
         written.push(item);
     }
     Ok(())
+}
+
+/// Writes through a temporary file and an atomic rename for regular files.
+///
+/// Symlinks are resolved first, so the link itself is preserved. Special files
+/// (for example `/dev/stdout`) are written directly.
+fn write_replacing(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(metadata) = fs::metadata(path)
+        && !metadata.is_file()
+    {
+        return fs::write(path, bytes).map_err(|error| format!("write `{display}`: {error}"));
+    }
+    write_atomic(path, display, bytes)
+}
+
+fn write_atomic(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("write `{display}`: path has no file name"))?;
+
+    let mut last_error = None;
+    for _ in 0..8 {
+        let mut temp_name = OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(
+            ".playact-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = parent.join(temp_name);
+
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+                continue;
+            }
+            Err(error) => return Err(format!("write `{display}`: {error}")),
+        };
+
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("write `{display}`: {error}"));
+        }
+        drop(file);
+
+        if let Ok(metadata) = fs::metadata(&target) {
+            let _ = fs::set_permissions(&temp, metadata.permissions());
+        }
+
+        if let Err(error) = fs::rename(&temp, &target) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("write `{display}`: {error}"));
+        }
+
+        #[cfg(unix)]
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+
+        return Ok(());
+    }
+
+    Err(format!(
+        "write `{display}`: {}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| String::from("could not create a temporary file"))
+    ))
+}
+
+fn same_existing_file(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -805,7 +905,7 @@ fn run_check(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         if invalid_files.contains(&display) {
             continue;
         }
-        match pending_write(path) {
+        match pending_write(path, &schema) {
             Ok(None) => {}
             Ok(Some(_)) => formatting.push(FormatFinding {
                 file: display,
@@ -1563,7 +1663,9 @@ fn write_output(path: Option<&Path>, contents: &[u8]) -> Result<(), Box<dyn Erro
             if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(path, contents)?;
+            if let Err(error) = write_replacing(path, &path.display().to_string(), contents) {
+                return Err(Box::new(std::io::Error::other(error)));
+            }
         }
         None => {
             let mut stdout = std::io::stdout().lock();
@@ -1611,8 +1713,11 @@ fn write_schema_directory(directory: &Path) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingWrite, apply_writes};
+    use super::{
+        PendingWrite, apply_writes, load_schema, pending_write, same_existing_file, write_replacing,
+    };
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn apply_writes_restores_files_after_a_write_failure() {
@@ -1643,6 +1748,102 @@ mod tests {
         assert!(error.contains("write `blocked`"), "{error}");
         assert!(error.contains("rollback failed for"), "{error}");
         assert_eq!(fs::read(&first).expect("read restored file"), b"old");
+
+        fs::remove_dir_all(&root).expect("remove test directory");
+    }
+
+    #[test]
+    fn write_replacing_replaces_content_and_cleans_temp_files() {
+        let root =
+            std::env::temp_dir().join(format!("playact-cli-atomic-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test directory");
+        let path = root.join("config.json");
+        fs::write(&path, b"old").expect("write initial");
+
+        write_replacing(&path, "config.json", b"new").expect("atomic write");
+        assert_eq!(fs::read(&path).expect("read new"), b"new");
+        let leftovers = fs::read_dir(&root)
+            .expect("read directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".playact-"))
+            .count();
+        assert_eq!(leftovers, 0, "temporary files must be cleaned up");
+
+        fs::remove_dir_all(&root).expect("remove test directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_replacing_preserves_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("playact-cli-atomic-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test directory");
+        let target = root.join("target.json");
+        let link = root.join("link.json");
+        fs::write(&target, b"old").expect("write target");
+        symlink(&target, &link).expect("create symlink");
+
+        write_replacing(&link, "link.json", b"new").expect("atomic write through symlink");
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link metadata")
+                .file_type()
+                .is_symlink(),
+            "the symlink must be preserved"
+        );
+        assert_eq!(fs::read(&target).expect("read target"), b"new");
+
+        fs::remove_dir_all(&root).expect("remove test directory");
+    }
+
+    #[test]
+    fn pending_write_revalidates_limits_on_its_own_read() {
+        let root =
+            std::env::temp_dir().join(format!("playact-cli-pending-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test directory");
+        let path = root.join("wide.json");
+        let children = (0..10_001)
+            .map(|_| r#"{"type":"action","name":"ok"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            &path,
+            format!(r#"{{"version":1,"root":{{"type":"sequence","children":[{children}]}}}}"#),
+        )
+        .expect("write wide config");
+
+        let schema = load_schema(None).expect("schema");
+        let error = pending_write(&path, &schema)
+            .err()
+            .expect("node budget must be enforced");
+        assert!(
+            error.contains("limit") || error.contains("node count"),
+            "{error}"
+        );
+
+        fs::remove_dir_all(&root).expect("remove test directory");
+    }
+
+    #[test]
+    fn same_existing_file_resolves_aliases() {
+        let root =
+            std::env::temp_dir().join(format!("playact-cli-same-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test directory");
+        let file = root.join("a.json");
+        fs::write(&file, "a").expect("write file");
+        let other = root.join("b.json");
+        fs::write(&other, "b").expect("write other");
+
+        assert!(same_existing_file(&file, &file));
+        assert!(same_existing_file(&file, &root.join(".").join("a.json")));
+        assert!(!same_existing_file(&file, &other));
+        assert!(!same_existing_file(&file, Path::new("missing.json")));
 
         fs::remove_dir_all(&root).expect("remove test directory");
     }

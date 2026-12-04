@@ -417,7 +417,7 @@ pub(crate) fn validate_value(schema: &Value, document: &Value) -> Vec<LintIssue>
     issues
 }
 
-fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> {
+pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
     match document.get("root") {
