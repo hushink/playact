@@ -11,6 +11,10 @@ keywords = ["behavior-tree", "game-ai", "automation", "bt"]
 categories = ["game-development", "algorithms"]
 readme = "README.md"
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["std"]
 std = []

@@ -17,15 +17,15 @@ syn = { version = "3", features = ["full"] }
 proc-macro-crate = "3"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "gzip", "brotli", "deflate", "zstd"] }
 schemars = "1"
-jsonschema = { version = "0.63", default-features = false }
-similar = "2"
+jsonschema = { version = "0.64", default-features = false }
+similar = "3"
 tokio = { version = "1", features = ["rt", "sync"] }
 
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 authors = ["weilanzhuan@gmail.com"]
 license = "Apache-2.0"
 repository = "https://github.com/hushink/playact"
