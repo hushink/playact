@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/hushink/playact/compare/playact-v0.2.0...playact-v0.3.0) - 2026-12-04
+
+### Added
+
+- *(config)* bound untrusted builds and validate switch config
+- *(engine)* add tick budget and harden lifecycle semantics
+
+### Fixed
+
+- *(engine)* keep Context Send with the inline step budget
+- *(inspector, remote-config)* harden untrusted network input
+
+### Other
+
+- refine READMEs and add package landing pages
+- add onboarding guide and first_tree example
+- *(engine)* benchmark wide blackboard lookups
+
 ### Security
 
 - Bound every configuration build with `BuildLimits`: a shared node budget,
