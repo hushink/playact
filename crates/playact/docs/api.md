@@ -1,10 +1,11 @@
 ﻿# playact API guide
 
-Task-oriented API reference for `playact` 0.1.x. It covers the public types and
+Task-oriented API reference for `playact` 0.2.x. It covers the public types and
 methods you normally call, with runnable-shaped examples and the scenarios each
 API is designed for.
 
 - [README](../README.md) - project overview and feature flags.
+- [Onboarding guide](guide.md) - from a first tree to config, reload, and snapshots.
 - This guide - API usage, method tables, and scenario recipes.
 - [Configuration reference](config.md) - every configuration node, field, and default.
 - [docs.rs/playact](https://docs.rs/playact) - per-item rustdoc, including every field and error variant.
@@ -257,6 +258,7 @@ let status = tree.tick(&mut world, Time::from_millis(0, 16));
 | `reset()` | clear node state without calling `abort` |
 | `blackboard()` / `blackboard_mut()` | inspect or seed typed state |
 | `last_status()`, `is_running()` | inspect the previous frame |
+| `with_step_budget(n)`, `set_step_budget(n)`, `step_budget()` | bound loop steps per tick across the whole tree (`DEFAULT_STEP_BUDGET` by default) |
 | `with_service(node)`, `add_service(node)`, `services()`, `service_count()` | services that run before the root every tick |
 | `set_tracer(Option<Box<dyn Tracer + Send>>)`, `with_tracer(...)` | install observability |
 | `describe() -> TreeDescription`, `describe_services()` | structural snapshot for UI/tools |
@@ -357,14 +359,14 @@ state-preserving reloads. Duplicate IDs in one tree are rejected at `build()`.
 | `ReactiveSequence` | re-checks from the first child every tick; preempts and aborts the old Running child | gate conditions that must stay true |
 | `Selector` | memory selector: resumes the Running child | prioritized task queue |
 | `ReactiveSelector` | re-evaluates higher-priority branches every tick; aborts a preempted branch | interruptible combat/pickups |
-| `RandomSelector` | selects a child deterministically by seed, keeps it while Running | varied behavior without external RNG |
+| `RandomSelector` | shuffles once per activation, keeps a Running branch, and never retries a failed branch in that activation | varied behavior without external RNG |
 | `WeightedRandomSelector` | weighted choice; zero weight is never selected | loot/attack variety |
 | `UtilitySelector` | scores all branches each tick, picks the max; optional hysteresis | tactical choice by situation score |
 | `Parallel` | ticks every child in one frame; resolves via `success` / `failure` thresholds; aborts the rest on resolution | run animation + movement together |
 | `MemParallel` | accumulates terminal results across ticks | long-running parallel goals |
 | `Race` | first terminal child wins, others are aborted | "whichever finishes first" |
 | `IfThenElse` | picks a branch each tick; switching aborts the old Running branch | binary decisions with state |
-| `Switch` | picks a branch by a typed blackboard key; key change aborts the old branch | boss phases, quest stages |
+| `Switch` | picks a branch by a typed blackboard key; optional default branch for missing/unmatched values; key change aborts the old branch | boss phases, quest stages |
 
 `Threshold` values are `Threshold::All`, `Threshold::Any`, and
 `Threshold::AtLeast(NonZeroUsize)`.
@@ -438,7 +440,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 |---|---|---|
 | `Inverter` | swaps Success/Failure, passes Running | "not detected" conditions |
 | `AlwaysSucceed` / `AlwaysFail` | forces the terminal result | optional steps / forced failure probes |
-| `Repeat(n)` | runs the child `n` successful times; bounded per tick by `MAX_REPEAT_STEPS_PER_TICK` | combos, multi-hit attacks |
+| `Repeat(n)` | runs the child `n` successful times; bounded per tick by `MAX_REPEAT_STEPS_PER_TICK` and the tree-wide step budget | combos, multi-hit attacks |
 | `Retry(n)` | retries failures up to `n` attempts, one attempt per tick | flaky network/interaction steps |
 | `UntilSuccess` / `UntilFailure` | keeps the child Running until the target result | wait for an event to stop |
 | `Probability(chance, seed)` | deterministic random gate | miss chance, variation |
@@ -711,6 +713,10 @@ let json = snapshot.to_json();           // snapshot-serde; IDs become object ke
 let snapshot = NodeIdSnapshot::from_json(&json)?;
 ```
 
+Version, duplicate tree IDs, and (for strict restore) unknown snapshot IDs are
+checked before the tree is reset; a precheck failure leaves the tree untouched. A
+node that rejects its own state can still leave the tree partially restored.
+
 Use ID-keyed snapshots when node order may change. Custom stateful nodes must
 implement `save_own_state` / `load_own_state`; custom composites must also
 expose `children_mut()`.
@@ -855,7 +861,13 @@ server.poll_with_report(watcher.tree(), Some(&stats), watcher.diff_history(), re
 | `/diffs.json[?since=N]` | revision entries, optionally only newer than N (`diff-serde`) |
 | `/health` | `ok` |
 
-The server is a debug tool: no authentication, loopback only.
+The server is a debug tool. It checks the `Host` header against a
+loopback/bound-address allowlist (blocking DNS rebinding), requires `Host` for
+HTTP/1.1 while accepting HTTP/1.0 requests without it, rejects incomplete
+request heads, and supports an optional bearer token with `with_auth_token`
+(`Authorization: Bearer <token>` or `?token=<token>`). Responses set a
+restrictive CSP and related headers, and reads/writes have timeouts. There is
+no TLS; bind it to loopback only.
 
 ### Tree diffs and history
 
@@ -1203,6 +1215,12 @@ allowlists. `last_reload()` returns the same `ReloadReport` as hot reload;
 `last_restored()`, `last_restore_error()`, `last_revision()`, and
 `last_timestamp()` expose refresh metadata individually. Requests are
 synchronous on the calling thread.
+
+The default client accepts only `http`/`https`, enables `https_only` for `https`
+URLs, follows at most five same-host redirects, and never downgrades `https` to
+`http`. Body reads have a total deadline (`DEFAULT_BODY_TIMEOUT`, 30 s;
+`with_body_timeout` adjusts refreshes). `ResponseVerifier::verify_with_context`
+receives the final URL and status; `verify_not_modified` validates 304 responses.
 
 ## 14. Proc-macro DSL
 

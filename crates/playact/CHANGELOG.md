@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Bound every configuration build with `BuildLimits`: a shared node budget,
+  include count, and include depth across the root, services, and expanded
+  includes.
+- Validate each included specification against the build limits; cycles are
+  detected by canonical file identity when the resolver provides it.
+- Reject YAML aliases before deserialization to prevent alias-expansion
+  amplification.
+- Reject include files larger than `DEFAULT_INCLUDE_FILE_BYTES` (8 MiB).
+- Limit hot-reload configuration reads to `DEFAULT_MAX_CONFIG_BYTES` (8 MiB) and
+  validate every reload through the build limits.
+- Harden the inspector server: validate `Host` against a loopback/bound-address
+  allowlist, support an optional bearer token, add response write timeouts, and
+  send CSP, `X-Content-Type-Options`, and `X-Frame-Options` headers.
+- Harden remote configuration: accept only HTTP(S) URLs, enable `https_only` for
+  HTTPS, restrict redirects to the same host and reject HTTPS downgrades, add a
+  total body-read deadline, and let `ResponseVerifier` see the final URL/status
+  and 304 responses.
+- Add a tree-wide per-tick loop-step budget (`DEFAULT_STEP_BUDGET`), so nested
+  `Repeat` nodes cannot multiply their per-node iteration caps.
+- Pin GitHub Actions to commit SHAs, grant CI workflows read-only token
+  permissions, and add a `cargo-deny` policy for advisories, licenses, bans,
+  and sources. A `SECURITY.md` now documents private vulnerability reporting.
+- The inspector rejects incomplete request heads and requires a `Host` header
+  for HTTP/1.1, so padding cannot push the header past the read buffer and
+  bypass the host allowlist. HTTP/1.0 requests without `Host` remain accepted.
+
+### Added
+
+- A bilingual onboarding guide covering the tick model, interruption, config,
+  hot reload, remote config, snapshots, and migrations, plus a `first_tree`
+  example that runs in CI.
+- `BehaviorTree::with_step_budget` / `set_step_budget`, and
+  `Context::consume_step` / `steps_remaining` for custom loop nodes.
+- `Switch::try_new` for duplicate-key validation and `Switch::with_default` for
+  missing or unmatched keys.
+- Configuration `switch.default` and duplicate-value rejection
+  (`ConfigBuildErrorKind::DuplicateSwitchValue`).
+
+### Fixed
+
+- `SubtreeContract` aborts and resets a Running child when a required blackboard
+  key disappears.
+- Hot reload and remote refresh abort a Running old tree before replacing it when
+  applied through `tick` or the new world-aware reload/refresh methods.
+- `restore_by_id` / `restore_by_id_matching` precheck version, duplicate IDs, and
+  unknown IDs before resetting, so a precheck failure leaves the tree untouched.
+- `Repeat::load_state` rejects a saved `done` count greater than `times`.
+- `RandomSelector` no longer reshuffles or retries failed branches within one
+  activation; it continues with the remaining branches in the activation's
+  fixed order.
+- Binary snapshot state decoding rejects `Duration` values whose nanosecond
+  field is `1_000_000_000` or larger instead of silently normalizing them.
+
+### Changed
+
+- Cooldown and Throttle state is explicitly documented as per-activation;
+  preemption's `abort → reset` clears it.
+- docs.rs builds enable all features, so optional integrations such as config,
+  hot reload, remote config, and the inspector are documented.
+- Ticks no longer allocate for the loop-step budget: the owning `Context` keeps
+  it inline and service/scoped contexts borrow it. `Context` also skips node
+  `kind` lookups when no tracer is installed.
+- `WeightedRandomSelector` builds its activation order in place and maintains a
+  running weight total instead of allocating and re-summing per pick.
+
 ## [0.2.0](https://github.com/hushink/playact/compare/playact-v0.1.2...playact-v0.2.0) - 2026-11-23
 
 ### Added

@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` is a behavior-tree **engine library**, not a game framework. It knows only
@@ -31,7 +31,8 @@ Detailed API guide: **[crates/playact/README.md](crates/playact/README.md)**.
 - **Compile-time tree shape.** The typestate builder rejects invalid root and
   decorator child counts before the program runs.
 - **Predictable ticks.** No sleeping, no async runtime inside `tick`, no hidden
-  threads. Long work returns `Running` and resumes next frame.
+  threads. Long work returns `Running` and resumes next frame, and a shared
+  per-tick step budget bounds loop-heavy nodes such as `Repeat`.
 - **Interruptible.** Preempted `Running` subtrees receive `abort` for cleanup and
   then `reset`.
 - **Optional integrations.** Config formats, hot reload, remote config, Tokio
@@ -54,24 +55,24 @@ Detailed API guide: **[crates/playact/README.md](crates/playact/README.md)**.
 
 ```toml
 [dependencies]
-playact = "0.1"
+playact = "0.2"
 ```
 
 With optional integrations:
 
 ```toml
 [dependencies]
-playact = { version = "0.1", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
 ```
 
 For a `no_std` core:
 
 ```toml
 [dependencies]
-playact = { version = "0.1", default-features = false }
+playact = { version = "0.2", default-features = false }
 ```
 
-MSRV: **Rust 1.92** (edition 2024).
+MSRV: **Rust 1.95** (edition 2024).
 
 ## Quick start
 
@@ -113,8 +114,12 @@ fn main() -> Result<(), BuildError> {
 | Developer experience | `bt!` DSL, `BtNode` derive, two complete battle AI examples, benchmarks, deterministic stress tests |
 
 Detailed semantics, caveats, and API examples live in the
-[crate README](crates/playact/README.md). For method-level usage, tables, and
-scenario recipes, see the [API guide](crates/playact/docs/api.md)
+[crate README](crates/playact/README.md). New to the engine? Start with the
+[onboarding guide](crates/playact/docs/guide.md)
+([中文](crates/playact/docs/guide.zh-CN.md)); it goes from the first tree to
+configuration, hot reload, remote config, snapshots, and migrations. For
+method-level usage, tables, and scenario recipes, see the
+[API guide](crates/playact/docs/api.md)
 ([中文](crates/playact/docs/api.zh-CN.md)). For every configuration node and its
 fields, see the [configuration reference](crates/playact/docs/config.md)
 ([中文](crates/playact/docs/config.zh-CN.md)).
@@ -122,6 +127,7 @@ fields, see the [configuration reference](crates/playact/docs/config.md)
 ## Examples
 
 ```text
+cargo run -p playact --example first_tree
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -133,6 +139,8 @@ cargo run -p playact --example config_migration --features config
 cargo run -p playact --example config_lint --features config,schema,toml,yaml,ron -- crates/playact/examples/battle_ai.json
 ```
 
+- `first_tree`: the smallest complete tree from the onboarding guide: a
+  ReactiveSelector that heals, attacks, then idles.
 - `battle_ai`: deterministic 1D duel between a player and three goblins. Demonstrates
   ReactiveSelector interrupts, Cooldown, Timeout, Inverter, Tracer, abort cleanup,
   and CommandBuffer/Executor separation.
@@ -219,8 +227,10 @@ Mermaid (default) or DOT; missing or invalid includes appear as error nodes.
 `fmt` validates each input and rewrites it in canonical form; included files are
 validated but not rewritten unless passed explicitly or `--recursive` is set,
 which formats the entire include graph. Every target is validated and formatted
-in memory before the first write, and a write failure restores files already
-written. `fmt --check` writes nothing and exits nonzero when files would change.
+in memory, and the bytes that are written are revalidated before formatting;
+regular files are replaced through a same-directory temporary file and an atomic
+rename, and a write failure restores files already written. `fmt --check` writes
+nothing and exits nonzero when files would change.
 `check` combines include-aware validation with a non-writing formatting check:
 every lint-valid root and included file must already be canonical. It exits
 nonzero on lint errors, formatting errors, or files that would change; `--json`
@@ -228,8 +238,10 @@ reports root lint findings plus per-file formatting status. `migrate` applies a
 versioned declarative manifest of field renames, value mappings, removals,
 defaults, and numeric scaling to each configuration and its include graph,
 validates the migrated result, then writes changed files in place or stages the
-complete graph with `--output DIR`. `--check` reports changes without writing,
-`--diff` prints field-level changes, `--patch` prints unified diffs, and `--json`
+complete graph with `--output DIR`. Integer scaling uses exact arithmetic for
+integral factors; out-of-range results and fractional scaling of integers above
+2^53 are rejected instead of being rounded. `--check` reports changes without
+writing, `--diff` prints field-level changes, `--patch` prints unified diffs, and `--json`
 reports per-root results including changes, per-operation `matched`/`changed`
 counts, relative source manifest paths, and per-file `file_operations` counters.
 `--strict` fails before writing when an executed operation matches no objects or
@@ -297,11 +309,13 @@ snapshot, async adapter, public-API integration tests, doctests, compile-fail ch
 and deterministic randomized stress tests. Benchmarks are dependency-free and cover
 tick paths, blackboard access, construction, and `describe`. A zero-dependency
 test also verifies that local Markdown links in the README and `docs/` resolve.
-CI runs stable and MSRV 1.92 on Linux and Windows, an embedded `no_std` check,
+CI runs stable and MSRV 1.95 on Linux and Windows, an embedded `no_std` check,
 and warning-free builds for individual feature combinations.
 
 ## Documentation
 
+- [Onboarding guide](crates/playact/docs/guide.md)
 - [English API guide](crates/playact/README.md)
 - [Chinese API guide](crates/playact/README.zh-CN.md)
 - [API reference on docs.rs](https://docs.rs/playact)
+- [Security policy](SECURITY.md)

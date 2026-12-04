@@ -2,8 +2,9 @@
 
 Reference for the optional `config` feature: `TreeSpec`, every `SpecNode` type,
 its fields and defaults, the matching `NodeRegistry` registration, and include,
-version migration, validation, and schema behavior. For task-oriented usage see
-the [API guide](api.md); for the big picture see the [README](../README.md).
+version migration, validation, and schema behavior. For a task-oriented
+walkthrough see the [guide](guide.md); for method-level usage see the
+[API guide](api.md); for the big picture see the [README](../README.md).
 
 - JSON, TOML, YAML, and RON use the same structure; examples below are JSON.
 - Unknown fields are rejected. Errors carry paths such as `root.children[0]`.
@@ -41,8 +42,10 @@ recorded for tracing but does not replace the root status.
 | `TreeSpec::from_toml_str` | `toml` | TOML |
 | `TreeSpec::from_yaml_str` | `yaml` | YAML |
 | `TreeSpec::from_ron_str` | `ron` | RON |
-| `spec.build(&registry)` | `config` | build without includes |
-| `spec.build_with_resolver(&registry, &resolver)` | `config` | build with `include` |
+| `spec.build(&registry)` | `config` | build without includes, using default `BuildLimits` |
+| `spec.build_with_limits(&registry, limits)` | `config` | build without includes, with explicit limits |
+| `spec.build_with_resolver(&registry, &resolver)` | `config` | build with `include`, using default `BuildLimits` |
+| `spec.build_with_resolver_and_limits(&registry, &resolver, limits)` | `config` | build with `include`, with explicit limits |
 | `spec.validate(&limits)` | `config` | version/depth/node-count check without building |
 | `TreeSpec::json_schema()` | `schema` | JSON Schema for editors |
 
@@ -61,6 +64,18 @@ let mut tree = spec.build(&registry)?;
 
 `ValidationLimits` defaults to `max_depth: 64` and `max_nodes: 10_000`; includes
 count as one node and are not expanded by `validate`.
+
+`build` and `build_with_resolver` also apply `BuildLimits::default()`:
+`max_depth: 64` per specification, `max_nodes: 10_000` across the root,
+services, and every expanded include, `max_includes: 256`, and
+`max_include_depth: 32`. This bounds include expansion; a configuration that
+would exceed a budget fails with `ConfigBuildErrorKind::LimitExceeded`.
+
+YAML aliases (`*name`) are rejected before deserialization. `serde_yaml_ng`
+expands aliases while parsing and its repetition limit does not bound the size
+of the resulting tree, so a small YAML document could otherwise materialize an
+unbounded configuration. Use `include` for reuse, or quote values that start
+with `*`.
 
 ## Version migration
 
@@ -300,7 +315,7 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `parallel` | - | `name`, `success` (`all`), `failure` (`any`), `children` (`[]`) | single-tick threshold aggregation |
 | `mem_parallel` | - | `name`, `success` (`all`), `failure` (`any`), `children` (`[]`) | accumulates terminal states across ticks |
 | `race` | - | `name`, `children` (`[]`) | first terminal child wins |
-| `switch` | `key` | `name`, `values` (`[]`), `children` (`[]`) | branch by a registered typed key |
+| `switch` | `key` | `name`, `values` (`[]`), `children` (`[]`), `default` (`null`) | branch by a registered typed key |
 | `utility_selector` | - | `name`, `hysteresis` (`0.0`), `branches` (`[]`) | scores branches every tick |
 | `if_then_else` | `condition`, `then`, `else` | `name`, `params` (`null`) | predicate-selected branch |
 
@@ -313,7 +328,10 @@ Thresholds:
 ```
 
 `switch` pairs `values[i]` with `children[i]`; both arrays must have the same
-length. `utility_selector` branches use:
+length and branch values must be unique (a duplicate is a build error).
+`default` optionally supplies the branch used when the key is missing or its
+value matches no branch; without it those cases return Failure.
+`utility_selector` branches use:
 
 ```json
 {"score": "heal_urgency", "params": {"threshold": 0.3}, "child": {...}}
@@ -329,7 +347,7 @@ Compact examples:
 {"type": "parallel", "success": "all", "failure": "any", "children": [{"type": "action", "name": "step"}]}
 {"type": "mem_parallel", "success": {"at_least": 1}, "children": [{"type": "action", "name": "step"}]}
 {"type": "race", "children": [{"type": "action", "name": "step"}]}
-{"type": "switch", "key": "combat.phase", "values": [1, 2], "children": [{"type": "action", "name": "step"}, {"type": "action", "name": "step"}]}
+{"type": "switch", "key": "combat.phase", "values": [1, 2], "children": [{"type": "action", "name": "step"}, {"type": "action", "name": "step"}], "default": {"type": "action", "name": "step"}}
 {"type": "utility_selector", "hysteresis": 0.2, "branches": [{"score": "idle_value", "child": {"type": "action", "name": "step"}}]}
 {"type": "if_then_else", "condition": "low_hp", "params": {"ratio": 0.3}, "then": {"type": "action", "name": "heal"}, "else": {"type": "action", "name": "fight"}}
 ```
@@ -462,9 +480,16 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
   extension: `.json` always, and `.toml` / `.yaml` / `.yml` / `.ron` when the
   corresponding feature is enabled. Includes without a supported extension are
   rejected. Use `json` / `toml` / `yaml` / `ron` to force one parser.
-- `FsIncludeResolver` confines paths to its base directory and rejects `..`,
-  absolute paths, and symlink escapes.
-- Cycles and nesting deeper than `MAX_INCLUDE_DEPTH` (32) are rejected.
+- `FsIncludeResolver` confines canonical paths to its base directory: symlink
+  escapes and absolute paths outside the base are rejected. Lexical `..` and
+  absolute paths that stay inside the base are accepted.
+- Include files larger than `DEFAULT_INCLUDE_FILE_BYTES` (8 MiB) are rejected;
+  use `FsIncludeResolver::with_max_file_bytes` to change the limit.
+- Cycles are detected by canonical file identity when the resolver implements
+  `identity()` (`FsIncludeResolver` does), and by raw path otherwise. Nesting
+  deeper than `BuildLimits::max_include_depth` (default 32) is rejected.
+- Node and include counts are shared across the whole include graph; see
+  `BuildLimits`.
 - `include` without `build_with_resolver` is a build error.
 - The watcher polls resolved include files for hot reload; custom resolvers can
   implement `watched_paths()` / `reset_watched_paths()`.
@@ -474,7 +499,8 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 - Parse errors are `ConfigError` with an optional path.
 - Build errors are `ConfigBuildError` with a path and a typed
   `ConfigBuildErrorKind` such as `UnknownAction`, `UnknownSwitchKey`,
-  `UnknownSubtreeTemplate`, `InvalidParams`, or `DuplicateNodeId`.
+  `UnknownSubtreeTemplate`, `InvalidParams`, `DuplicateNodeId`, or
+  `DuplicateSwitchValue`.
 - `TreeSpec::json_schema()` (feature `schema`) returns a JSON Schema for editor
   completion and external validation.
 - `NodeRegistry::json_schema()` (feature `schema`) returns the same schema with

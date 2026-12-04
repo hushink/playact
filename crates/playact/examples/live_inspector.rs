@@ -15,7 +15,9 @@
 //! - `/health`: readiness probe
 //!
 //! Set `PLAYACT_INSPECTOR_ADDR` to change the bind address. The server is for
-//! local debugging only: it has no authentication and exposes tree metadata.
+//! local debugging only: it checks the `Host` header against a
+//! loopback/bound-address allowlist and exposes tree metadata. Call
+//! `with_auth_token` when other local processes should not read it.
 
 use std::io;
 use std::time::Duration;

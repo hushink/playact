@@ -1,0 +1,529 @@
+# playact guide: from your first tree to a configurable AI
+
+This is the narrative companion to the [API guide](api.md) and the
+[configuration reference](config.md). It walks through the decisions you make
+when adding `playact` to a game or automation tool: the tick model, state,
+interruption, observability, configuration, persistence, and migrations.
+
+The complete programs behind the snippets are in
+[`examples/`](../examples); every example runs with `cargo run -p playact
+--example <name>` and the matching feature flags.
+
+## 1. Install
+
+```toml
+[dependencies]
+playact = "0.2"
+```
+
+Enable only the integrations you need:
+
+```toml
+[dependencies]
+playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+```
+
+The default build uses `std` and has no third-party dependencies. Disable
+default features for a `no_std + alloc` core:
+
+```toml
+[dependencies]
+playact = { version = "0.2", default-features = false }
+```
+
+MSRV is **Rust 1.95** (edition 2024). The full feature list and the modules each
+feature gates are in the [crate README](../README.md#feature-flags).
+
+## 2. The tick model
+
+Five concepts cover almost everything:
+
+| Concept | Role |
+|---|---|
+| `Status` | `Success`, `Failure`, or `Running`: the only control-flow protocol |
+| `Node<W>` | One behavior; implements `tick(&mut Context<W>) -> Status` |
+| `Context<W>` | The current world, blackboard, time, tracer, and step budget |
+| `World` (`W`) | Your application state, supplied by you and never owned by the tree |
+| `Blackboard` | Per-tree typed slots for targets, caches, and commands |
+
+A driver calls `tree.tick(&mut world, time)` once per logic frame. The tick must
+not sleep, block, or start a hidden thread:
+
+- Do one bounded step of work and return `Success` or `Failure`; or
+- return `Running` when the work will continue on a later tick.
+
+`Running` also means "this subtree can be interrupted". The engine may call
+`abort` and then `reset` on it when a higher-priority branch preempts it.
+
+## 3. Your first tree
+
+The full program is [`examples/first_tree.rs`](../examples/first_tree.rs):
+
+```rust
+use playact::prelude::*;
+
+struct World {
+    hp: i32,
+    enemy_hp: i32,
+    potions: u8,
+    attacks: u32,
+}
+
+fn main() -> Result<(), BuildError> {
+    let mut tree = BehaviorTreeBuilder::<World>::new("first_tree")
+        .reactive_selector(|b| {
+            b.sequence(|b| {
+                b.condition("low_hp", |ctx: &Context<'_, World>| {
+                    let world = ctx.world_ref();
+                    world.hp < 35 && world.potions > 0
+                })
+                .action("drink_potion", |ctx| {
+                    let world = ctx.world();
+                    world.potions -= 1;
+                    world.hp = (world.hp + 25).min(100);
+                    Status::Success
+                })
+            })
+            .sequence(|b| {
+                b.condition("enemy_alive", |ctx: &Context<'_, World>| {
+                    ctx.world_ref().enemy_hp > 0
+                })
+                .action("attack", |ctx| {
+                    let world = ctx.world();
+                    world.enemy_hp = (world.enemy_hp - 20).max(0);
+                    world.attacks += 1;
+                    Status::Success
+                })
+            })
+            .action("idle", |ctx| {
+                ctx.world().hp = (ctx.world().hp + 2).min(100);
+                Status::Success
+            })
+        })
+        .build()?;
+
+    let mut world = World { hp: 30, enemy_hp: 60, potions: 1, attacks: 0 };
+    for frame in 0..10 {
+        let status = tree.tick(&mut world, Time::from_millis(frame * 100, 100));
+        println!("{frame}: {status:?}");
+    }
+    assert_eq!(world.enemy_hp, 0);
+    Ok(())
+}
+```
+
+Why a `ReactiveSelector`? It re-evaluates its children from the top every tick.
+That is how emergency healing interrupts an attack in progress. The inner
+`Sequence` nodes give each priority a condition followed by an action:
+
+- **Sequence** is memory-based: it stays on a `Running` child and never re-runs
+  steps that already succeeded.
+- **Selector** is memory-based: it tries the next child on `Failure` and stays on
+  a `Running` child.
+- **ReactiveSequence / ReactiveSelector** re-check higher priorities every tick
+  and preempt a `Running` branch when a higher-priority branch becomes eligible.
+
+Empty composites are valid but usually a configuration mistake: an empty
+`Sequence` returns `Success`, an empty `Selector` returns `Failure`, and an empty
+`Parallel` returns `Success`.
+
+## 4. Running, interruption, and cleanup
+
+The engine distinguishes abandoning a subtree from resetting it:
+
+- `abort(ctx)` releases external resources: subscriptions, held channels, open
+  menus, command-buffer entries.
+- `reset()` clears internal progress so the node can run again from the start.
+
+When a `Running` branch is preempted, built-in composites call
+`Context::abort_child`, which emits an `Abort` trace event, calls `abort`, and
+then calls `reset`. `BehaviorTree::abort(&mut world, time)` does the same for a
+whole Running tree and its services; a terminal tree is only reset, because
+nothing can be Running.
+
+A custom leaf can hook both steps:
+
+```rust
+let channel = Action::new("wait_for_buyer", |_| Status::Running)
+    .with_abort(|_| {
+        // close the trade window, release the escrow, ...
+    })
+    .with_reset(|| {
+        // clear counters so the next activation starts cleanly
+    });
+```
+
+A few rules follow from this design:
+
+1. Return `Running` only when the node can resume, and make interruption safe.
+2. Do not perform a side effect twice just because a node was re-ticked.
+3. Keep application-lifetime state in the world; keep per-tree working state in
+   the blackboard or node fields.
+4. If a decorator's state must survive preemption, persist it outside the node
+   (for example in a blackboard slot). `Cooldown`, `Throttle`, and `Limiter` are
+   per-activation by design.
+
+### Step budgets
+
+A single tick must not run unbounded loops. `Repeat` is capped at
+`MAX_REPEAT_STEPS_PER_TICK`, and the whole tree shares a tick-wide step budget:
+
+```rust
+let mut tree = BehaviorTree::new(root).with_step_budget(4_096);
+```
+
+`Repeat` consumes one step per iteration and returns `Running` when the budget
+is exhausted, so the rest of the work resumes next frame. Custom loop nodes
+should call `ctx.consume_step()` before each iteration and return `Running` when
+it returns `false`. The default budget is `DEFAULT_STEP_BUDGET` (65,536).
+
+## 5. World and blackboard
+
+Both store data, but they have different lifetimes and ownership:
+
+- **World**: your game state, owned by the driver and passed as `&mut W` to every
+  tick. The tree never stores it.
+- **Blackboard**: per-tree typed slots that persist across ticks. Use it for
+  targets, cooldowns, cached queries, and command buffers.
+
+Declare keys once and let the compiler enforce the value type:
+
+```rust
+use playact::prelude::*;
+
+static TARGET: Key<u32> = Key::new("combat.target");
+static COMMANDS: Key<CommandBuffer<Command>> = Key::new("combat.commands");
+
+fn remember_target(ctx: &mut Context<'_, World>, target: u32) {
+    ctx.blackboard().set(&TARGET, target);
+}
+
+fn push_command(ctx: &mut Context<'_, World>, command: Command) {
+    ctx.blackboard()
+        .get_or_insert_with(&COMMANDS, CommandBuffer::new)
+        .push(command);
+}
+```
+
+`Key` is `Copy`, `Send`, and `'static`; there is no runtime string-keyed lookup.
+Two keys with the same name and type share a slot. Wrap names with the `key!`
+macro to namespace them by module:
+
+```rust
+static TARGET: Key<u32> = playact::key!("target");
+```
+
+For state shared by several trees or threads, use `SharedBlackboard` with
+`tick_with_blackboard`; each tree keeps its own node state.
+
+## 6. Time and stateful nodes
+
+`Time` is supplied by the driver; the engine never reads the clock. `Wait` and
+`WaitUntil` compare the provided time, which makes tests and replays
+deterministic:
+
+```rust
+tree.tick(&mut world, Time::from_millis(1_000, 16));
+```
+
+Useful stateful decorators:
+
+- `Cooldown`: after a success, blocks the child for a duration.
+- `Throttle`: limits terminal results to a quota per time window.
+- `Limiter`: caps terminal results per activation.
+- `Repeat`: runs the child a fixed number of successful times.
+- `Timeout`: fails a Running child after a duration and aborts it.
+
+`Cooldown`, `Throttle`, and `Limiter` state is per activation; preemption's
+`abort → reset` clears it. Store the timestamp or quota in a blackboard slot if
+it must survive a branch switch. All of these nodes implement `Node::save_state`,
+so their progress is included in snapshots.
+
+## 7. Debugging and observability
+
+`Tracer` receives structured `Enter`, `Exit`, `Abort`, and `Error` events. The
+built-in `StatsTracer` aggregates per-node ticks, errors, and aborts and can
+render Prometheus text or a status tree:
+
+```rust
+use playact::prelude::*;
+
+let stats = StatsTracer::new();
+tree.set_tracer(Some(Box::new(stats.clone())));
+tree.tick(&mut world, Time::ZERO);
+
+println!("{}", stats.render_prometheus());
+println!("{}", stats.render_tree(&tree));
+```
+
+`tree.describe()` returns a structural `TreeDescription` with ASCII, Graphviz
+DOT, and Mermaid renderings. For a live view, the optional `inspector` feature
+serves `/`, `/metrics`, `/tree`, `/status.json`, health, and diff endpoints:
+
+```rust
+let mut server = InspectorServer::bind("127.0.0.1:7878")?
+    .with_allowed_hosts(["localhost"])
+    .with_auth_token("dev-token");
+server.poll(&tree, Some(&stats))?;
+```
+
+See [`examples/live_inspector.rs`](../examples/live_inspector.rs) for a complete
+loop. The inspector has no TLS, validates `Host`, requires `Host` for HTTP/1.1,
+and should be bound to loopback and used only in debug builds. Set a token when
+other local users can reach the port.
+
+## 8. Configuration-driven trees
+
+The `config` feature turns a serialized `TreeSpec` into a `BehaviorTree` through
+a `NodeRegistry`. Register only the leaves your application supports; unknown
+names become typed build errors with a configuration path.
+
+### 8.1 Registry and typed parameters
+
+```rust
+use playact::config::NodeRegistry;
+use playact::prelude::*;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct AttackParams {
+    damage: i32,
+}
+
+let mut registry = NodeRegistry::<World>::new();
+registry.action::<AttackParams>("attack", |params| {
+    let damage = params.damage;
+    move |ctx: &mut Context<'_, World>| {
+        ctx.world().enemy_hp -= damage;
+        Status::Success
+    }
+})?;
+```
+
+Register conditions, fallible actions, async actions, predicates, switch keys,
+set-value keys, event keys, utility scores, custom factories, and subtree
+templates the same way. `NodeRegistry::json_schema()` injects the registered
+names and derived parameter schemas so editors can autocomplete real
+configurations.
+
+### 8.2 Specs, includes, and limits
+
+```rust
+use playact::config::{BuildLimits, FsIncludeResolver, TreeSpec};
+
+let spec = TreeSpec::from_json_str(config_text)?;
+let resolver = FsIncludeResolver::json("config/")?;
+let tree = spec.build_with_resolver_and_limits(
+    &registry,
+    &resolver,
+    BuildLimits::default(),
+)?;
+```
+
+- `TreeSpec::from_toml_str`, `from_yaml_str`, and `from_ron_str` are available
+  behind their features.
+- Includes resolve relative to the resolver's base and cannot escape it.
+- Cycles are detected by canonical file identity.
+- `BuildLimits` bounds total nodes, include count, include depth, and structural
+  depth. The defaults are deliberately finite; lower them further for untrusted
+  configuration.
+- YAML aliases are rejected before deserialization to prevent alias bombs.
+
+For an untrusted document, validate before building and cap the input size:
+
+```rust
+use playact::config::ValidationLimits;
+
+spec.validate(&ValidationLimits::default())?;
+spec.build_with_limits(&registry, BuildLimits::default())?;
+```
+
+### 8.3 Hot reload
+
+```rust
+use std::time::Duration;
+use playact::config::{FsIncludeResolver, NodeRegistry};
+use playact::hot_reload::TreeWatcher;
+
+let resolver = FsIncludeResolver::json("config/")?;
+let mut watcher = TreeWatcher::<World>::json_with_resolver(
+    "config/root.json",
+    registry,
+    resolver,
+)?
+.with_debounce(Duration::from_millis(100))
+.with_state_preservation(true);
+
+loop {
+    // Applies a reloaded tree and aborts the old Running tree if needed.
+    let status = watcher.tick(&mut world, time)?;
+    // ... use status ...
+}
+```
+
+- `poll()` only reports whether a reload was applied; it does not abort a
+  Running old tree. Prefer `tick` or `reload_now_with_world` in a live loop.
+- `with_state_preservation(true)` restores state by stable `NodeId`; IDs that
+  disappear or change shape are left in their reset state and reported through
+  the reload report.
+- The blackboard is moved to the new tree; the world is untouched.
+- Include files are watched and rebuilt through the same build limits.
+
+[`examples/reload_audit.rs`](../examples/reload_audit.rs) walks through nested
+includes, diffs, and a state-preserving reload.
+
+### 8.4 Remote configuration
+
+```rust
+use playact::remote_config::RemoteTreeLoader;
+
+let mut loader = RemoteTreeLoader::<World>::json(
+    "https://config.example.com/ai.json",
+    registry,
+)?
+.with_refresh_interval(std::time::Duration::from_secs(30))
+.with_state_preservation(true);
+
+loader.tick(&mut world, time)?;
+```
+
+The loader validates HTTP(S) URLs, restricts redirects to the same host, applies
+a body-read deadline, and limits response size. Use `ResponseVerifier` to check
+content hashes or signatures before applying a payload. `refresh_now_with_world`
+applies a refresh immediately and aborts a Running old tree; plain `refresh_now`
+does not.
+
+### 8.5 The CLI
+
+The workspace ships `playact-cli` for configuration work:
+
+```text
+cargo run -p playact-cli -- lint --schema schema.json config/*.toml
+cargo run -p playact-cli -- convert --recursive --format yaml config/root.json dist/config
+cargo run -p playact-cli -- fmt config/*.toml
+cargo run -p playact-cli -- check --schema schema.json config/root.json
+cargo run -p playact-cli -- diff config/old.json config/new.json
+cargo run -p playact-cli -- migrate --manifest migrations.json config/root.json
+```
+
+`lint` accepts JSON, TOML, YAML, and RON and follows includes; `convert`, `fmt`,
+and `migrate` validate before writing and replace files atomically. Every
+configuration node and field is documented in the
+[configuration reference](config.md).
+
+## 9. Snapshots and persistence
+
+A snapshot captures node-internal state, not the world, blackboard values, or
+closure captures. Two forms are available:
+
+- `snapshot_by_id()` / `restore_by_id()` use stable `NodeId`s and tolerate child
+  reordering. Prefer this form for configuration-driven trees.
+- `snapshot()` / `restore()` use the structural shape, including service count.
+  Use it only when the tree structure is guaranteed unchanged.
+
+```rust
+use playact::prelude::*;
+
+let snapshot = tree.snapshot_by_id()?;
+let json = snapshot.to_json();
+
+// Later, after rebuilding the same tree:
+let snapshot = NodeIdSnapshot::from_json(&json)?;
+restored.restore_by_id(&snapshot)?;
+```
+
+Assign IDs in the builder with `.id("...")` or in configuration with the
+`identified` node; only nodes with IDs participate in ID-keyed snapshots.
+
+For typed blackboard persistence, use the `blackboard-serde` feature:
+
+```rust
+let mut codec = BlackboardCodec::new();
+codec.register(&SCORE)?;
+let bytes = codec.encode(tree.blackboard())?;
+// ...
+codec.decode(restored.blackboard_mut(), &bytes)?;
+```
+
+Restore prechecks reject unsupported versions, duplicate tree IDs, unknown IDs
+(for `restore_by_id`), and shape mismatches before resetting the tree. A node
+that rejects its own state can still leave a partially restored tree, so treat
+snapshots as untrusted input and validate them at the process boundary.
+[`examples/save_game.rs`](../examples/save_game.rs) demonstrates a full save and
+resume, including the assertion that a completed step is not re-run.
+
+## 10. Migrations
+
+### 10.1 Configuration schema versions
+
+`TreeSpec` carries a `version`. Define migrations for older documents and use
+the migrator before parsing; included files are migrated independently:
+
+```rust
+use playact::config::{ConfigError, ConfigMigrator, FsIncludeResolver};
+use serde_json::Value;
+
+let migrator = ConfigMigrator::new()
+    .with_migration(0, |mut document: Value| {
+        let object = document
+            .as_object_mut()
+            .ok_or_else(|| ConfigError::new("legacy document must be an object"))?;
+        let tree = object
+            .remove("tree")
+            .ok_or_else(|| ConfigError::with_path("tree", "missing tree"))?;
+        object.insert(String::from("root"), tree);
+        Ok(document)
+    })?;
+
+let spec = migrator.parse_json_str(text)?;
+let resolver = FsIncludeResolver::auto_with_migrator("config/", migrator)?;
+let tree = spec.build_with_resolver(&registry, &resolver)?;
+```
+
+See [`examples/config_migration.rs`](../examples/config_migration.rs). The CLI
+can apply declarative migrations without application code: rename fields, map
+values, remove fields, set defaults, and scale numbers, with `--check`,
+`--diff`, `--patch`, `--strict`, and include-aware staging. The rule format and
+the manifest schema are documented in the
+[configuration reference](config.md#version-migration).
+
+### 10.2 Snapshot versions
+
+`TreeSnapshot` and `NodeIdSnapshot` carry explicit version numbers
+(`SNAPSHOT_VERSION`, `NODE_ID_SNAPSHOT_VERSION`). Restore rejects unsupported
+versions before touching the tree. If you change a node's state encoding, bump
+its version or reject old bytes in `Node::load_state`; do not silently
+reinterpret them.
+
+### 10.3 Upgrading playact
+
+- Read [CHANGELOG.md](../CHANGELOG.md) before a major or minor upgrade; it lists
+  behavior changes such as `RandomSelector` activation semantics, `Switch`
+  defaults, the tick step budget, and inspector Host handling.
+- Cargo features are additive; removing a feature flag deletes the corresponding
+  types and methods at compile time, not at runtime.
+- The MSRV is declared in `Cargo.toml` and validated in CI. Check it before
+  upgrading in a pinned toolchain environment.
+
+## 11. Common pitfalls
+
+| Symptom | Cause and fix |
+|---|---|
+| A step runs twice after interruption | The node returned `Success` but had unfinished work, or does side effects before checking state. Make terminal transitions atomic. |
+| `Running` never ends | The node waits for external data that is never polled. Poll once per tick and return `Success`/`Failure` when resolved. |
+| Cooldown/quota resets unexpectedly | Preemption calls `abort → reset`; per-activation state is cleared. Persist it in a blackboard slot if it must survive. |
+| `RandomSelector` does not retry a branch | By design: one activation never retries a failed branch. Re-activate the selector by letting it return terminal. |
+| `Switch` misses the default branch | Configure `default` (or `.with_default(...)`); without it missing/unmatched keys return `Failure`. |
+| Snapshot restore rejects all nodes | IDs are missing, duplicated, or the tree shape changed. Use `restore_by_id_matching` for renames, or `restore` only for identical shapes. |
+| A loaded tree stalls the process | Parse untrusted config with `ValidationLimits`/`BuildLimits`, cap file sizes, and set a tick step budget. |
+| Inspector exposed to the network | Bind loopback, keep the Host allowlist, and set `with_auth_token`; the inspector has no TLS. |
+| Tick cost grows over time | A node accumulates commands or blackboard entries without draining them; drain buffers in the driver after all agents tick. |
+
+## 12. Where to go next
+
+- [API guide](api.md): method tables, scenarios, and feature recipes.
+- [Configuration reference](config.md): every node, field, default, and
+  migration rule.
+- [`examples/`](../examples): combat, config, hot reload, inspector, save/load,
+  schema export, migrations, and linting.
+- [CHANGELOG](../CHANGELOG.md) and [security policy](../../../SECURITY.md).

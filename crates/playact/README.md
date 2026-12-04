@@ -2,11 +2,11 @@
 
 **A type-safe, extensible behavior-tree engine for game automation.**
 
-English | [简体中文](README.zh-CN.md) · [API guide](docs/api.md) · [API 指南](docs/api.zh-CN.md) · [Config reference](docs/config.md)
+English | [简体中文](README.zh-CN.md) · [Guide](docs/guide.md) · [API guide](docs/api.md) · [API 指南](docs/api.zh-CN.md) · [Config reference](docs/config.md)
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` is a behavior-tree **engine library**, not a game framework. It knows only
@@ -41,10 +41,13 @@ commands, and configuration parameter types stay on your side of the boundary.
 
 ```toml
 [dependencies]
-playact = "0.1"
+playact = "0.2"
 ```
 
-MSRV: **Rust 1.92** (edition 2024).
+MSRV: **Rust 1.95** (edition 2024).
+
+New to `playact`? The [onboarding guide](docs/guide.md) builds a first tree, then
+covers configuration, hot reload, remote config, snapshots, and migrations.
 
 ## Quick start
 
@@ -194,14 +197,14 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 | `ReactiveSequence` | Re-evaluates from the first child every tick; aborts an old Running child when preempted |
 | `Selector` | Memory-based: try the next child on Failure, stay on Running |
 | `ReactiveSelector` | Re-evaluates from the first child every tick; higher-priority Success/Running preempts lower branches |
-| `RandomSelector` | Memory-based; uses a deterministic seed to shuffle the remaining branches on activation |
+| `RandomSelector` | Memory-based; shuffles once per activation and never retries a failed branch in that activation |
 | `WeightedRandomSelector` | Weighted sampling without replacement; zero weight is never selected; Running branches stay sticky |
 | `UtilitySelector` | Scores children every tick and picks the highest; optional hysteresis controls switching |
 | `Parallel` | Ticks all children, then applies success/failure thresholds; failure priority; single-tick summary |
 | `MemParallel` | Remembers terminal children across ticks until a threshold is met |
 | `Race` | All children run in parallel; the first terminal result wins and the rest are aborted |
 | `IfThenElse` | Runs `then` or `else`; aborts the old branch if it was Running when the condition flips |
-| `Switch` | Selects a child by a typed blackboard key; missing/unmatched keys return Failure |
+| `Switch` | Selects a child by a typed blackboard key; an optional default branch handles missing/unmatched keys, otherwise Failure |
 
 Key details:
 
@@ -219,9 +222,12 @@ Key details:
   let switch = Switch::new("phase", &PHASE, vec![
       (1, phase_one),
       (2, phase_two),
-  ]);
+  ])
+  .with_default(fallback);
   ```
   Changing the key aborts a Running old branch before ticking the new one.
+  `Switch::try_new` rejects duplicate keys; configuration builds do the same and
+  report the duplicate branch index.
 
 ### Decorators
 
@@ -233,9 +239,14 @@ Key details:
 - `Timeout` times only Running children; `duration = 0` fails on the first tick without
   ticking the child.
 - `Retry`, `UntilSuccess`, and `UntilFailure` make at most one attempt per tick.
-- `Repeat` advances at most `MAX_REPEAT_STEPS_PER_TICK` times per tick.
+- `Repeat` advances at most `MAX_REPEAT_STEPS_PER_TICK` times per tick and also
+  consumes the tree-wide tick step budget (`BehaviorTree::with_step_budget`);
+  nested `Repeat` nodes therefore share one bound instead of multiplying.
 - `Limiter` is a per-activation quota; it resets on global reset and on `abort → reset`.
 - `Throttle` limits terminal results per time window; `Running` does not consume quota.
+- `Cooldown` and `Throttle` state is per activation: the engine's
+  `abort → reset` on preemption clears it, like `Limiter`. Keep the timestamp or
+  window in a blackboard slot if it must survive preemption.
 - `Guard` fails immediately when its condition is false and aborts a previously Running
   child. It is the direct form of a reactive `condition → child` sequence.
 - `While` performs at most one child step per tick; it returns `Running` after a
@@ -489,8 +500,14 @@ root status, node and statistics counts, history length, the oldest and latest
 revisions, the latest timestamp, and restore metadata. With
 `diff-serde`, `/diff.json` returns the latest diff and `/diffs.json` the whole
 `DiffHistory` as an array of `{"revision", "diff"}` entries (oldest first); append
-`?since=N` to fetch only revisions after `N`. The server has no authentication and
-exposes tree metadata; bind it to loopback and use it only in debug builds.
+`?since=N` to fetch only revisions after `N`. The server validates the `Host`
+header against a loopback/bound-address allowlist (blocking DNS-rebinding reads),
+requires `Host` for HTTP/1.1, accepts HTTP/1.0 requests without it, rejects
+incomplete request heads, and supports an optional bearer token through
+`InspectorServer::with_auth_token` (`Authorization: Bearer <token>` or
+`?token=<token>`). Responses set CSP and related security headers, and reads and
+writes have timeouts. There is no TLS; bind it to loopback and use it only in
+debug builds.
 
 ### Tree diffs
 
@@ -877,7 +894,9 @@ The watcher polls both the root file and the include paths reported by the resol
 editing an included file on its own triggers a reload. `FsIncludeResolver` records every
 file it resolves; custom resolvers can implement `watched_paths()` and
 `reset_watched_paths()` to report their own local files. `include_paths()` exposes the
-current watch list.
+current watch list. `tick()` and `reload_now_with_world()` abort a Running old tree
+before replacing it, so held keys and other external side effects are released;
+`poll()` and `reload_now()` have no world/time and cannot run abort callbacks.
 
 ### Remote configuration
 
@@ -905,11 +924,20 @@ metadata as a `ReloadReport`; `with_diff_history(n)` keeps a bounded history. Re
 happen on the calling thread;
 use a worker thread or a custom `Client` timeout in high-latency environments. Includes
 are available through `json_with_resolver` / `with_client_and_resolver`; version
-migrations use `with_migrator` / `with_migrator_and_resolver`.
+migrations use `with_migrator` / `with_migrator_and_resolver`. `tick()` and
+`refresh_now_with_world()` abort a Running old tree before replacing it; `poll()` and
+`refresh_now()` have no world/time and cannot run abort callbacks.
 
 Response bodies are limited to `MAX_REMOTE_CONFIG_BYTES` (1 MiB), must be UTF-8, and
 are checked with `TreeSpec::validate` using `ValidationLimits::default()` before build.
-Oversized or structurally excessive configurations are rejected.
+Oversized or structurally excessive configurations are rejected. Body reads have a
+total deadline (`DEFAULT_BODY_TIMEOUT`, 30 s; `with_body_timeout` changes it for
+refreshes), so a slow trickle cannot block the caller indefinitely.
+
+The default `Client` accepts only `http`/`https` URLs, enables `https_only` for
+`https` URLs, follows at most five redirects, and requires every redirect to stay on
+the same host without downgrading `https` to `http`. Pass a custom `Client` to
+`with_client` to use a different policy; the verifier can then enforce the final URL.
 
 Install a `ResponseVerifier` to enforce signatures, MACs, or allowlists before parsing:
 
@@ -932,7 +960,9 @@ let mut loader =
 ```
 
 The verifier runs on the initial request and every refresh; no unverified payload is
-parsed.
+parsed. Override `verify_with_context` to bind a signature to the final URL after
+redirects and the response status, or `verify_not_modified` to validate a 304 response
+(which has no body and reuses the previously verified configuration).
 
 ## Async actions
 
@@ -1034,7 +1064,7 @@ Disable default features to build the core with `alloc`:
 
 ```toml
 [dependencies]
-playact = { version = "0.1", default-features = false }
+playact = { version = "0.2", default-features = false }
 ```
 
 Available in the core: nodes, `BehaviorTree` (including services and snapshots),
@@ -1095,6 +1125,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 ## Examples
 
 ```text
+cargo run -p playact --example first_tree
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -1106,6 +1137,8 @@ cargo run -p playact --example config_migration --features config
 cargo run -p playact --example config_lint --features config,schema,toml,yaml,ron -- crates/playact/examples/battle_ai.json
 ```
 
+- `first_tree`: the smallest complete tree from the onboarding guide: a
+  ReactiveSelector that heals, attacks, then idles.
 - `battle_ai`: deterministic 1D duel between a player and three goblins. Shows
   ReactiveSelector interrupts, Cooldown, Timeout, Inverter, Tracer, abort cleanup,
   and CommandBuffer/Executor separation.
@@ -1155,5 +1188,5 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
   `docs/` resolve, skipping external URLs and fenced code.
 - `benches/engine.rs` is a dependency-free microbenchmark suite for tick paths,
   blackboard access, construction, and describe output.
-- CI runs stable and MSRV 1.92 on Linux and Windows, an embedded no_std check,
+- CI runs stable and MSRV 1.95 on Linux and Windows, an embedded no_std check,
   and warning-free builds for individual feature combinations.

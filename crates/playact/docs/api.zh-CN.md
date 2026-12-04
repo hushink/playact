@@ -1,8 +1,9 @@
 ﻿# playact API 使用指南
 
-面向任务的 `playact` 0.1.x API 参考：覆盖日常会调用的公开类型与方法，并给出示例代码、使用方式与适用场景。
+面向任务的 `playact` 0.2.x API 参考：覆盖日常会调用的公开类型与方法，并给出示例代码、使用方式与适用场景。
 
 - [README](../README.zh-CN.md) - 项目概览与 feature。
+- [入门指南](guide.zh-CN.md) - 从第一棵树到配置、热重载与快照。
 - 本文 - API 用法、方法表与场景配方。
 - [配置参考](config.zh-CN.md) - 所有配置节点、字段与默认值。
 - [docs.rs/playact](https://docs.rs/playact) - 逐项 rustdoc，包含全部字段与错误枚举。
@@ -242,6 +243,7 @@ let status = tree.tick(&mut world, Time::from_millis(0, 16));
 | `reset()` | 仅清空节点状态，不调用 `abort` |
 | `blackboard()` / `blackboard_mut()` | 检查或播种类型化状态 |
 | `last_status()`、`is_running()` | 查看上一帧 |
+| `with_step_budget(n)`、`set_step_budget(n)`、`step_budget()` | 限制整树每帧的循环步数（默认 `DEFAULT_STEP_BUDGET`） |
 | `with_service(node)`、`add_service(node)`、`services()`、`service_count()` | 每帧先于根节点运行的 service |
 | `set_tracer(...)`、`with_tracer(...)` | 安装可观测性 |
 | `describe()` / `describe_services()` | 生成结构快照供 UI/工具使用 |
@@ -337,14 +339,14 @@ ID 用于快照、按节点统计、差异、重复 ID 校验与状态保持重�
 | `ReactiveSequence` | 每帧从头检查；抢占并 abort 旧的 Running 子节点 | 必须持续成立的前置条件 |
 | `Selector` | 记忆式选择：恢复 Running 子节点 | 有优先级的任务队列 |
 | `ReactiveSelector` | 每帧重新评估高优先级分支；抢占时 abort 旧分支 | 可打断的战斗/拾取 |
-| `RandomSelector` | 按 seed 确定性选择，Running 期间保持 | 无需外部 RNG 的行为变化 |
+| `RandomSelector` | 每次激活只打乱一次，Running 期间保持，同一激活内不重试失败分支 | 无需外部 RNG 的行为变化 |
 | `WeightedRandomSelector` | 按权重选择；权重 0 永不选中 | 掉落/攻击多样性 |
 | `UtilitySelector` | 每帧给所有分支打分取最高；支持 hysteresis | 按局势做战术选择 |
 | `Parallel` | 同一帧 tick 全部子节点，按 success/failure 阈值结算；结算后 abort 其余 | 同时播放动画与移动 |
 | `MemParallel` | 跨帧累计终态 | 长时间并行目标 |
 | `Race` | 第一个终态子节点获胜，其余 abort | "谁先完成算谁" |
 | `IfThenElse` | 每帧选择分支；切换时 abort 旧 Running 分支 | 带状态的二选一 |
-| `Switch` | 按类型化黑板 key 选分支；key 变化时 abort 旧分支 | Boss 阶段、任务阶段 |
+| `Switch` | 按类型化黑板 key 选分支；可选 default 处理缺失/无匹配；key 变化时 abort 旧分支 | Boss 阶段、任务阶段 |
 
 `Threshold` 取值：`Threshold::All`、`Threshold::Any`、`Threshold::AtLeast(NonZeroUsize)`。
 
@@ -417,7 +419,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 |---|---|---|
 | `Inverter` | 交换 Success/Failure，Running 透传 | "未发现"条件 |
 | `AlwaysSucceed` / `AlwaysFail` | 强制终态 | 可选步骤/强制失败探针 |
-| `Repeat(n)` | 子节点成功 n 次；每帧受 `MAX_REPEAT_STEPS_PER_TICK` 限制 | 连招、多段攻击 |
+| `Repeat(n)` | 子节点成功 n 次；每帧受 `MAX_REPEAT_STEPS_PER_TICK` 与整树 step budget 限制 | 连招、多段攻击 |
 | `Retry(n)` | 失败后重试，最多 n 次，每帧一次尝试 | 不稳定的网络/交互步骤 |
 | `UntilSuccess` / `UntilFailure` | 持续 Running 直到目标结果 | 等待事件结束 |
 | `Probability(chance, seed)` | 确定性随机门 | 命中率、行为变化 |
@@ -683,6 +685,9 @@ let json = snapshot.to_json();           // snapshot-serde；ID 作为对象 key
 let snapshot = NodeIdSnapshot::from_json(&json)?;
 ```
 
+版本、树内重复 ID 与严格恢复时的未知快照 ID 会在 reset 之前检查；预检失败不会
+改动树。节点拒绝自身状态时仍可能留下部分恢复的树。
+
 节点顺序可能变化时使用 ID 快照。自定义有状态节点需实现
 `save_own_state` / `load_own_state`；自定义组合节点还需暴露 `children_mut()`。
 
@@ -822,7 +827,11 @@ server.poll_with_report(watcher.tree(), Some(&stats), watcher.diff_history(), re
 | `/diffs.json[?since=N]` | revision 条目，可只取 N 之后（`diff-serde`） |
 | `/health` | `ok` |
 
-服务器仅供调试：无鉴权，请只绑定 loopback。
+服务器仅供调试。它会按 loopback/绑定地址白名单校验 `Host` 头（阻止 DNS
+rebinding）；HTTP/1.1 请求必须携带 `Host`，HTTP/1.0 无 `Host` 请求仍被接受；
+不完整的请求头会被拒绝。可通过 `with_auth_token` 启用 Bearer token
+（`Authorization: Bearer <token>` 或 `?token=<token>`）。响应会带上严格的 CSP
+等安全头，读写都有超时。服务器没有 TLS；请只绑定 loopback。
 
 ### 树差异与历史
 
@@ -1151,6 +1160,12 @@ loader.tree_mut().tick(&mut world, time);
 以及可选的 `ResponseVerifier`（签名/白名单）。`last_reload()` 返回与热重载相同的
 `ReloadReport`；`last_restored()`、`last_restore_error()`、`last_revision()`、
 `last_timestamp()` 分别暴露刷新元数据。请求在调用线程同步执行。
+
+默认 client 只接受 `http`/`https`，`https` URL 启用 `https_only`，最多跟随 5 次同
+host 重定向，且禁止 `https` 降级到 `http`。响应体读取有总 deadline
+（`DEFAULT_BODY_TIMEOUT`，30 秒；`with_body_timeout` 调整后续刷新）。
+`ResponseVerifier::verify_with_context` 可拿到最终 URL 与状态；`verify_not_modified`
+用于校验 304 响应。
 
 ## 14. 过程宏 DSL
 

@@ -1,8 +1,9 @@
 # playact 配置参考
 
 可选 `config` feature 的完整参考：`TreeSpec`、所有 `SpecNode` 类型、字段与默认值、
-对应的 `NodeRegistry` 注册方式，以及 include、版本迁移、校验与 schema。任务式用法见
-[API 指南](api.zh-CN.md)，项目概览见 [README](../README.zh-CN.md)。
+对应的 `NodeRegistry` 注册方式，以及 include、版本迁移、校验与 schema。任务式
+走查见[入门指南](guide.zh-CN.md)，方法级用法见 [API 指南](api.zh-CN.md)，项目概览见
+[README](../README.zh-CN.md)。
 
 - JSON、TOML、YAML、RON 结构一致；下文示例使用 JSON。
 - 未知字段会被拒绝；错误带路径，如 `root.children[0]`。
@@ -38,8 +39,10 @@ Services 共享 world、黑板、时间与 tracer；其返回状态会被 trace 
 | `TreeSpec::from_toml_str` | `toml` | TOML |
 | `TreeSpec::from_yaml_str` | `yaml` | YAML |
 | `TreeSpec::from_ron_str` | `ron` | RON |
-| `spec.build(&registry)` | `config` | 不含 include 的构建 |
-| `spec.build_with_resolver(&registry, &resolver)` | `config` | 含 `include` 的构建 |
+| `spec.build(&registry)` | `config` | 不含 include 的构建，使用默认 `BuildLimits` |
+| `spec.build_with_limits(&registry, limits)` | `config` | 不含 include、显式限额的构建 |
+| `spec.build_with_resolver(&registry, &resolver)` | `config` | 含 `include` 的构建，使用默认 `BuildLimits` |
+| `spec.build_with_resolver_and_limits(&registry, &resolver, limits)` | `config` | 含 `include`、显式限额的构建 |
 | `spec.validate(&limits)` | `config` | 只校验版本/深度/节点数 |
 | `TreeSpec::json_schema()` | `schema` | 供编辑器使用的 JSON Schema |
 
@@ -58,6 +61,15 @@ let mut tree = spec.build(&registry)?;
 
 `ValidationLimits` 默认 `max_depth: 64`、`max_nodes: 10_000`；`validate` 把 include
 计为一个节点，不展开。
+
+`build` 与 `build_with_resolver` 还会应用 `BuildLimits::default()`：每个 spec 的
+`max_depth: 64`、根/服务/展开后的全部 include 合计 `max_nodes: 10_000`、
+`max_includes: 256`、`max_include_depth: 32`。这会限制 include 放大；超出限额时
+返回 `ConfigBuildErrorKind::LimitExceeded`。
+
+YAML alias（`*name`）会在反序列化前被拒绝。`serde_yaml_ng` 在解析时展开 alias，
+其重复上限并不约束展开后的树大小，小文档可能因此物化出无界配置。配置复用请使用
+`include`，或以引号包裹以 `*` 开头的值。
 
 ## 版本迁移
 
@@ -264,7 +276,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `parallel` | - | `name`、`success`（`all`）、`failure`（`any`）、`children`（`[]`） | 单帧阈值汇总 |
 | `mem_parallel` | - | `name`、`success`（`all`）、`failure`（`any`）、`children`（`[]`） | 跨帧累计终态 |
 | `race` | - | `name`、`children`（`[]`） | 第一个终态子节点获胜 |
-| `switch` | `key` | `name`、`values`（`[]`）、`children`（`[]`） | 按注册的 typed key 选择分支 |
+| `switch` | `key` | `name`、`values`（`[]`）、`children`（`[]`）、`default`（`null`） | 按注册的 typed key 选择分支 |
 | `utility_selector` | - | `name`、`hysteresis`（`0.0`）、`branches`（`[]`） | 每帧评分选择 |
 | `if_then_else` | `condition`、`then`、`else` | `name`、`params`（`null`） | 谓词选择分支 |
 
@@ -276,7 +288,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 {"at_least": 1}
 ```
 
-`switch` 将 `values[i]` 与 `children[i]` 一一配对，两个数组长度必须相同。
+`switch` 将 `values[i]` 与 `children[i]` 一一配对，两个数组长度必须相同，分支值
+必须唯一（重复值会在构建期报错）。`default` 可选，用于 key 缺失或值无匹配时运行
+的分支；未配置时这些情况返回 Failure。
 `utility_selector` 分支：
 
 ```json
@@ -293,7 +307,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 {"type": "parallel", "success": "all", "failure": "any", "children": [{"type": "action", "name": "step"}]}
 {"type": "mem_parallel", "success": {"at_least": 1}, "children": [{"type": "action", "name": "step"}]}
 {"type": "race", "children": [{"type": "action", "name": "step"}]}
-{"type": "switch", "key": "combat.phase", "values": [1, 2], "children": [{"type": "action", "name": "step"}, {"type": "action", "name": "step"}]}
+{"type": "switch", "key": "combat.phase", "values": [1, 2], "children": [{"type": "action", "name": "step"}, {"type": "action", "name": "step"}], "default": {"type": "action", "name": "step"}}
 {"type": "utility_selector", "hysteresis": 0.2, "branches": [{"score": "idle_value", "child": {"type": "action", "name": "step"}}]}
 {"type": "if_then_else", "condition": "low_hp", "params": {"ratio": 0.3}, "then": {"type": "action", "name": "heal"}, "else": {"type": "action", "name": "fight"}}
 ```
@@ -423,8 +437,14 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 - `FsIncludeResolver::auto` 按被包含文件的扩展名选择解析器：`.json` 始终可用，
   `.toml` / `.yaml` / `.yml` / `.ron` 需要对应 feature。没有受支持扩展名的 include
   会被拒绝。也可用 `json` / `toml` / `yaml` / `ron` 强制使用单一解析器。
-- `FsIncludeResolver` 把路径限制在基准目录内，拒绝 `..`、绝对路径与符号链接逃逸。
-- 循环与超过 `MAX_INCLUDE_DEPTH`（32）的嵌套会被拒绝。
+- `FsIncludeResolver` 把 canonical 路径限制在基准目录内：符号链接逃逸与基准目录外的
+  绝对路径会被拒绝；留在基准目录内的 `..` 与绝对路径可以接受。
+- 单文件超过 `DEFAULT_INCLUDE_FILE_BYTES`（8 MiB）会被拒绝；可用
+  `FsIncludeResolver::with_max_file_bytes` 调整。
+- 循环优先按 canonical 文件身份检测（resolver 实现 `identity()`，`FsIncludeResolver`
+  已实现），否则按原始路径比较。嵌套超过 `BuildLimits::max_include_depth`（默认 32）
+  会被拒绝。
+- 节点数与 include 次数在整个 include 图上共享；见 `BuildLimits`。
 - 未使用 `build_with_resolver` 时，`include` 会构建失败。
 - watcher 会轮询解析过的 include 文件以触发热重载；自定义 resolver 可实现
   `watched_paths()` / `reset_watched_paths()`。

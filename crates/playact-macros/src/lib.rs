@@ -122,6 +122,14 @@ pub fn bt(input: TokenStream) -> TokenStream {
 /// The struct must provide an inherent method with the same signature as
 /// `Node::tick`:
 ///
+/// > **Warning:** the generated implementation calls the inherent method by
+/// > name. If the inherent `tick` (or an enabled `abort`/`reset`/state method)
+/// > is missing, the call resolves back to the generated trait method and
+/// > recurses until the stack overflows. Rust's `unconditional_recursion` lint
+/// > does not report inside proc-macro expansions, so this cannot be caught at
+/// > compile time today. Keep the inherent method next to the struct.
+///
+///
 /// ```ignore
 /// #[derive(playact::BtNode)]
 /// #[bt(world = World, name = "my_node")]

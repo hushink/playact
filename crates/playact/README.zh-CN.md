@@ -2,11 +2,11 @@
 
 **面向游戏自动化的类型安全、可扩展行为树引擎。**
 
-[English](README.md) | 简体中文 · [API 指南](docs/api.zh-CN.md) · [API guide](docs/api.md) · [配置参考](docs/config.zh-CN.md)
+[English](README.md) | 简体中文 · [指南](docs/guide.zh-CN.md) · [API 指南](docs/api.zh-CN.md) · [API guide](docs/api.md) · [配置参考](docs/config.zh-CN.md)
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` 是行为树**引擎库**，不是游戏框架。它只认识 `Status`、`Node`、
@@ -37,10 +37,13 @@
 
 ```toml
 [dependencies]
-playact = "0.1"
+playact = "0.2"
 ```
 
-最低 Rust 版本：**1.92**（edition 2024）。
+最低 Rust 版本：**1.95**（edition 2024）。
+
+初次使用？请先读[入门指南](docs/guide.zh-CN.md)：从第一棵树开始，覆盖配置、
+热重载、远程配置、快照与迁移。
 
 ## 快速开始
 
@@ -188,14 +191,14 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 | `ReactiveSequence` | 每 tick 从头评估；旧的 Running 子节点被抢占时 abort |
 | `Selector` | 记忆式：失败后尝试下一个，Running 停留 |
 | `ReactiveSelector` | 每 tick 从头评估；高优先级 Success/Running 抢占低优先级分支 |
-| `RandomSelector` | 带记忆；激活时用确定性 seed 打乱剩余分支 |
+| `RandomSelector` | 带记忆；每次激活只打乱一次，同一激活内不重试已失败分支 |
 | `WeightedRandomSelector` | 按权重无放回抽样；0 权重永不选择；Running 分支续跑 |
 | `UtilitySelector` | 每 tick 重新评分并选最高分；可用 hysteresis 控制切换 |
 | `Parallel` | 所有子节点 tick 后按成功/失败阈值汇总；失败优先；单 tick 汇总 |
 | `MemParallel` | 跨 tick 记住终态，直到阈值满足 |
 | `Race` | 所有子节点并行推进；第一个终态获胜，其余 Running 被 abort |
 | `IfThenElse` | 条件为真执行 then，否则 else；条件翻转时 abort 旧的 Running 分支 |
-| `Switch` | 按 typed 黑板 key 选择子节点；key 缺失或无匹配返回 Failure |
+| `Switch` | 按 typed 黑板 key 选择子节点；可选 default 分支处理缺失或无匹配，未配置时返回 Failure |
 
 关键细节：
 
@@ -212,9 +215,11 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
   let switch = Switch::new("phase", &PHASE, vec![
       (1, phase_one),
       (2, phase_two),
-  ]);
+  ])
+  .with_default(fallback);
   ```
   key 改变时会先 abort 仍 Running 的旧分支，再 tick 新分支。
+  `Switch::try_new` 会拒绝重复 key；配置构建同样拒绝，并报告重复分支的下标。
 
 ### 装饰节点
 
@@ -225,9 +230,14 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 - `Cooldown` 只在子节点成功后开始计时。
 - `Timeout` 只对 Running 计时；`duration = 0` 时首次 tick 直接失败，不 tick 子节点。
 - `Retry`、`UntilSuccess`、`UntilFailure` 每 tick 最多尝试一次。
-- `Repeat` 单 tick 最多推进 `MAX_REPEAT_STEPS_PER_TICK` 次。
+- `Repeat` 单 tick 最多推进 `MAX_REPEAT_STEPS_PER_TICK` 次，同时消耗整棵树共享的
+  tick step budget（`BehaviorTree::with_step_budget`）；嵌套 `Repeat` 共享同一上限，
+  不会相乘。
 - `Limiter` 是“每次激活”的配额；全局 reset 或 `abort → reset` 后清零。
 - `Throttle` 按时间窗口限制终态次数；Running 不消耗配额。
+- `Cooldown` 与 `Throttle` 的状态是 per-activation 的：引擎抢占时的
+  `abort → reset` 会清除它，与 `Limiter` 一致。若需要跨抢占保留，请把时间戳或
+  窗口状态放进黑板槽位。
 - `Guard` 条件为假时直接失败，并 abort 之前 Running 的子节点；它是反应式
   `condition → child` 的直接形式。
 - `While` 每个 tick 最多执行一次子节点；子节点成功后返回 `Running`，条件为假时
@@ -471,7 +481,11 @@ UTC 时间。`poll_with_report` / `with_reload_report` 还会增加 `Restored` �
 最旧与最新 revision、最新时间戳与恢复元数据）。启用 `diff-serde` 后，
 `/diff.json` 返回最近一次差异的 JSON，`/diffs.json` 返回整个 `DiffHistory`
 的 `{"revision", "diff"}` 条目数组（由旧到新）；追加 `?since=N` 可只取 revision
-大于 N 的条目。服务器没有鉴权，并会暴露树元数据；请只绑定 loopback，并仅在 debug
+大于 N 的条目。服务器会按 loopback/绑定地址白名单校验 `Host` 头（阻止 DNS
+rebinding 读取）；HTTP/1.1 请求必须携带 `Host`，HTTP/1.0 无 `Host` 请求仍被
+接受；不完整的请求头会被拒绝。可通过 `InspectorServer::with_auth_token` 启用
+Bearer token（`Authorization: Bearer <token>` 或 `?token=<token>`）。响应会带上
+CSP 等安全头，读写都有超时。服务器没有 TLS；请只绑定 loopback，并仅在 debug
 构建中使用。
 
 ### 树差异
@@ -826,7 +840,9 @@ reset）。`last_reload()` 用 `ReloadReport` 一次返回 diff、revision、时
 监听器同时轮询根文件与 resolver 报告的 include 路径，因此被 include 的文件单独
 变化也会触发重载。`FsIncludeResolver` 会记录它解析过的每个文件；自定义 resolver
 可实现 `watched_paths()` / `reset_watched_paths()` 报告自己的本地文件，
-`include_paths()` 可查看当前监视列表。
+`include_paths()` 可查看当前监视列表。`tick()` 与 `reload_now_with_world()` 会在
+替换前 abort 仍在 Running 的旧树，释放按住的按键等外部副作用；`poll()` /
+`reload_now()` 没有 world/time，无法执行 abort 回调。
 
 ### 远程配置
 
@@ -852,10 +868,18 @@ loader.tree_mut().tick(&mut world, time);
 同样的元数据；`with_diff_history(n)` 可保留有界历史。请求在调用线程同步执行；高延迟
 环境请放到工作线程或设置 Client 超时。include 使用 `json_with_resolver` /
 `with_client_and_resolver`；版本迁移使用 `with_migrator` /
-`with_migrator_and_resolver`。
+`with_migrator_and_resolver`。`tick()` 与 `refresh_now_with_world()` 会在替换前
+abort 仍在 Running 的旧树；`poll()` / `refresh_now()` 没有 world/time，无法执行
+abort 回调。
 
 响应体限制为 `MAX_REMOTE_CONFIG_BYTES`（1 MiB），必须是 UTF-8，并在构建前通过
 `TreeSpec::validate`（默认 `ValidationLimits`）校验；过大或结构过深的配置会被拒绝。
+响应体读取有总 deadline（`DEFAULT_BODY_TIMEOUT`，30 秒；`with_body_timeout` 可调整后续
+刷新），慢速滴流不会无限阻塞调用方。
+
+默认 `Client` 只接受 `http`/`https` URL，`https` URL 会启用 `https_only`，最多跟随
+5 次重定向，且每次重定向必须保持同一 host、禁止 `https` 降级到 `http`。需要不同策略时
+可通过 `with_client` 传入自定义 `Client`，此时由 verifier 负责校验最终 URL。
 
 可以用 `ResponseVerifier` 在解析前执行签名、MAC 或 allowlist 校验：
 
@@ -877,7 +901,9 @@ let mut loader =
     RemoteTreeLoader::<World>::json_with_verifier(url, registry, SignatureVerifier)?;
 ```
 
-首次请求与每次刷新都会执行校验；未通过校验的 payload 不会进入解析。
+首次请求与每次刷新都会执行校验；未通过校验的 payload 不会进入解析。可覆盖
+`verify_with_context` 把签名绑定到重定向后的最终 URL 与响应状态；304 响应没有 body
+并复用上次已校验的配置，可覆盖 `verify_not_modified` 校验其新鲜度。
 
 ## 异步动作
 
@@ -978,7 +1004,7 @@ impl Scan {
 
 ```toml
 [dependencies]
-playact = { version = "0.1", default-features = false }
+playact = { version = "0.2", default-features = false }
 ```
 
 核心可用：节点、`BehaviorTree`（含 services 与快照）、builder、`Blackboard`
@@ -1035,6 +1061,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 ## 示例
 
 ```text
+cargo run -p playact --example first_tree
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -1046,6 +1073,7 @@ cargo run -p playact --example config_migration --features config
 cargo run -p playact --example config_lint --features config,schema,toml,yaml,ron -- crates/playact/examples/battle_ai.json
 ```
 
+- `first_tree`：入门指南中的最小完整树：治疗、攻击、待机的 ReactiveSelector。
 - `battle_ai`：确定性的 1D 玩家 vs 三只哥布林战斗，展示 ReactiveSelector 打断、
   Cooldown、Timeout、Inverter、Tracer、abort 清理与 CommandBuffer/Executor 分离。
 - `battle_ai_config`：同一套思路的 JSON 配置驱动版本，展示 typed 参数与 custom
@@ -1087,5 +1115,5 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 - `tests/docs_links.rs` 校验 README 与 `docs/` 中的相对 Markdown 链接，跳过外链与
   代码块。
 - `benches/engine.rs` 是零第三方依赖的微基准，覆盖 tick、黑板、构建与 describe。
-- CI 覆盖 stable 与 MSRV 1.92、Linux 与 Windows、嵌入式 no_std 检查，以及各
+- CI 覆盖 stable 与 MSRV 1.95、Linux 与 Windows、嵌入式 no_std 检查，以及各
   feature 组合的零警告构建。

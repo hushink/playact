@@ -80,7 +80,10 @@ impl Format {
         match self {
             Self::Json => serde_json::from_str(text).map_err(|error| error.to_string()),
             Self::Toml => toml::from_str(text).map_err(|error| error.to_string()),
-            Self::Yaml => serde_yaml_ng::from_str(text).map_err(|error| error.to_string()),
+            Self::Yaml => {
+                playact::config::check_yaml_aliases(text).map_err(|error| error.to_string())?;
+                serde_yaml_ng::from_str(text).map_err(|error| error.to_string())
+            }
             Self::Ron => ron::from_str(text).map_err(|error| error.to_string()),
         }
     }

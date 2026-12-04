@@ -6,7 +6,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` 是行为树**引擎库**，不是游戏框架。它只认识 `Status`、`Node`、
@@ -28,7 +28,8 @@ English guide: **[crates/playact/README.md](crates/playact/README.md)**。
   `Any`，也不做字符串查表。
 - **编译期树形校验。** typestate 构建器在编译期拒绝非法的根节点/装饰器子节点数量。
 - **可预测的 tick。** tick 内不 sleep、不引入 async runtime、不隐藏线程；长动作
-  返回 `Running`，下一帧继续。
+  返回 `Running`，下一帧继续。所有节点共享每 tick 的 step budget，`Repeat`
+  这类循环节点不会在一次 tick 内无限展开。
 - **可中断。** Running 子树被抢占时先 `abort` 清理，再 `reset`。
 - **可选集成。** 配置格式、热重载、远程配置、Tokio 任务、tracing、快照、共享
   黑板、HTML inspector 与 proc-macro DSL。
@@ -49,24 +50,24 @@ English guide: **[crates/playact/README.md](crates/playact/README.md)**。
 
 ```toml
 [dependencies]
-playact = "0.1"
+playact = "0.2"
 ```
 
 启用可选集成：
 
 ```toml
 [dependencies]
-playact = { version = "0.1", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
 ```
 
 使用 `no_std` 核心：
 
 ```toml
 [dependencies]
-playact = { version = "0.1", default-features = false }
+playact = { version = "0.2", default-features = false }
 ```
 
-最低 Rust 版本：**1.92**（edition 2024）。
+最低 Rust 版本：**1.95**（edition 2024）。
 
 ## 快速开始
 
@@ -108,14 +109,17 @@ fn main() -> Result<(), BuildError> {
 | 开发体验 | `bt!` DSL、`BtNode` derive、两个完整战斗 AI 示例、基准与确定性压力测试 |
 
 详细语义、注意事项与 API 示例见
-[crate 中文文档](crates/playact/README.zh-CN.md)。方法级用法、方法表与场景配方见
-[API 指南](crates/playact/docs/api.zh-CN.md)（[English](crates/playact/docs/api.md)）。
-所有配置节点及其字段见
+[crate 中文文档](crates/playact/README.zh-CN.md)。初次使用请从
+[入门指南](crates/playact/docs/guide.zh-CN.md)（[English](crates/playact/docs/guide.md)）
+开始：从第一棵树到配置、热重载、远程配置、快照与迁移。方法级用法、方法表与场景
+配方见[API 指南](crates/playact/docs/api.zh-CN.md)
+（[English](crates/playact/docs/api.md)）。所有配置节点及其字段见
 [配置参考](crates/playact/docs/config.zh-CN.md)（[English](crates/playact/docs/config.md)）。
 
 ## 示例
 
 ```text
+cargo run -p playact --example first_tree
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -127,6 +131,7 @@ cargo run -p playact --example config_migration --features config
 cargo run -p playact --example config_lint --features config,schema,toml,yaml,ron -- crates/playact/examples/battle_ai.json
 ```
 
+- `first_tree`：入门指南中的最小完整树：治疗、攻击、待机的 ReactiveSelector。
 - `battle_ai`：确定性的 1D 玩家 vs 三只哥布林战斗，展示 ReactiveSelector 打断、
   Cooldown、Timeout、Inverter、Tracer、abort 清理与 CommandBuffer/Executor 分离。
 - `battle_ai_config`：同一套思路的 JSON 配置驱动版本，展示 typed 参数与 custom
@@ -201,13 +206,16 @@ TOML 无法表示 null，因此转换为 TOML 时会省略取值为 null 的可�
 输出目录作为 include 基准目录。`graph` 把节点结构与 include 关系渲染为 Mermaid
 （默认）或 DOT；缺失或无效的 include 会显示为错误节点。`fmt` 校验输入后按规范格式
 重写；被包含文件只做校验，除非显式传入或使用 `--recursive` 格式化整个 include 图。
-所有目标都会先在内存中完成校验与格式化，再开始写入；写入失败时会恢复已写入的文件。
+所有目标都会先在内存中完成校验与格式化，并在写入前对实际写入的字节重新校验；普通
+文件通过同目录临时文件 + 原子 rename 替换，写入失败时会恢复已写入的文件。
 `fmt --check` 不写文件，存在需要格式化的文件时非零退出。`check` 把 include 感知的
 校验与只读格式检查结合：所有通过 lint 的根文件和被包含文件必须已经是规范格式。存在
 lint 错误、无法格式化或需要格式化的文件时非零退出；`--json` 同时输出根配置的 lint
 报告与逐文件格式状态。`migrate` 按声明式清单对根配置及其 include 图执行字段重命名、
 值映射、删除、默认值与数值换算规则，校验迁移结果后原地写入变更文件，或用 `--output
-DIR` 暂存完整 include 图。`--check` 只报告不写文件，`--diff` 输出字段级变化，
+DIR` 暂存完整 include 图。整数换算在系数为整数时使用精确运算；超出范围的结果，以及
+对大于 2^53 的整数做小数换算，会被拒绝而不是静默舍入。`--check` 只报告不写文件，
+`--diff` 输出字段级变化，
 `--patch` 输出 unified diff，`--json` 输出包含变更、逐操作 `matched`/`changed`
 计数、相对来源清单路径与逐文件 `file_operations` 计数的逐根报告。`--strict` 在写入前
 要求每条已执行操作至少匹配并修改一个对象，否则失败；`--strict-files` 按文件应用
@@ -266,11 +274,13 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 测试覆盖所有节点、构建器、配置层、重载、远程加载、快照、异步适配器、公共 API
 集成测试、doctest、compile-fail 检查与确定性随机压力测试。基准零第三方依赖，
 覆盖 tick、黑板读写、构建与 `describe`。另有零依赖测试校验 README 与 `docs/`
-中的相对 Markdown 链接是否存在。CI 覆盖 stable 与 MSRV 1.92、Linux 与 Windows、
+中的相对 Markdown 链接是否存在。CI 覆盖 stable 与 MSRV 1.95、Linux 与 Windows、
 嵌入式 `no_std` 检查，以及各 feature 组合的零警告构建。
 
 ## 文档
 
+- [入门指南](crates/playact/docs/guide.zh-CN.md)
 - [英文 API 指南](crates/playact/README.md)
 - [中文 API 指南](crates/playact/README.zh-CN.md)
 - [docs.rs API 参考](https://docs.rs/playact)
+- [安全策略](SECURITY.md)

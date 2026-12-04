@@ -13,7 +13,8 @@
 //! With `PLAYACT_AUDIT_SERVE=1`, it then keeps serving the inspector so you can
 //! edit the printed file path yourself.
 //!
-//! The inspector has no authentication. Use it for local debugging only.
+//! The inspector checks the `Host` header against a loopback/bound-address
+//! allowlist; use it for local debugging only.
 
 use std::fs;
 use std::io::{self, Read, Write};
