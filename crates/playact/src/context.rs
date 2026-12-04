@@ -1,7 +1,6 @@
 //! The tick context.
 
 use alloc::vec::Vec;
-use core::cell::Cell;
 use core::fmt;
 
 use crate::blackboard::Blackboard;
@@ -19,32 +18,33 @@ pub const DEFAULT_STEP_BUDGET: usize = 65_536;
 
 /// Per-tick loop budget shared by the root context and its child contexts.
 ///
-/// The owning context keeps the `Cell` inline so a tick does not allocate; child
-/// contexts hold a shared reference to it.
+/// The owning context keeps the count inline so a tick does not allocate; child
+/// contexts borrow it mutably for the duration of their tick. This keeps
+/// `Context` `Send` when the world is `Send`.
 enum StepBudget<'a> {
-    Owned(Cell<usize>),
-    Shared(&'a Cell<usize>),
+    Owned(usize),
+    Borrowed(&'a mut usize),
 }
 
 impl StepBudget<'_> {
     fn get(&self) -> usize {
         match self {
-            Self::Owned(cell) => cell.get(),
-            Self::Shared(cell) => (*cell).get(),
+            Self::Owned(steps) => *steps,
+            Self::Borrowed(steps) => **steps,
         }
     }
 
-    fn set(&self, steps: usize) {
+    fn set(&mut self, steps: usize) {
         match self {
-            Self::Owned(cell) => cell.set(steps),
-            Self::Shared(cell) => (*cell).set(steps),
+            Self::Owned(current) => *current = steps,
+            Self::Borrowed(current) => **current = steps,
         }
     }
 
-    fn cell(&self) -> &Cell<usize> {
+    fn borrow_mut(&mut self) -> &mut usize {
         match self {
-            Self::Owned(cell) => cell,
-            Self::Shared(cell) => cell,
+            Self::Owned(steps) => steps,
+            Self::Borrowed(steps) => steps,
         }
     }
 }
@@ -93,7 +93,7 @@ impl<'a, W> Context<'a, W> {
             blackboard,
             time,
             trace: TraceState::new(None),
-            step_budget: StepBudget::Owned(Cell::new(DEFAULT_STEP_BUDGET)),
+            step_budget: StepBudget::Owned(DEFAULT_STEP_BUDGET),
         }
     }
 
@@ -120,7 +120,7 @@ impl<'a, W> Context<'a, W> {
             blackboard,
             time,
             trace: TraceState::new(tracer),
-            step_budget: StepBudget::Owned(Cell::new(step_budget)),
+            step_budget: StepBudget::Owned(step_budget),
         }
     }
 
@@ -346,13 +346,13 @@ impl<'a, W> Context<'a, W> {
     /// service subtrees do not enter the main tree's event path; callers should
     /// drop the returned context as soon as one service tick ends.
     pub(crate) fn service_context(&mut self) -> Context<'_, W> {
-        let step_budget = self.step_budget.cell();
+        let step_budget = self.step_budget.borrow_mut();
         Context {
             world: &mut *self.world,
             blackboard: &mut *self.blackboard,
             time: self.time,
             trace: TraceState::new(None),
-            step_budget: StepBudget::Shared(step_budget),
+            step_budget: StepBudget::Borrowed(step_budget),
         }
     }
 
@@ -360,13 +360,13 @@ impl<'a, W> Context<'a, W> {
         &'b mut self,
         blackboard: &'b mut Blackboard,
     ) -> Context<'b, W> {
-        let step_budget = self.step_budget.cell();
+        let step_budget = self.step_budget.borrow_mut();
         Context {
             world: &mut *self.world,
             blackboard,
             time: self.time,
             trace: TraceState::scoped(),
-            step_budget: StepBudget::Shared(step_budget),
+            step_budget: StepBudget::Borrowed(step_budget),
         }
     }
 
@@ -404,6 +404,12 @@ impl<'a, W> Context<'a, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_is_send_when_the_world_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Context<'static, ()>>();
+    }
 
     #[test]
     fn step_budget_is_exhaustible() {

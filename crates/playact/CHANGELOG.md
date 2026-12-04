@@ -71,8 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - docs.rs builds enable all features, so optional integrations such as config,
   hot reload, remote config, and the inspector are documented.
 - Ticks no longer allocate for the loop-step budget: the owning `Context` keeps
-  it inline and service/scoped contexts borrow it. `Context` also skips node
-  `kind` lookups when no tracer is installed.
+  it inline and service/scoped contexts borrow it mutably, so `Context` remains
+  `Send` when the world is `Send`. `Context` also skips node `kind` lookups when
+  no tracer is installed.
 - `WeightedRandomSelector` builds its activation order in place and maintains a
   running weight total instead of allocating and re-summing per pick.
 

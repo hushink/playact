@@ -37,15 +37,18 @@ pub enum BuildError {
         /// Structural path of the second occurrence.
         path: NodePath,
     },
-    /// A `Switch` has more than one branch for the same key.
-    DuplicateSwitchKey {
-        /// Index of the duplicate branch.
-        index: usize,
-    },
     /// Internal build state is inconsistent. Should not occur in normal use.
     InvalidTree {
         /// Error description.
         message: &'static str,
+    },
+    /// A `Switch` has more than one branch for the same key.
+    ///
+    /// New variants are appended so the numeric discriminants of existing
+    /// variants stay stable for downstream code that casts them.
+    DuplicateSwitchKey {
+        /// Index of the duplicate branch.
+        index: usize,
     },
 }
 
