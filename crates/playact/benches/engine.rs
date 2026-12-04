@@ -168,6 +168,22 @@ fn main() {
         let _ = black_box(board.get(&BENCH_KEY));
     });
 
+    // A wider board exercises multi-level BTreeMap lookup.
+    let wide_keys: Vec<Key<u64>> = (0..32)
+        .map(|index| {
+            let name: &'static str =
+                Box::leak(format!("bench.blackboard.slot_{index}").into_boxed_str());
+            Key::new(name)
+        })
+        .collect();
+    let mut wide_board = Blackboard::new();
+    for (index, key) in wide_keys.iter().enumerate() {
+        wide_board.set(key, index as u64);
+    }
+    bench("blackboard/get_32_slots", || {
+        let _ = black_box(wide_board.get(black_box(&wide_keys[31])));
+    });
+
     bench("build/tree_16", || {
         let _ = black_box(flat_sequence(16));
     });
