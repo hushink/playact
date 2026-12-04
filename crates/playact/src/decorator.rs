@@ -234,13 +234,19 @@ impl<W> Node<W> for AlwaysFail<W> {
 /// Once exceeded it returns `Running` and continues on the next frame. This
 /// keeps one logic frame from stalling or piling up a huge number of commands
 /// even if the configuration specifies a very large `times`.
+///
+/// `Repeat` also consumes from the tick-wide step budget set by
+/// [`BehaviorTree::with_step_budget`](crate::BehaviorTree::with_step_budget);
+/// whichever limit is reached first yields `Running`.
 pub const MAX_REPEAT_STEPS_PER_TICK: usize = 1024;
 
 /// Runs the child to Success `times` times in a row.
 ///
 /// After each success the child is explicitly reset before the next round; at
 /// most [`MAX_REPEAT_STEPS_PER_TICK`] iterations happen per tick, after which
-/// `Running` is returned and the next frame continues.
+/// `Running` is returned and the next frame continues. Iterations also consume
+/// from the tick-wide step budget, so nested `Repeat` nodes share one bound
+/// instead of multiplying their per-node caps.
 pub struct Repeat<W> {
     name: String,
     child: BoxedNode<W>,
@@ -273,7 +279,7 @@ impl<W> Node<W> for Repeat<W> {
         let mut steps = 0usize;
 
         while self.done < self.times.get() {
-            if steps >= MAX_REPEAT_STEPS_PER_TICK {
+            if steps >= MAX_REPEAT_STEPS_PER_TICK || !ctx.consume_step() {
                 return Status::Running;
             }
 
@@ -347,7 +353,7 @@ impl<W> Node<W> for Repeat<W> {
         let Some((done, child)) = state::decode::<(usize, Option<Vec<u8>>)>(bytes) else {
             return false;
         };
-        if !load_child_state(&mut self.child, child) {
+        if done > self.times.get() || !load_child_state(&mut self.child, child) {
             return false;
         }
         self.done = done;
@@ -964,6 +970,10 @@ impl<W> Node<W> for While<W> {
 // ==================== Cooldown ====================
 
 /// Enters cooldown after the child succeeds; during cooldown it returns Failure without ticking the child.
+///
+/// The cooldown is per activation: when the engine abandons a Running subtree it
+/// calls `abort → reset`, which clears `last_success`, matching [`Limiter`].
+/// Store the timestamp in a blackboard slot if it must survive preemption.
 pub struct Cooldown<W> {
     name: String,
     child: BoxedNode<W>,
@@ -1420,6 +1430,10 @@ impl<W> Node<W> for Guard<W> {
 /// Compared with [`Limiter`]: `Limiter` caps a fixed count per activation;
 /// `Throttle` restores quota by time window, making it suitable for limiting
 /// the rate of key presses, abilities, or network requests.
+///
+/// The window and quota are per activation: `abort → reset` (preemption) clears
+/// them. Store the window state in a blackboard slot if it must survive
+/// preemption.
 pub struct Throttle<W> {
     name: String,
     child: BoxedNode<W>,
@@ -1673,6 +1687,19 @@ mod tests {
     }
 
     #[test]
+    fn repeat_load_state_rejects_done_beyond_times() {
+        let mut node = Repeat::new(
+            NonZeroUsize::new(1).expect("non-zero"),
+            Box::new(Action::<()>::new("ok", |_| Status::Success)),
+        );
+        let bytes = state::encode(&(2_usize, Option::<Vec<u8>>::None));
+        assert!(
+            !node.load_state(&bytes),
+            "a done count beyond `times` must be rejected"
+        );
+    }
+
+    #[test]
     fn repeat_is_bounded_per_tick() {
         let calls = Arc::new(AtomicU32::new(0));
         let calls_in_action = Arc::clone(&calls);
@@ -1811,6 +1838,54 @@ mod tests {
 
         let mut ctx = Context::new(&mut world, &mut board, Time::from_millis(50, 50));
         assert_eq!(node.tick(&mut ctx), Status::Failure);
+    }
+
+    #[test]
+    fn cooldown_is_per_activation() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_in_child = Arc::clone(&calls);
+        let child = Action::<()>::new("attack", move |_| {
+            calls_in_child.fetch_add(1, Ordering::Relaxed);
+            Status::Success
+        });
+        let mut node = Cooldown::new(Duration::from_millis(100), Box::new(child));
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut ctx = Context::new(&mut world, &mut board, Time::from_millis(0, 10));
+        assert_eq!(node.tick(&mut ctx), Status::Success);
+
+        // Preemption performs abort -> reset, which clears the cooldown.
+        node.abort(&mut ctx);
+        node.reset();
+
+        let mut ctx = Context::new(&mut world, &mut board, Time::from_millis(10, 10));
+        assert_eq!(node.tick(&mut ctx), Status::Success);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn throttle_quota_is_per_activation() {
+        let mut node = Throttle::new(
+            Duration::from_millis(100),
+            NonZeroUsize::new(1).expect("non-zero"),
+            Box::new(Action::<()>::new("ok", |_| Status::Success)),
+        );
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut ctx = Context::new(&mut world, &mut board, Time::from_millis(0, 10));
+        assert_eq!(node.tick(&mut ctx), Status::Success);
+
+        let mut ctx = Context::new(&mut world, &mut board, Time::from_millis(10, 10));
+        assert_eq!(node.tick(&mut ctx), Status::Failure);
+
+        // Preemption performs abort -> reset, which restores the quota.
+        node.abort(&mut ctx);
+        node.reset();
+
+        let mut ctx = Context::new(&mut world, &mut board, Time::from_millis(20, 10));
+        assert_eq!(node.tick(&mut ctx), Status::Success);
     }
 
     #[test]

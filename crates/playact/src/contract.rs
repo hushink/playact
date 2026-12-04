@@ -42,8 +42,10 @@ impl<T: Send + 'static> KeySpec for Key<T> {
 /// A subtree boundary with required inputs and provided outputs.
 ///
 /// Required keys are checked before the child runs. If one is missing the node
-/// reports an error through the tracer and returns `Failure`. Declared outputs
-/// are cleared when a new activation starts, and when the subtree is aborted.
+/// reports an error through the tracer and returns `Failure`; if the child was
+/// Running from the previous tick, it is aborted and reset first so external
+/// side effects are released. Declared outputs are cleared when a new activation
+/// starts, and when the subtree is aborted.
 ///
 /// Outputs are intentionally kept after a successful/failed activation so the
 /// parent can read them; they are cleared on the next activation.
@@ -53,6 +55,7 @@ pub struct SubtreeContract<W> {
     provided: Vec<&'static dyn KeySpec>,
     child: BoxedNode<W>,
     active: bool,
+    child_running: bool,
 }
 
 impl<W> SubtreeContract<W> {
@@ -65,6 +68,7 @@ impl<W> SubtreeContract<W> {
             provided: Vec::new(),
             child,
             active: false,
+            child_running: false,
         }
     }
 
@@ -108,19 +112,25 @@ impl<W> Node<W> for SubtreeContract<W> {
         if !self.active {
             self.clear_outputs(ctx.blackboard());
             self.active = true;
+            self.child_running = false;
         }
 
         if let Some(key) = self.missing_required(ctx.blackboard_ref()) {
+            if self.child_running {
+                ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+                self.child_running = false;
+            }
+            self.active = false;
             ctx.report_error(
                 &self.name,
                 Kind::Contract,
                 alloc::format!("missing required blackboard key `{}`", key.name()),
             );
-            self.active = false;
             return Status::Failure;
         }
 
         let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
         if !status.is_running() {
             self.active = false;
         }
@@ -128,15 +138,17 @@ impl<W> Node<W> for SubtreeContract<W> {
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
-        if self.active {
+        if self.child_running {
             ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
-            self.active = false;
         }
+        self.active = false;
+        self.child_running = false;
         self.clear_outputs(ctx.blackboard());
     }
 
     fn reset(&mut self) {
         self.active = false;
+        self.child_running = false;
         self.child.reset();
     }
 
@@ -165,6 +177,9 @@ impl<W> Node<W> for SubtreeContract<W> {
             return false;
         };
         self.active = active;
+        // Older snapshots only store `active`; treat it as "may be running"
+        // so a missing required key still aborts conservatively.
+        self.child_running = active;
         true
     }
 
@@ -182,6 +197,7 @@ impl<W> Node<W> for SubtreeContract<W> {
             return false;
         }
         self.active = active;
+        self.child_running = active;
         true
     }
 }
@@ -244,6 +260,43 @@ mod tests {
 
         tree.abort(&mut world, Time::ZERO);
         assert_eq!(tree.blackboard().get(&OUTPUT), None);
+    }
+
+    #[test]
+    fn missing_required_key_aborts_a_running_child() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_child = Arc::clone(&aborts);
+        let mut tree = BehaviorTreeBuilder::<()>::new("contract")
+            .raw(Box::new(
+                SubtreeContract::new(
+                    "subtree",
+                    Box::new(
+                        Action::new("child", |_| Status::Running).with_abort(move |_| {
+                            aborts_in_child.fetch_add(1, Ordering::Relaxed);
+                        }),
+                    ),
+                )
+                .require(&INPUT),
+            ))
+            .build()
+            .expect("tree");
+
+        // The child never ran, so a missing key must not abort anything.
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
+        assert_eq!(aborts.load(Ordering::Relaxed), 0);
+
+        tree.blackboard_mut().set(&INPUT, 1);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+        assert_eq!(aborts.load(Ordering::Relaxed), 0);
+
+        tree.blackboard_mut().clear_key(&INPUT);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
+
+        // A later tick has no Running child left to abort.
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

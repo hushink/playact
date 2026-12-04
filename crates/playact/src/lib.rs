@@ -41,7 +41,7 @@
 //! With the default `std` feature disabled, the core engine builds on `alloc`:
 //!
 //! ```toml
-//! playact = { version = "0.1.1", default-features = false }
+//! playact = { version = "0.2", default-features = false }
 //! ```
 //!
 //! Trees, builders, blackboards, composites/decorators/leaves, command buffers,
@@ -151,8 +151,8 @@ pub use composite::{
     WeightedRandomSelector,
 };
 #[cfg(feature = "config")]
-pub use config::{ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
-pub use context::Context;
+pub use config::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
+pub use context::{Context, DEFAULT_STEP_BUDGET};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK,
@@ -172,7 +172,8 @@ pub use persistence::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCo
 pub use reload::ReloadReport;
 #[cfg(feature = "remote-config")]
 pub use remote_config::{
-    MAX_REMOTE_CONFIG_BYTES, RemoteConfigError, RemoteTreeLoader, ResponseVerifier,
+    DEFAULT_BODY_TIMEOUT, MAX_REMOTE_CONFIG_BYTES, RemoteConfigError, RemoteTreeLoader,
+    ResponseVerifier,
 };
 #[cfg(feature = "trace-record")]
 pub use replay::{TraceDiff, TraceRecord, TraceRecorder};
@@ -214,16 +215,16 @@ pub mod prelude {
     pub use crate::{
         AbortReason, Action, AlwaysFail, AlwaysSucceed, BehaviorTree, BehaviorTreeBuilder,
         Blackboard, BoxedNode, BranchBuilder, BuildError, CommandBuffer, Condition, Context,
-        Cooldown, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue, Guard, IdentifiedNode,
-        IfThenElse, Inverter, Key, KeySpec, Kind, Limiter, MAX_REPEAT_STEPS_PER_TICK, MemParallel,
-        MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot,
-        NodeIdSnapshotError, NodePath, Parallel, Probability, Race, RandomSelector,
-        ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry,
-        SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence, SetValue, Status,
-        SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold, Throttle, Time, Timeout,
-        TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure,
-        UntilSuccess, UtilityChild, UtilitySelector, Wait, WaitForEvent, WaitUntil, WeightedChild,
-        WeightedRandomSelector, While,
+        Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
+        Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
+        MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,
+        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, Parallel, Probability, Race,
+        RandomSelector, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
+        RestoreError, Retry, SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
+        SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
+        Throttle, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot,
+        TryAction, UntilFailure, UntilSuccess, UtilityChild, UtilitySelector, Wait, WaitForEvent,
+        WaitUntil, WeightedChild, WeightedRandomSelector, While,
     };
     #[cfg(feature = "std")]
     pub use crate::{
@@ -235,13 +236,14 @@ pub mod prelude {
     #[cfg(feature = "macros")]
     pub use crate::{BtNode, bt};
     #[cfg(feature = "config")]
-    pub use crate::{ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
-    #[cfg(feature = "hot-reload")]
-    pub use crate::{HotReloadError, TreeWatcher};
+    pub use crate::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
     #[cfg(feature = "remote-config")]
     pub use crate::{
-        MAX_REMOTE_CONFIG_BYTES, RemoteConfigError, RemoteTreeLoader, ResponseVerifier,
+        DEFAULT_BODY_TIMEOUT, MAX_REMOTE_CONFIG_BYTES, RemoteConfigError, RemoteTreeLoader,
+        ResponseVerifier,
     };
+    #[cfg(feature = "hot-reload")]
+    pub use crate::{HotReloadError, TreeWatcher};
     #[cfg(feature = "trace-record")]
     pub use crate::{TraceDiff, TraceRecord, TraceRecorder};
 }

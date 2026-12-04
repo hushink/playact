@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
 use crate::blackboard::Blackboard;
-use crate::context::Context;
+use crate::context::{Context, DEFAULT_STEP_BUDGET};
 use crate::node::{BoxedNode, Kind, Node, NodeId};
 use crate::snapshot::{load_children, save_children, state};
 use crate::status::Status;
@@ -28,6 +28,7 @@ pub struct BehaviorTree<W> {
     services: Vec<BoxedNode<W>>,
     service_status: Vec<Option<Status>>,
     last_status: Option<Status>,
+    step_budget: usize,
 }
 
 impl<W> BehaviorTree<W> {
@@ -42,6 +43,7 @@ impl<W> BehaviorTree<W> {
             services: Vec::new(),
             service_status: Vec::new(),
             last_status: None,
+            step_budget: DEFAULT_STEP_BUDGET,
         }
     }
 
@@ -50,6 +52,30 @@ impl<W> BehaviorTree<W> {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
+    }
+
+    /// Sets the maximum number of loop steps a single tick may consume.
+    ///
+    /// The budget is shared by the whole tick: root, services, nested trees and
+    /// scoped subtrees. Loop-heavy nodes such as `Repeat` consume one step per
+    /// iteration and yield `Running` once the budget is exhausted, so the
+    /// remainder resumes on the next tick. The default is
+    /// [`DEFAULT_STEP_BUDGET`].
+    #[must_use]
+    pub fn with_step_budget(mut self, steps: usize) -> Self {
+        self.step_budget = steps;
+        self
+    }
+
+    /// Sets the maximum number of loop steps a single tick may consume.
+    pub fn set_step_budget(&mut self, steps: usize) {
+        self.step_budget = steps;
+    }
+
+    /// The maximum number of loop steps a single tick may consume.
+    #[must_use]
+    pub fn step_budget(&self) -> usize {
+        self.step_budget
     }
 
     /// Installs a tracer; pass `None` to uninstall it.
@@ -154,13 +180,15 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                step_budget,
                 ..
             } = self;
             let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx = Context::with_tracer(world, blackboard, time, tracer_ref);
+            let mut ctx =
+                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
 
             for (service, status) in services.iter_mut().zip(service_status.iter_mut()) {
                 let mut service_ctx = ctx.service_context();
@@ -193,13 +221,15 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                step_budget,
                 ..
             } = self;
             let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx = Context::with_tracer(world, blackboard, time, tracer_ref);
+            let mut ctx =
+                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
 
             for (service, status) in services.iter_mut().zip(service_status.iter_mut()) {
                 let mut service_ctx = ctx.service_context();
@@ -240,13 +270,15 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                step_budget,
                 ..
             } = self;
             let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx = Context::with_tracer(world, blackboard, time, tracer_ref);
+            let mut ctx =
+                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
@@ -281,13 +313,15 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                step_budget,
                 ..
             } = self;
             let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx = Context::with_tracer(world, blackboard, time, tracer_ref);
+            let mut ctx =
+                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
@@ -393,14 +427,17 @@ impl<W> BehaviorTree<W> {
 
     /// Restores state from an ID-keyed snapshot.
     ///
-    /// The tree is reset first, then each node with a matching ID loads its own
-    /// state. Snapshot IDs not present in the tree, duplicate IDs, or rejected
-    /// state return an error. Nodes without IDs or without own-state support are
-    /// left in their reset state.
+    /// Version, duplicate tree IDs, and snapshot IDs not present in the tree are
+    /// checked before the tree is reset; a precheck failure leaves the tree
+    /// untouched. After the precheck, each node with a matching ID loads its own
+    /// state. A node rejecting its own state can leave the tree partially
+    /// restored; nodes without IDs or without own-state support are left in
+    /// their reset state.
     pub fn restore_by_id(
         &mut self,
         snapshot: &crate::snapshot::NodeIdSnapshot,
     ) -> Result<(), crate::snapshot::NodeIdSnapshotError> {
+        crate::snapshot::precheck_by_id(&self.root, &self.services, snapshot, true)?;
         let result = crate::snapshot::apply_by_id(&mut self.root, &mut self.services, snapshot);
         self.last_status = None;
         self.service_status.fill(None);
@@ -411,14 +448,16 @@ impl<W> BehaviorTree<W> {
     ///
     /// Snapshot entries without a matching ID are ignored, which makes this
     /// suitable for applying a snapshot after a configuration change that
-    /// renames or removes nodes. The tree is reset first; duplicate IDs in the
-    /// tree and rejected state still return an error, and a failed restore may
-    /// leave the tree partially restored. Returns the number of nodes that
-    /// loaded state.
+    /// renames or removes nodes. Version and duplicate-ID checks run before the
+    /// tree is reset; a precheck failure leaves the tree untouched. After the
+    /// precheck, the tree is reset and matching nodes load their state; a node
+    /// rejecting its own state can leave the tree partially restored. Returns
+    /// the number of nodes that loaded state.
     pub fn restore_by_id_matching(
         &mut self,
         snapshot: &crate::snapshot::NodeIdSnapshot,
     ) -> Result<usize, crate::snapshot::NodeIdSnapshotError> {
+        crate::snapshot::precheck_by_id(&self.root, &self.services, snapshot, false)?;
         let result =
             crate::snapshot::apply_by_id_matching(&mut self.root, &mut self.services, snapshot);
         self.last_status = None;
@@ -906,12 +945,16 @@ impl<W> Node<W> for Named<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::blackboard::Key;
     use crate::builder::BehaviorTreeBuilder;
+    use crate::decorator::{Limiter, Repeat};
     use crate::leaf::{Action, Condition};
+    use crate::snapshot::{NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError};
     use crate::trace::TraceEvent;
 
     use super::*;
@@ -936,6 +979,73 @@ mod tests {
         );
         assert!(description.children[1].id.is_none());
         assert!(description.to_dot().contains("first_id"));
+    }
+
+    #[test]
+    fn step_budget_can_be_read_and_replaced() {
+        let mut tree = BehaviorTree::new(Box::new(Action::<()>::new("ok", |_| Status::Success)))
+            .with_step_budget(7);
+        assert_eq!(tree.step_budget(), 7);
+        tree.set_step_budget(3);
+        assert_eq!(tree.step_budget(), 3);
+    }
+
+    #[test]
+    fn nested_repeats_share_one_tick_budget() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_in_action = Arc::clone(&calls);
+        let inner = Repeat::new(
+            NonZeroUsize::new(1_000).expect("non-zero"),
+            Box::new(Action::new("count", move |_| {
+                calls_in_action.fetch_add(1, Ordering::Relaxed);
+                Status::Success
+            })),
+        );
+        let outer = Repeat::new(NonZeroUsize::new(1_000).expect("non-zero"), Box::new(inner));
+        let mut tree = BehaviorTree::new(Box::new(outer)).with_step_budget(10);
+
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+        let first = calls.load(Ordering::Relaxed);
+        assert!((1..=10).contains(&first), "{first}");
+
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+        let second = calls.load(Ordering::Relaxed) - first;
+        assert!((1..=10).contains(&second), "{second}");
+    }
+
+    #[test]
+    fn failed_restore_by_id_keeps_the_tree_untouched() {
+        let mut tree = BehaviorTreeBuilder::<()>::new("restore")
+            .raw(Box::new(Limiter::new(
+                NonZeroUsize::new(2).expect("non-zero"),
+                Box::new(Action::new("ok", |_| Status::Success)),
+            )))
+            .build()
+            .expect("tree");
+
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
+        assert_eq!(tree.last_status(), Some(Status::Failure));
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(NodeId::new("missing"), Vec::new());
+        let snapshot = NodeIdSnapshot {
+            version: NODE_ID_SNAPSHOT_VERSION,
+            nodes,
+        };
+
+        let error = tree.restore_by_id(&snapshot).expect_err("unknown id");
+        assert!(
+            matches!(error, NodeIdSnapshotError::UnknownId(_)),
+            "{error}"
+        );
+
+        // The precheck must not reset the tree or clear its status.
+        assert_eq!(tree.last_status(), Some(Status::Failure));
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
     }
 
     #[test]

@@ -621,11 +621,11 @@ impl<W> Node<W> for ReactiveSelector<W> {
 
 /// Memory-based random selector node.
 ///
-/// When a new branch has to be chosen, a deterministic PRNG shuffles the child
-/// order; once a branch enters `Running`, subsequent ticks keep running it
-/// instead of discarding it on a re-roll. Only after a branch fails are the
-/// remaining branches tried randomly within the same tick (skipping the branch
-/// that just failed).
+/// When a new activation starts, a deterministic PRNG shuffles the child order.
+/// The order then stays fixed for the rest of that activation: once a branch
+/// enters `Running`, subsequent ticks keep running it, and if it fails, the
+/// remaining branches are tried in the already-shuffled order. A branch that
+/// failed during the activation is never retried in the same activation.
 ///
 /// The same `seed` and the same tick sequence produce the same order;
 /// `reset()` restores the initial seed.
@@ -635,6 +635,7 @@ pub struct RandomSelector<W> {
     seed: u64,
     rng: u64,
     order: Vec<usize>,
+    position: usize,
     current: Option<usize>,
 }
 
@@ -655,6 +656,7 @@ impl<W> RandomSelector<W> {
             seed,
             rng: seed,
             order,
+            position: 0,
             current: None,
         }
     }
@@ -687,6 +689,26 @@ impl<W> RandomSelector<W> {
             ctx.abort_child(index, &mut self.children[index], AbortReason::Preempted);
         }
     }
+
+    fn finish_activation(&mut self) {
+        self.current = None;
+        self.position = self.order.len();
+    }
+
+    /// Derives the next order position from the persisted order/current pair.
+    ///
+    /// The persisted state keeps the historical `(rng, order, current)` format:
+    /// while a branch is Running, the next branch to try is the one after it in
+    /// `order`, so the position is derived instead of stored.
+    fn position_for(order: &[usize], current: Option<usize>) -> Option<usize> {
+        match current {
+            Some(index) => order
+                .iter()
+                .position(|&candidate| candidate == index)
+                .map(|position| position + 1),
+            None => Some(0),
+        }
+    }
 }
 
 impl<W> Node<W> for RandomSelector<W> {
@@ -695,29 +717,27 @@ impl<W> Node<W> for RandomSelector<W> {
             return Status::Failure;
         }
 
-        let mut skip = None;
-
         if let Some(index) = self.current {
             match ctx.tick_child(index, &mut self.children[index]) {
                 Status::Success => {
-                    self.current = None;
+                    self.finish_activation();
                     return Status::Success;
                 }
+                Status::Running => return Status::Running,
                 Status::Failure => {
-                    skip = Some(index);
+                    // Continue with the branches after this one in the order
+                    // chosen for this activation; never reshuffle or retry.
                     self.current = None;
                 }
-                Status::Running => return Status::Running,
             }
+        } else {
+            self.shuffle();
+            self.position = 0;
         }
 
-        self.shuffle();
-
-        for position in 0..self.order.len() {
-            let index = self.order[position];
-            if skip == Some(index) {
-                continue;
-            }
+        while self.position < self.order.len() {
+            let index = self.order[self.position];
+            self.position += 1;
 
             match ctx.tick_child(index, &mut self.children[index]) {
                 Status::Failure => continue,
@@ -726,13 +746,13 @@ impl<W> Node<W> for RandomSelector<W> {
                     return Status::Running;
                 }
                 Status::Success => {
-                    self.current = None;
+                    self.finish_activation();
                     return Status::Success;
                 }
             }
         }
 
-        self.current = None;
+        self.finish_activation();
         Status::Failure
     }
 
@@ -744,6 +764,7 @@ impl<W> Node<W> for RandomSelector<W> {
 
     fn reset(&mut self) {
         self.current = None;
+        self.position = 0;
         self.rng = self.seed;
         for (index, slot) in self.order.iter_mut().enumerate() {
             *slot = index;
@@ -790,9 +811,13 @@ impl<W> Node<W> for RandomSelector<W> {
             }
             seen[index] = true;
         }
+        let Some(position) = Self::position_for(&order, current) else {
+            return false;
+        };
         self.rng = rng;
         self.order = order;
         self.current = current;
+        self.position = position;
         true
     }
 
@@ -826,6 +851,10 @@ impl<W> Node<W> for RandomSelector<W> {
             seen[index] = true;
         }
 
+        let Some(position) = Self::position_for(&order, current) else {
+            return false;
+        };
+
         if !load_children(&mut self.children, &children) {
             return false;
         }
@@ -833,6 +862,7 @@ impl<W> Node<W> for RandomSelector<W> {
         self.rng = rng;
         self.order = order;
         self.current = current;
+        self.position = position;
         true
     }
 }
@@ -940,30 +970,38 @@ impl<W> WeightedRandomSelector<W> {
     fn build_order(&mut self) {
         self.order.clear();
         self.position = 0;
+        self.order.extend(
+            self.weights
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &weight)| (weight > 0).then_some(index)),
+        );
 
-        let mut remaining: Vec<(usize, u32)> = self
-            .weights
+        // Sample without replacement in place, reusing `order` as the candidate
+        // pool. The picked entry is moved to the tail, which reproduces the
+        // historical push order after the final reverse and avoids allocating a
+        // temporary vector on every activation.
+        let mut remaining = self.order.len();
+        let mut total: u64 = self.order[..remaining]
             .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, weight)| *weight > 0)
-            .collect();
-
-        while !remaining.is_empty() {
-            let total: u64 = remaining.iter().map(|(_, weight)| u64::from(*weight)).sum();
+            .map(|&index| u64::from(self.weights[index]))
+            .sum();
+        while remaining > 0 {
             let mut draw = self.next_u64() % total;
             let mut picked = 0;
-            for (position, (_, weight)) in remaining.iter().enumerate() {
-                let weight = u64::from(*weight);
+            for (position, &index) in self.order[..remaining].iter().enumerate() {
+                let weight = u64::from(self.weights[index]);
                 if draw < weight {
                     picked = position;
                     break;
                 }
                 draw -= weight;
             }
-            let (index, _) = remaining.swap_remove(picked);
-            self.order.push(index);
+            self.order.swap(picked, remaining - 1);
+            total -= u64::from(self.weights[self.order[remaining - 1]]);
+            remaining -= 1;
         }
+        self.order.reverse();
     }
 
     fn finish_activation(&mut self) {
@@ -1494,7 +1532,12 @@ impl<W> Node<W> for IfThenElse<W> {
 ///
 /// The key is read on every tick. If the selected branch changes while the old
 /// branch is `Running`, the old branch is `abort → reset` first. A missing key
-/// or no matching branch returns `Failure`.
+/// or an unmatched value runs the default branch when one is configured,
+/// otherwise it returns `Failure`.
+///
+/// The default branch is stored as an extra child after the keyed branches, so
+/// it shows up in `children()`, descriptions and snapshots like any other
+/// child.
 pub struct Switch<W, K: Clone + PartialEq + Send + 'static> {
     name: String,
     key: Key<K>,
@@ -1509,7 +1552,9 @@ where
 {
     /// Creates a switch from typed branch keys and child nodes.
     ///
-    /// The `branches` vector supplies keys and children in matching order.
+    /// The `branches` vector supplies keys and children in matching order. If
+    /// duplicate keys are passed, the first matching branch wins; use
+    /// [`Switch::try_new`] to reject duplicates at build time.
     #[must_use]
     pub fn new(name: impl Into<String>, key: &Key<K>, branches: Vec<(K, BoxedNode<W>)>) -> Self {
         let mut keys = Vec::with_capacity(branches.len());
@@ -1527,11 +1572,55 @@ where
         }
     }
 
+    /// Creates a switch and rejects duplicate branch keys.
+    ///
+    /// The reported index is the position of the second occurrence. Prefer this
+    /// constructor when keys come from untrusted configuration.
+    pub fn try_new(
+        name: impl Into<String>,
+        key: &Key<K>,
+        branches: Vec<(K, BoxedNode<W>)>,
+    ) -> Result<Self, BuildError> {
+        let mut keys: Vec<K> = Vec::with_capacity(branches.len());
+        let mut children = Vec::with_capacity(branches.len());
+        for (index, (branch_key, child)) in branches.into_iter().enumerate() {
+            if keys.iter().any(|existing| existing == &branch_key) {
+                return Err(BuildError::DuplicateSwitchKey { index });
+            }
+            keys.push(branch_key);
+            children.push(child);
+        }
+        Ok(Self {
+            name: name.into(),
+            key: *key,
+            keys,
+            children,
+            active: None,
+        })
+    }
+
     /// Overrides the display name.
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
         self
+    }
+
+    /// Sets or replaces the branch used when the key is missing or unmatched.
+    #[must_use]
+    pub fn with_default(mut self, child: BoxedNode<W>) -> Self {
+        let default_index = self.keys.len();
+        if self.children.len() > default_index {
+            self.children[default_index] = child;
+        } else {
+            self.children.push(child);
+        }
+        self
+    }
+
+    /// The default branch index, when a default branch is configured.
+    fn default_index(&self) -> Option<usize> {
+        (self.children.len() > self.keys.len()).then_some(self.keys.len())
     }
 
     fn abort_active(&mut self, ctx: &mut Context<'_, W>) {
@@ -1549,7 +1638,8 @@ where
         let selected = ctx
             .blackboard_ref()
             .get(&self.key)
-            .and_then(|value| self.keys.iter().position(|key| key == value));
+            .and_then(|value| self.keys.iter().position(|key| key == value))
+            .or_else(|| self.default_index());
 
         if selected != self.active {
             if let Some(index) = self.active.take() {
@@ -2292,6 +2382,74 @@ mod tests {
     }
 
     #[test]
+    fn switch_uses_a_default_branch() {
+        static PHASE: Key<u32> = Key::new("test.switch.default.phase");
+        static MARK: Key<u32> = Key::new("test.switch.default.mark");
+
+        let branches = vec![(
+            1_u32,
+            Box::new(Action::<()>::new("one", |ctx| {
+                ctx.blackboard().set(&MARK, 1_u32);
+                Status::Success
+            })) as BoxedNode<()>,
+        )];
+        let default = Box::new(Action::<()>::new("default", |ctx| {
+            ctx.blackboard().set(&MARK, 99_u32);
+            Status::Success
+        }));
+        let mut node = Switch::new("switch", &PHASE, branches).with_default(default);
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+
+        // A missing key uses the default.
+        {
+            let mut context = ctx(&mut world, &mut board);
+            assert_eq!(node.tick(&mut context), Status::Success);
+        }
+        assert_eq!(board.get(&MARK), Some(&99));
+
+        // An unmatched key uses the default.
+        board.set(&PHASE, 2_u32);
+        {
+            let mut context = ctx(&mut world, &mut board);
+            assert_eq!(node.tick(&mut context), Status::Success);
+        }
+        assert_eq!(board.get(&MARK), Some(&99));
+
+        // A matching key uses its branch.
+        board.set(&PHASE, 1_u32);
+        {
+            let mut context = ctx(&mut world, &mut board);
+            assert_eq!(node.tick(&mut context), Status::Success);
+        }
+        assert_eq!(board.get(&MARK), Some(&1));
+    }
+
+    #[test]
+    fn switch_try_new_rejects_duplicate_keys() {
+        static PHASE: Key<u32> = Key::new("test.switch.dupes.phase");
+        let branches = vec![
+            (
+                1_u32,
+                Box::new(Action::<()>::new("one", |_| Status::Success)) as BoxedNode<()>,
+            ),
+            (
+                1_u32,
+                Box::new(Action::<()>::new("two", |_| Status::Success)) as BoxedNode<()>,
+            ),
+        ];
+
+        let error = Switch::try_new("switch", &PHASE, branches)
+            .err()
+            .expect("duplicate key");
+        assert!(
+            matches!(error, BuildError::DuplicateSwitchKey { index: 1 }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn sequence_is_memory_based() {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let calls_in_action = std::sync::Arc::clone(&calls);
@@ -2569,6 +2727,53 @@ mod tests {
         assert_eq!(tree.tick(&mut c), Status::Running);
         tree.abort(&mut c);
         assert_eq!(aborts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn random_selector_does_not_retry_failed_branches_in_one_activation() {
+        let a_calls = Arc::new(AtomicU32::new(0));
+        let b_calls = Arc::new(AtomicU32::new(0));
+        let c_calls = Arc::new(AtomicU32::new(0));
+
+        let a_calls_cb = Arc::clone(&a_calls);
+        let b_calls_cb = Arc::clone(&b_calls);
+        let c_calls_cb = Arc::clone(&c_calls);
+
+        let a = Action::<()>::new("a", move |_| {
+            a_calls_cb.fetch_add(1, Ordering::Relaxed);
+            Status::Failure
+        });
+        let b = Action::<()>::new("b", move |_| {
+            let attempt = b_calls_cb.fetch_add(1, Ordering::Relaxed);
+            if attempt == 0 {
+                Status::Running
+            } else {
+                Status::Failure
+            }
+        });
+        let c = Action::<()>::new("c", move |_| {
+            c_calls_cb.fetch_add(1, Ordering::Relaxed);
+            Status::Failure
+        });
+
+        let mut node = RandomSelector::new(
+            vec![Box::new(a) as BoxedNode<()>, Box::new(b), Box::new(c)],
+            7,
+        );
+        // Force a deterministic activation order: A fails, B runs, then C.
+        node.order = vec![0, 1, 2];
+        node.position = 0;
+        node.current = None;
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut context = ctx(&mut world, &mut board);
+
+        assert_eq!(node.tick(&mut context), Status::Running);
+        assert_eq!(node.tick(&mut context), Status::Failure);
+        assert_eq!(a_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(b_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(c_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

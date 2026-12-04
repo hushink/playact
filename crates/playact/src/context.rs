@@ -1,6 +1,7 @@
 //! The tick context.
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt;
 
 use crate::blackboard::Blackboard;
@@ -8,6 +9,45 @@ use crate::node::{BoxedNode, Kind, NodeId};
 use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, TraceEvent, Tracer};
+
+/// Default number of loop steps a tree may consume in one tick.
+///
+/// Shared by every [`Context`] created during a tick (including services and
+/// scoped subtrees). Loop-heavy nodes such as `Repeat` consume from this budget
+/// so nested loops cannot multiply into millions of child ticks in one frame.
+pub const DEFAULT_STEP_BUDGET: usize = 65_536;
+
+/// Per-tick loop budget shared by the root context and its child contexts.
+///
+/// The owning context keeps the `Cell` inline so a tick does not allocate; child
+/// contexts hold a shared reference to it.
+enum StepBudget<'a> {
+    Owned(Cell<usize>),
+    Shared(&'a Cell<usize>),
+}
+
+impl StepBudget<'_> {
+    fn get(&self) -> usize {
+        match self {
+            Self::Owned(cell) => cell.get(),
+            Self::Shared(cell) => (*cell).get(),
+        }
+    }
+
+    fn set(&self, steps: usize) {
+        match self {
+            Self::Owned(cell) => cell.set(steps),
+            Self::Shared(cell) => (*cell).set(steps),
+        }
+    }
+
+    fn cell(&self) -> &Cell<usize> {
+        match self {
+            Self::Owned(cell) => cell,
+            Self::Shared(cell) => cell,
+        }
+    }
+}
 
 struct TraceState<'a> {
     tracer: Option<&'a mut (dyn Tracer + Send)>,
@@ -40,6 +80,7 @@ pub struct Context<'a, W> {
     blackboard: &'a mut Blackboard,
     time: Time,
     trace: TraceState<'a>,
+    step_budget: StepBudget<'a>,
 }
 
 impl<'a, W> Context<'a, W> {
@@ -52,21 +93,62 @@ impl<'a, W> Context<'a, W> {
             blackboard,
             time,
             trace: TraceState::new(None),
+            step_budget: StepBudget::Owned(Cell::new(DEFAULT_STEP_BUDGET)),
         }
     }
 
+    /// Tracer-only constructor kept for unit tests that tick a node directly.
+    #[cfg(test)]
     pub(crate) fn with_tracer(
         world: &'a mut W,
         blackboard: &'a mut Blackboard,
         time: Time,
         tracer: Option<&'a mut (dyn Tracer + Send)>,
     ) -> Self {
+        Self::with_tracer_and_budget(world, blackboard, time, tracer, DEFAULT_STEP_BUDGET)
+    }
+
+    pub(crate) fn with_tracer_and_budget(
+        world: &'a mut W,
+        blackboard: &'a mut Blackboard,
+        time: Time,
+        tracer: Option<&'a mut (dyn Tracer + Send)>,
+        step_budget: usize,
+    ) -> Self {
         Self {
             world,
             blackboard,
             time,
             trace: TraceState::new(tracer),
+            step_budget: StepBudget::Owned(Cell::new(step_budget)),
         }
+    }
+
+    /// Consumes one loop step from the shared per-tick budget.
+    ///
+    /// Returns `false` when the budget is exhausted. Loop-heavy custom nodes
+    /// should check this before each iteration and return `Running` when it is
+    /// exhausted, so remaining work resumes on the next tick.
+    #[must_use]
+    pub fn consume_step(&mut self) -> bool {
+        let remaining = self.step_budget.get();
+        if remaining == 0 {
+            false
+        } else {
+            self.step_budget.set(remaining - 1);
+            true
+        }
+    }
+
+    /// Remaining loop steps for the current tick.
+    #[must_use]
+    pub fn steps_remaining(&self) -> usize {
+        self.step_budget.get()
+    }
+
+    /// Replaces the shared per-tick step budget.
+    pub fn set_step_budget(&mut self, steps: usize) {
+        self.step_budget.set(steps);
     }
 
     /// Mutable access to the world.
@@ -130,7 +212,6 @@ impl<'a, W> Context<'a, W> {
     /// Custom composites should use it too, otherwise that subtree will not
     /// appear in the Tracer path.
     pub fn tick_child(&mut self, index: usize, child: &mut BoxedNode<W>) -> Status {
-        let kind = child.kind();
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {
@@ -142,6 +223,7 @@ impl<'a, W> Context<'a, W> {
         if tracing {
             self.trace.path.push(index);
             let id = self.trace.current_id.as_ref();
+            let kind = child.kind();
             if let Some(tracer) = self.trace.tracer.as_mut() {
                 tracer.event(TraceEvent::Enter {
                     id,
@@ -157,6 +239,7 @@ impl<'a, W> Context<'a, W> {
 
         if tracing {
             let id = self.trace.current_id.as_ref();
+            let kind = child.kind();
             if let Some(tracer) = self.trace.tracer.as_mut() {
                 tracer.event(TraceEvent::Exit {
                     id,
@@ -180,7 +263,6 @@ impl<'a, W> Context<'a, W> {
     /// Built-in composite/decorator nodes use it for preemption, timeouts, and
     /// when a Parallel finishes.
     pub fn abort_child(&mut self, index: usize, child: &mut BoxedNode<W>, reason: AbortReason) {
-        let kind = child.kind();
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {
@@ -192,6 +274,7 @@ impl<'a, W> Context<'a, W> {
         if tracing {
             self.trace.path.push(index);
             let id = self.trace.current_id.as_ref();
+            let kind = child.kind();
             if let Some(tracer) = self.trace.tracer.as_mut() {
                 tracer.event(TraceEvent::Abort {
                     id,
@@ -214,7 +297,6 @@ impl<'a, W> Context<'a, W> {
     }
 
     pub(crate) fn tick_root(&mut self, root: &mut BoxedNode<W>) -> Status {
-        let kind = root.kind();
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {
@@ -223,27 +305,33 @@ impl<'a, W> Context<'a, W> {
             None
         };
 
-        if let Some(tracer) = self.trace.tracer.as_mut() {
-            tracer.event(TraceEvent::Enter {
-                id: self.trace.current_id.as_ref(),
-                name: root.name(),
-                kind,
-                path: &[],
-                time,
-            });
+        if self.trace.tracer.is_some() {
+            let kind = root.kind();
+            if let Some(tracer) = self.trace.tracer.as_mut() {
+                tracer.event(TraceEvent::Enter {
+                    id: self.trace.current_id.as_ref(),
+                    name: root.name(),
+                    kind,
+                    path: &[],
+                    time,
+                });
+            }
         }
 
         let status = root.tick(self);
 
-        if let Some(tracer) = self.trace.tracer.as_mut() {
-            tracer.event(TraceEvent::Exit {
-                id: self.trace.current_id.as_ref(),
-                name: root.name(),
-                kind,
-                path: &[],
-                status,
-                time,
-            });
+        if self.trace.tracer.is_some() {
+            let kind = root.kind();
+            if let Some(tracer) = self.trace.tracer.as_mut() {
+                tracer.event(TraceEvent::Exit {
+                    id: self.trace.current_id.as_ref(),
+                    name: root.name(),
+                    kind,
+                    path: &[],
+                    status,
+                    time,
+                });
+            }
         }
         if tracing {
             self.trace.current_id = previous_id;
@@ -258,11 +346,13 @@ impl<'a, W> Context<'a, W> {
     /// service subtrees do not enter the main tree's event path; callers should
     /// drop the returned context as soon as one service tick ends.
     pub(crate) fn service_context(&mut self) -> Context<'_, W> {
+        let step_budget = self.step_budget.cell();
         Context {
             world: &mut *self.world,
             blackboard: &mut *self.blackboard,
             time: self.time,
             trace: TraceState::new(None),
+            step_budget: StepBudget::Shared(step_budget),
         }
     }
 
@@ -270,16 +360,17 @@ impl<'a, W> Context<'a, W> {
         &'b mut self,
         blackboard: &'b mut Blackboard,
     ) -> Context<'b, W> {
+        let step_budget = self.step_budget.cell();
         Context {
             world: &mut *self.world,
             blackboard,
             time: self.time,
             trace: TraceState::scoped(),
+            step_budget: StepBudget::Shared(step_budget),
         }
     }
 
     pub(crate) fn abort_root(&mut self, root: &mut BoxedNode<W>, reason: AbortReason) {
-        let kind = root.kind();
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {
@@ -288,15 +379,18 @@ impl<'a, W> Context<'a, W> {
             None
         };
 
-        if let Some(tracer) = self.trace.tracer.as_mut() {
-            tracer.event(TraceEvent::Abort {
-                id: self.trace.current_id.as_ref(),
-                name: root.name(),
-                kind,
-                path: &[],
-                reason,
-                time,
-            });
+        if self.trace.tracer.is_some() {
+            let kind = root.kind();
+            if let Some(tracer) = self.trace.tracer.as_mut() {
+                tracer.event(TraceEvent::Abort {
+                    id: self.trace.current_id.as_ref(),
+                    name: root.name(),
+                    kind,
+                    path: &[],
+                    reason,
+                    time,
+                });
+            }
         }
 
         root.abort(self);
@@ -304,5 +398,39 @@ impl<'a, W> Context<'a, W> {
         if tracing {
             self.trace.current_id = previous_id;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_budget_is_exhaustible() {
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut context = Context::new(&mut world, &mut board, Time::ZERO);
+
+        assert_eq!(context.steps_remaining(), DEFAULT_STEP_BUDGET);
+        context.set_step_budget(2);
+        assert_eq!(context.steps_remaining(), 2);
+        assert!(context.consume_step());
+        assert!(context.consume_step());
+        assert!(!context.consume_step());
+        assert_eq!(context.steps_remaining(), 0);
+    }
+
+    #[test]
+    fn service_context_shares_the_step_budget() {
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut context = Context::new(&mut world, &mut board, Time::ZERO);
+        context.set_step_budget(2);
+
+        {
+            let mut service = context.service_context();
+            assert!(service.consume_step());
+        }
+        assert_eq!(context.steps_remaining(), 1);
     }
 }

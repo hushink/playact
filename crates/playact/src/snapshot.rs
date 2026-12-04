@@ -283,6 +283,51 @@ fn capture_node_by_id<W>(
     Ok(())
 }
 
+pub(crate) fn precheck_by_id<W>(
+    root: &BoxedNode<W>,
+    services: &[BoxedNode<W>],
+    snapshot: &NodeIdSnapshot,
+    deny_unknown: bool,
+) -> Result<(), NodeIdSnapshotError> {
+    if snapshot.version != NODE_ID_SNAPSHOT_VERSION {
+        return Err(NodeIdSnapshotError::UnsupportedVersion {
+            found: snapshot.version,
+            supported: NODE_ID_SNAPSHOT_VERSION,
+        });
+    }
+
+    let mut seen = BTreeSet::new();
+    collect_ids(root.as_ref(), &mut seen)?;
+    for service in services {
+        collect_ids(service.as_ref(), &mut seen)?;
+    }
+
+    if deny_unknown {
+        for id in snapshot.nodes.keys() {
+            if !seen.contains(id) {
+                return Err(NodeIdSnapshotError::UnknownId(String::from(id.as_str())));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_ids<W>(
+    node: &(dyn Node<W> + Send),
+    seen: &mut BTreeSet<NodeId>,
+) -> Result<(), NodeIdSnapshotError> {
+    if let Some(id) = node.id()
+        && !seen.insert(id.clone())
+    {
+        return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
+    }
+    for child in node.children() {
+        collect_ids(child.as_ref(), seen)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply_by_id<W>(
     root: &mut BoxedNode<W>,
     services: &mut [BoxedNode<W>],
@@ -482,6 +527,9 @@ pub(crate) mod state {
         fn decode(reader: &mut Reader<'_>) -> Option<Self> {
             let secs = u64::decode(reader)?;
             let nanos = u32::decode(reader)?;
+            if nanos >= 1_000_000_000 {
+                return None;
+            }
             Duration::from_secs(secs).checked_add(Duration::from_nanos(u64::from(nanos)))
         }
     }
@@ -990,5 +1038,63 @@ mod tests {
 
         let parsed = NodeIdSnapshot::from_json(&json).expect("parse snapshot");
         assert_eq!(parsed, snapshot);
+    }
+
+    type MixedState = (u64, Vec<u8>, Option<usize>, bool);
+
+    fn mixed_state() -> MixedState {
+        (42, alloc::vec![1, 2, 3], Some(7), true)
+    }
+
+    #[test]
+    fn state_decoder_rejects_truncated_and_trailing_bytes() {
+        let bytes = state::encode(&mixed_state());
+        assert_eq!(state::decode::<MixedState>(&bytes), Some(mixed_state()));
+
+        for end in 0..bytes.len() {
+            assert!(
+                state::decode::<MixedState>(&bytes[..end]).is_none(),
+                "a truncated state of {end} bytes must be rejected"
+            );
+        }
+
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(state::decode::<MixedState>(&trailing).is_none());
+    }
+
+    #[test]
+    fn state_decoder_rejects_oversized_lengths_and_invalid_tags() {
+        let oversized = ((1_u64 << 20) + 1).to_le_bytes();
+        assert!(state::decode::<Vec<u8>>(&oversized).is_none());
+        assert!(state::decode::<bool>(&[2]).is_none());
+        assert!(state::decode::<Option<u8>>(&[2]).is_none());
+
+        let mut invalid_duration = 0_u64.to_le_bytes().to_vec();
+        invalid_duration.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(state::decode::<Duration>(&invalid_duration).is_none());
+    }
+
+    #[test]
+    fn state_decoder_never_panics_on_random_bytes() {
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        for _ in 0..1_024 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let len = ((seed >> 32) as usize) % 33;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    seed as u8
+                })
+                .collect();
+
+            let _ = state::decode::<MixedState>(&bytes);
+            let _ = state::decode::<Vec<Option<Vec<u8>>>>(&bytes);
+            let _ = state::decode::<Duration>(&bytes);
+        }
     }
 }

@@ -37,6 +37,11 @@ pub enum BuildError {
         /// Structural path of the second occurrence.
         path: NodePath,
     },
+    /// A `Switch` has more than one branch for the same key.
+    DuplicateSwitchKey {
+        /// Index of the duplicate branch.
+        index: usize,
+    },
     /// Internal build state is inconsistent. Should not occur in normal use.
     InvalidTree {
         /// Error description.
@@ -57,6 +62,9 @@ impl fmt::Display for BuildError {
             ),
             Self::DuplicateNodeId { id, path } => {
                 write!(f, "duplicate node id `{id}` at {path}")
+            }
+            Self::DuplicateSwitchKey { index } => {
+                write!(f, "duplicate switch key at branch {index}")
             }
             Self::InvalidTree { message } => f.write_str(message),
         }
