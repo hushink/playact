@@ -181,6 +181,11 @@ pub enum ConfigBuildErrorKind {
         /// Configuration path of the second occurrence.
         path: String,
     },
+    /// The same branch value appears more than once in a switch configuration.
+    DuplicateSwitchValue {
+        /// Index of the duplicate branch.
+        index: usize,
+    },
     /// Unregistered custom kind.
     UnknownCustom {
         /// Custom kind.
@@ -207,6 +212,13 @@ pub enum ConfigBuildErrorKind {
     Custom {
         /// Error message.
         message: String,
+    },
+    /// A build or include limit was exceeded.
+    LimitExceeded {
+        /// Limit name, such as `max_nodes` or `max_includes`.
+        limit: &'static str,
+        /// Configured limit.
+        value: usize,
     },
     /// Include resolution failed.
     Include {
@@ -238,6 +250,9 @@ impl fmt::Display for ConfigBuildErrorKind {
             Self::DuplicateNodeId { id, path } => {
                 write!(f, "duplicate node id `{id}` at {path}")
             }
+            Self::DuplicateSwitchValue { index } => {
+                write!(f, "switch branch {index} duplicates an earlier value")
+            }
             Self::UnknownCustom { kind } => write!(f, "unknown custom kind `{kind}`"),
             Self::UnknownSubtreeTemplate { template } => {
                 write!(f, "unknown subtree template `{template}`")
@@ -246,6 +261,9 @@ impl fmt::Display for ConfigBuildErrorKind {
             Self::InvalidThreshold(error) => error.fmt(f),
             Self::InvalidTree { message } => f.write_str(message),
             Self::Custom { message } => f.write_str(message),
+            Self::LimitExceeded { limit, value } => {
+                write!(f, "build limit `{limit}` of {value} exceeded")
+            }
             Self::Include { path, message } => {
                 write!(f, "include `{path}` failed: {message}")
             }

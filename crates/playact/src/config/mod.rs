@@ -22,13 +22,17 @@ pub mod error;
 mod include;
 mod migrate;
 pub mod registry;
+#[cfg(feature = "yaml")]
+mod yaml;
 
 pub use error::{ConfigBuildError, ConfigBuildErrorKind, ConfigError, RegistryError};
-pub use include::{FsIncludeResolver, IncludeResolver};
+pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver};
 pub use migrate::{ConfigFormat, ConfigMigrator};
 #[cfg(feature = "schema")]
 pub use registry::NodeCategory;
 pub use registry::NodeRegistry;
+#[cfg(feature = "yaml")]
+pub use yaml::check_yaml_aliases;
 
 /// Configuration text parser. Automatically provided by the JSON/TOML/YAML/RON constructors.
 pub type TreeParser = fn(&str) -> Result<TreeSpec, ConfigError>;
@@ -55,6 +59,52 @@ impl Default for ValidationLimits {
         Self {
             max_depth: 64,
             max_nodes: 10_000,
+        }
+    }
+}
+
+/// Limits applied while building a tree, including include expansion.
+///
+/// [`ValidationLimits`] bounds each specification in isolation. `BuildLimits`
+/// additionally bounds the total work: every node built from the root,
+/// services, and recursively expanded includes counts toward [`max_nodes`],
+/// and every include resolution counts toward [`max_includes`]. This prevents
+/// a small include graph from amplifying into an unbounded build.
+///
+/// [`max_nodes`]: BuildLimits::max_nodes
+/// [`max_includes`]: BuildLimits::max_includes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildLimits {
+    /// Maximum structural depth of each specification (root or included).
+    pub max_depth: usize,
+    /// Maximum total number of nodes built, including expanded includes.
+    pub max_nodes: usize,
+    /// Maximum number of include resolutions in one build.
+    pub max_includes: usize,
+    /// Maximum include nesting depth.
+    pub max_include_depth: usize,
+}
+
+impl Default for BuildLimits {
+    fn default() -> Self {
+        let validation = ValidationLimits::default();
+        Self {
+            max_depth: validation.max_depth,
+            max_nodes: validation.max_nodes,
+            max_includes: 256,
+            max_include_depth: MAX_INCLUDE_DEPTH,
+        }
+    }
+}
+
+impl BuildLimits {
+    pub(crate) fn validation(self) -> ValidationLimits {
+        ValidationLimits {
+            max_depth: self.max_depth,
+            // Total node counts are enforced by the build itself, across the
+            // root, services, and expanded includes; per-spec validation only
+            // checks structural depth here.
+            max_nodes: usize::MAX,
         }
     }
 }
@@ -206,12 +256,15 @@ pub enum SpecNode {
         name: Option<String>,
         /// Registered switch key name.
         key: String,
-        /// Branch values paired one-to-one with `children`.
+        /// Branch values paired one-to-one with `children`; values must be unique.
         #[serde(default)]
         values: Vec<Value>,
         /// Child nodes.
         #[serde(default)]
         children: Vec<SpecNode>,
+        /// Optional default branch used when the key is missing or unmatched.
+        #[serde(default)]
+        default: Option<Box<SpecNode>>,
     },
     /// Utility selector driven by registered score functions.
     UtilitySelector {
@@ -580,12 +633,24 @@ impl SpecNode {
             | Self::Parallel { children, .. }
             | Self::Race { children, .. }
             | Self::MemParallel { children, .. }
-            | Self::Switch { children, .. }
             | Self::Custom { children, .. } => children
                 .iter()
                 .enumerate()
                 .map(|(index, child)| (format!("children[{index}]"), child))
                 .collect(),
+            Self::Switch {
+                children, default, ..
+            } => {
+                let mut entries: Vec<(String, &SpecNode)> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| (format!("children[{index}]"), child))
+                    .collect();
+                if let Some(default) = default {
+                    entries.push((String::from("default"), default.as_ref()));
+                }
+                entries
+            }
             Self::UtilitySelector { branches, .. } => branches
                 .iter()
                 .enumerate()
@@ -650,8 +715,15 @@ impl TreeSpec {
     }
 
     /// Parses from a YAML string.
+    ///
+    /// Aliases (`*name`) are rejected before deserialization. `serde_yaml_ng`
+    /// expands every alias while deserializing, and its repetition limit bounds
+    /// alias jumps rather than the size of the materialized value; a small
+    /// document could otherwise expand into an unbounded tree. Use `include`
+    /// for configuration reuse, or quote values that start with `*`.
     #[cfg(feature = "yaml")]
     pub fn from_yaml_str(input: &str) -> Result<Self, ConfigError> {
+        check_yaml_aliases(input)?;
         serde_yaml_ng::from_str(input).map_err(|error| ConfigError::new(error.to_string()))
     }
 
@@ -1538,6 +1610,62 @@ mod tests {
             error.kind(),
             ConfigBuildErrorKind::InvalidParams { .. }
         ));
+    }
+
+    #[test]
+    fn switch_config_supports_a_default_branch() {
+        static PHASE: crate::blackboard::Key<u32> =
+            crate::blackboard::Key::new("test.config.phase.default");
+
+        let mut registry = NodeRegistry::<()>::new();
+        registry.switch_key(PHASE).expect("register switch key");
+        registry
+            .action::<()>("fail", |_| |_: &mut Context<'_, ()>| Status::Failure)
+            .unwrap();
+        registry
+            .action::<()>("ok", |_| |_: &mut Context<'_, ()>| Status::Success)
+            .unwrap();
+
+        let spec = TreeSpec::from_json_str(
+            r#"{"root":{"type":"switch","key":"test.config.phase.default","values":[1],"children":[{"type":"action","name":"fail"}],"default":{"type":"action","name":"ok"}}}"#,
+        )
+        .expect("valid spec");
+        let mut tree = spec.build(&registry).expect("build tree");
+
+        let mut world = ();
+        tree.blackboard_mut().set(&PHASE, 1_u32);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
+
+        tree.blackboard_mut().set(&PHASE, 2_u32);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+
+        tree.blackboard_mut().clear_key(&PHASE);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+    }
+
+    #[test]
+    fn switch_config_rejects_duplicate_values() {
+        static PHASE: crate::blackboard::Key<u32> =
+            crate::blackboard::Key::new("test.config.phase.duplicate");
+
+        let mut registry = NodeRegistry::<()>::new();
+        registry.switch_key(PHASE).expect("register switch key");
+        registry
+            .action::<()>("ok", |_| |_: &mut Context<'_, ()>| Status::Success)
+            .unwrap();
+
+        let spec = TreeSpec::from_json_str(
+            r#"{"root":{"type":"switch","key":"test.config.phase.duplicate","values":[1,1],"children":[{"type":"action","name":"ok"},{"type":"action","name":"ok"}]}}"#,
+        )
+        .expect("valid spec");
+        let error = spec.build(&registry).err().expect("duplicate values");
+        assert!(
+            matches!(
+                error.kind(),
+                ConfigBuildErrorKind::DuplicateSwitchValue { index } if *index == 1
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

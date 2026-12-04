@@ -6,6 +6,9 @@ use std::sync::Mutex;
 
 use super::{ConfigError, ConfigFormat, ConfigMigrator, TreeParser, TreeSpec};
 
+/// Default per-file limit for [`FsIncludeResolver`]: 8 MiB.
+pub const DEFAULT_INCLUDE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Resolves an include path into a [`TreeSpec`].
 ///
 /// Implementations may read files, issue HTTP requests, or look up an in-memory
@@ -15,6 +18,15 @@ use super::{ConfigError, ConfigFormat, ConfigMigrator, TreeParser, TreeSpec};
 pub trait IncludeResolver {
     /// Resolves one include path.
     fn resolve(&self, path: &str) -> Result<TreeSpec, ConfigError>;
+
+    /// A stable identity for an include path, used for cycle detection.
+    ///
+    /// Returning the canonical file path lets the builder recognize the same
+    /// file spelled as `a.json`, `./a.json`, or `sub/../a.json`. The default
+    /// returns `None`; the builder then compares the raw include strings.
+    fn identity(&self, _path: &str) -> Option<PathBuf> {
+        None
+    }
 
     /// Files whose changes should trigger a hot reload, in addition to the root
     /// configuration file.
@@ -54,12 +66,16 @@ enum ParserMode {
 
 /// Resolver that reads include files from a base directory.
 ///
-/// Target paths are canonicalized and must still reside inside the base
-/// directory, which rejects `..`, absolute paths, and symlink escapes. The base
+/// Target paths are canonicalized and must resolve inside the base directory,
+/// which rejects symlink escapes and absolute paths that point outside it.
+/// Lexical `..` and absolute paths inside the base are accepted. Files larger
+/// than [`DEFAULT_INCLUDE_FILE_BYTES`] (8 MiB) are rejected; use
+/// [`FsIncludeResolver::with_max_file_bytes`] to change the limit. The base
 /// directory is canonicalized and checked for existence at construction time.
 pub struct FsIncludeResolver {
     base: PathBuf,
     parser: ParserMode,
+    max_file_bytes: usize,
     watched: Mutex<Vec<PathBuf>>,
 }
 
@@ -135,8 +151,17 @@ impl FsIncludeResolver {
         Ok(Self {
             base,
             parser,
+            max_file_bytes: DEFAULT_INCLUDE_FILE_BYTES,
             watched: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Overrides the maximum size of one include file; defaults to
+    /// [`DEFAULT_INCLUDE_FILE_BYTES`] (8 MiB).
+    #[must_use]
+    pub fn with_max_file_bytes(mut self, bytes: usize) -> Self {
+        self.max_file_bytes = bytes;
+        self
     }
 
     /// Reads JSON includes from the base directory.
@@ -170,6 +195,14 @@ impl FsIncludeResolver {
 }
 
 impl IncludeResolver for FsIncludeResolver {
+    fn identity(&self, path: &str) -> Option<PathBuf> {
+        self.base
+            .join(path)
+            .canonicalize()
+            .ok()
+            .filter(|canonical| canonical.starts_with(&self.base))
+    }
+
     fn resolve(&self, path: &str) -> Result<TreeSpec, ConfigError> {
         let candidate = self.base.join(path);
         let canonical = candidate
@@ -186,6 +219,19 @@ impl IncludeResolver for FsIncludeResolver {
             return Err(ConfigError::with_path(path, "include path is not a file"));
         }
 
+        let metadata = fs::metadata(&canonical)
+            .map_err(|error| ConfigError::with_path(path, format!("include metadata: {error}")))?;
+        if metadata.len() > self.max_file_bytes as u64 {
+            return Err(ConfigError::with_path(
+                path,
+                format!(
+                    "include file is {} bytes; limit is {} bytes",
+                    metadata.len(),
+                    self.max_file_bytes
+                ),
+            ));
+        }
+
         if let Ok(mut watched) = self.watched.lock()
             && !watched.contains(&canonical)
         {
@@ -194,6 +240,16 @@ impl IncludeResolver for FsIncludeResolver {
 
         let text = fs::read_to_string(&canonical)
             .map_err(|error| ConfigError::with_path(path, format!("read include: {error}")))?;
+        if text.len() > self.max_file_bytes {
+            return Err(ConfigError::with_path(
+                path,
+                format!(
+                    "include file is {} bytes; limit is {} bytes",
+                    text.len(),
+                    self.max_file_bytes
+                ),
+            ));
+        }
         let spec = match &self.parser {
             ParserMode::Fixed(parser) => parser(&text),
             ParserMode::Auto => parse_auto(&canonical, &text),

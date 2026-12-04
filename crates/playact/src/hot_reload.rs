@@ -16,6 +16,12 @@
 //!   removed, moved, or renamed according to their `NodeId` and structural path;
 //!   [`TreeWatcher::with_diff_history`] keeps a bounded history instead of only
 //!   the latest diff;
+//! - When a reload is applied through [`TreeWatcher::tick`] or
+//!   [`TreeWatcher::reload_now_with_world`], a Running old tree is aborted
+//!   before it is replaced; its blackboard is still available to abort
+//!   callbacks and is then moved to the new tree;
+//! - [`TreeWatcher::poll`] and [`TreeWatcher::reload_now`] have no world or time
+//!   and therefore cannot run abort callbacks;
 //! - Parse/build failure: the old tree stays untouched and the error is returned
 //!   to the caller;
 //! - Tracers are not preserved; reinstall them through [`TreeWatcher::tree_mut`]
@@ -45,12 +51,24 @@ use crate::status::Status;
 use crate::time::Time;
 use crate::tree::BehaviorTree;
 
+/// Default maximum size of a watched configuration file: 8 MiB.
+pub const DEFAULT_MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
+
 /// Hot reload error.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum HotReloadError {
     /// Failed to read the configuration file.
     Io(std::io::Error),
+    /// The configuration file exceeded the watcher's size limit.
+    ConfigTooLarge {
+        /// Watched path.
+        path: PathBuf,
+        /// Configured limit in bytes.
+        limit: usize,
+        /// Observed size in bytes.
+        actual: u64,
+    },
     /// Failed to parse the configuration text.
     Parse(ConfigError),
     /// Configuration parsed but building the behavior tree failed.
@@ -63,6 +81,15 @@ impl std::fmt::Display for HotReloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(f, "hot-reload I/O error: {error}"),
+            Self::ConfigTooLarge {
+                path,
+                limit,
+                actual,
+            } => write!(
+                f,
+                "hot-reload configuration `{}` is {actual} bytes; limit is {limit} bytes",
+                path.display()
+            ),
             Self::Parse(error) => write!(f, "hot-reload parse error: {error}"),
             Self::Build(error) => write!(f, "hot-reload build error: {error}"),
             Self::Watch(error) => write!(f, "hot-reload watch error: {error}"),
@@ -74,6 +101,7 @@ impl std::error::Error for HotReloadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::ConfigTooLarge { .. } => None,
             Self::Parse(error) => Some(error),
             Self::Build(error) => Some(error),
             Self::Watch(error) => Some(error),
@@ -126,6 +154,28 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
+fn read_config_text(path: &Path, limit: usize) -> Result<String, HotReloadError> {
+    if let Ok(metadata) = fs::metadata(path)
+        && metadata.len() > limit as u64
+    {
+        return Err(HotReloadError::ConfigTooLarge {
+            path: path.to_path_buf(),
+            limit,
+            actual: metadata.len(),
+        });
+    }
+
+    let text = fs::read_to_string(path)?;
+    if text.len() > limit {
+        return Err(HotReloadError::ConfigTooLarge {
+            path: path.to_path_buf(),
+            limit,
+            actual: text.len() as u64,
+        });
+    }
+    Ok(text)
+}
+
 fn collect_watched_includes(resolver: &dyn IncludeResolver) -> Vec<WatchedInclude> {
     resolver
         .watched_paths()
@@ -145,6 +195,10 @@ type TextParser = Arc<dyn Fn(&str) -> Result<TreeSpec, ConfigError> + Send + Syn
 /// by file name), so atomic saves that write a temp file and then rename it are
 /// also observed. Include files reported by the resolver are polled on every
 /// [`TreeWatcher::poll`], and a change to any of them triggers a reload too.
+///
+/// The initial configuration is limited to [`DEFAULT_MAX_CONFIG_BYTES`]
+/// (8 MiB); [`TreeWatcher::with_max_config_bytes`] changes the limit for later
+/// reloads. Every build is bounded by [`crate::config::BuildLimits::default`].
 pub struct TreeWatcher<W: 'static> {
     path: PathBuf,
     registry: NodeRegistry<W>,
@@ -155,6 +209,7 @@ pub struct TreeWatcher<W: 'static> {
     _watcher: RecommendedWatcher,
     events: Receiver<notify::Result<Event>>,
     debounce: Duration,
+    max_config_bytes: usize,
     pending_since: Option<Instant>,
     preserve_state: bool,
     last_restored: Option<usize>,
@@ -235,7 +290,7 @@ impl<W: 'static> TreeWatcher<W> {
         resolver: Option<Box<dyn IncludeResolver>>,
     ) -> Result<Self, HotReloadError> {
         let path = path.into();
-        let text = fs::read_to_string(&path)?;
+        let text = read_config_text(&path, DEFAULT_MAX_CONFIG_BYTES)?;
         let spec = parser.as_ref()(&text)?;
         let tree = match resolver.as_deref() {
             Some(resolver) => {
@@ -270,6 +325,7 @@ impl<W: 'static> TreeWatcher<W> {
             _watcher: watcher,
             events,
             debounce: Duration::from_millis(200),
+            max_config_bytes: DEFAULT_MAX_CONFIG_BYTES,
             pending_since: None,
             preserve_state: false,
             last_restored: None,
@@ -317,6 +373,16 @@ impl<W: 'static> TreeWatcher<W> {
     #[must_use]
     pub fn with_debounce(mut self, debounce: Duration) -> Self {
         self.debounce = debounce;
+        self
+    }
+
+    /// Overrides the maximum size of the configuration file read on reload.
+    ///
+    /// The initial file is limited by [`DEFAULT_MAX_CONFIG_BYTES`] (8 MiB);
+    /// this method applies to subsequent reloads.
+    #[must_use]
+    pub fn with_max_config_bytes(mut self, bytes: usize) -> Self {
+        self.max_config_bytes = bytes;
         self
     }
 
@@ -452,7 +518,51 @@ impl<W: 'static> TreeWatcher<W> {
     ///
     /// On a parse/build failure it returns an error and the old tree stays
     /// unchanged; retrying requires waiting for the next file event.
+    ///
+    /// This method has no world or time available, so it cannot abort a
+    /// Running old tree before replacing it. Use [`TreeWatcher::tick`] or
+    /// [`TreeWatcher::reload_now_with_world`] when external side effects from
+    /// the old tree must be cleaned up.
     pub fn poll(&mut self) -> Result<bool, HotReloadError> {
+        self.reload_if_ready(None)
+    }
+
+    /// Reloads from disk once immediately, without waiting for a file event or
+    /// debounce.
+    ///
+    /// Like [`TreeWatcher::poll`], this does not abort a Running old tree; use
+    /// [`TreeWatcher::reload_now_with_world`] for that.
+    pub fn reload_now(&mut self) -> Result<(), HotReloadError> {
+        self.pending_since = None;
+        self.reload_with_world(None)
+    }
+
+    /// Reloads from disk immediately and aborts a Running old tree first.
+    ///
+    /// `abort` runs before the old tree is replaced and before its blackboard is
+    /// moved to the new tree, so cleanup callbacks can still read old state.
+    pub fn reload_now_with_world(
+        &mut self,
+        world: &mut W,
+        time: Time,
+    ) -> Result<(), HotReloadError> {
+        self.pending_since = None;
+        self.reload_with_world(Some((world, time)))
+    }
+
+    /// Processes hot reload first, then ticks the current tree.
+    ///
+    /// If a reload is applied, the old Running tree is aborted before it is
+    /// replaced, so held keys and other external side effects are released.
+    /// If the reload fails, this returns an error and does not tick; to keep
+    /// using the old tree, tick it directly via [`TreeWatcher::tree_mut`], which
+    /// is still valid.
+    pub fn tick(&mut self, world: &mut W, time: Time) -> Result<Status, HotReloadError> {
+        self.reload_if_ready(Some((world, time)))?;
+        Ok(self.tree.tick(world, time))
+    }
+
+    fn reload_if_ready(&mut self, world: Option<(&mut W, Time)>) -> Result<bool, HotReloadError> {
         let mut relevant = false;
 
         while let Ok(event) = self.events.try_recv() {
@@ -478,29 +588,12 @@ impl<W: 'static> TreeWatcher<W> {
         }
 
         self.pending_since = None;
-        self.reload()?;
+        self.reload_with_world(world)?;
         Ok(true)
     }
 
-    /// Reloads from disk once immediately, without waiting for a file event or
-    /// debounce.
-    pub fn reload_now(&mut self) -> Result<(), HotReloadError> {
-        self.pending_since = None;
-        self.reload()
-    }
-
-    /// Processes hot reload first, then ticks the current tree.
-    ///
-    /// If the reload fails, this returns an error and does not tick; to keep
-    /// using the old tree, tick it directly via [`TreeWatcher::tree_mut`], which
-    /// is still valid.
-    pub fn tick(&mut self, world: &mut W, time: Time) -> Result<Status, HotReloadError> {
-        self.poll()?;
-        Ok(self.tree.tick(world, time))
-    }
-
-    fn reload(&mut self) -> Result<(), HotReloadError> {
-        let result = self.reload_inner();
+    fn reload_with_world(&mut self, world: Option<(&mut W, Time)>) -> Result<(), HotReloadError> {
+        let result = self.reload_inner(world);
         self.watched_includes = self
             .resolver
             .as_deref()
@@ -509,8 +602,8 @@ impl<W: 'static> TreeWatcher<W> {
         result
     }
 
-    fn reload_inner(&mut self) -> Result<(), HotReloadError> {
-        let text = fs::read_to_string(&self.path)?;
+    fn reload_inner(&mut self, world: Option<(&mut W, Time)>) -> Result<(), HotReloadError> {
+        let text = read_config_text(&self.path, self.max_config_bytes)?;
         let spec = self.parser.as_ref()(&text)?;
         let mut new_tree = match self.resolver.as_deref() {
             Some(resolver) => {
@@ -525,6 +618,10 @@ impl<W: 'static> TreeWatcher<W> {
         } else {
             None
         };
+
+        if let Some((world, time)) = world {
+            self.tree.abort(world, time);
+        }
 
         let board = std::mem::take(self.tree.blackboard_mut());
         *new_tree.blackboard_mut() = board;
@@ -575,10 +672,12 @@ impl<W: 'static> TreeWatcher<W> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use crate::blackboard::Key;
     use crate::command::CommandBuffer;
+    use crate::config::FsIncludeResolver;
     use crate::context::Context;
     use crate::status::Status;
     use crate::time::Time;
@@ -633,6 +732,40 @@ mod tests {
             .get_mut(&COMMANDS)
             .map(|buffer| buffer.drain().collect())
             .unwrap_or_default()
+    }
+
+    fn registry_with_hold(
+        aborts: Arc<AtomicU32>,
+        seen: Arc<Mutex<Option<u32>>>,
+    ) -> NodeRegistry<()> {
+        let mut registry = NodeRegistry::<()>::new();
+        registry
+            .custom::<()>(
+                "hold",
+                move |_params: (), _children: Vec<crate::node::BoxedNode<()>>| {
+                    let aborts = Arc::clone(&aborts);
+                    let seen = Arc::clone(&seen);
+                    Ok(Box::new(
+                        crate::leaf::Action::<()>::new("hold", |_| Status::Running).with_abort(
+                            move |ctx| {
+                                aborts.fetch_add(1, Ordering::Relaxed);
+                                *seen.lock().expect("seen lock") =
+                                    ctx.blackboard_ref().get(&MARKER).copied();
+                            },
+                        ),
+                    ))
+                },
+            )
+            .expect("register hold");
+        registry
+            .action::<()>("new", |_| {
+                move |ctx: &mut Context<'_, ()>| {
+                    push(ctx, "new");
+                    Status::Success
+                }
+            })
+            .expect("register new");
+        registry
     }
 
     fn legacy_migrator() -> ConfigMigrator {
@@ -1094,5 +1227,192 @@ mod tests {
 
         drop(watcher);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tick_aborts_a_running_tree_before_applying_a_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "playact_hot_reload_abort_{}_{}",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+        let root = dir.join("root.json");
+        let sub = dir.join("sub.json");
+        fs::write(
+            &root,
+            r#"{"version":1,"root":{"type":"include","path":"sub.json"}}"#,
+        )
+        .expect("write root");
+        fs::write(
+            &sub,
+            r#"{"version":1,"root":{"type":"custom","kind":"hold"}}"#,
+        )
+        .expect("write sub");
+
+        let aborts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(None));
+        let registry = registry_with_hold(Arc::clone(&aborts), Arc::clone(&seen));
+        let mut watcher = TreeWatcher::<()>::json_with_resolver(
+            &root,
+            registry,
+            FsIncludeResolver::json(&dir).expect("resolver"),
+        )
+        .expect("watcher")
+        .with_debounce(Duration::ZERO);
+
+        let mut world = ();
+        assert_eq!(
+            watcher.tick(&mut world, Time::ZERO).expect("initial tick"),
+            Status::Running
+        );
+        watcher.tree_mut().blackboard_mut().set(&MARKER, 42);
+
+        fs::write(
+            &sub,
+            r#"{"version":1,"root":{"type":"action","name":"new"}}"#,
+        )
+        .expect("write new sub");
+        assert_eq!(
+            watcher
+                .tick(&mut world, Time::from_millis(10, 10))
+                .expect("reload tick"),
+            Status::Success
+        );
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
+        assert_eq!(*seen.lock().expect("seen lock"), Some(42));
+        assert_eq!(drain(&mut watcher), vec!["new"]);
+
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_now_with_world_aborts_a_running_tree() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"custom","kind":"hold"}}"#,
+        )
+        .expect("write initial");
+
+        let aborts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(None));
+        let registry = registry_with_hold(Arc::clone(&aborts), Arc::clone(&seen));
+        let mut watcher = TreeWatcher::<()>::json(&path, registry).expect("watcher");
+
+        let mut world = ();
+        assert_eq!(
+            watcher.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Running
+        );
+        watcher.tree_mut().blackboard_mut().set(&MARKER, 7);
+
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"new"}}"#,
+        )
+        .expect("write new");
+        watcher
+            .reload_now_with_world(&mut world, Time::from_millis(10, 10))
+            .expect("world-aware reload");
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
+        assert_eq!(*seen.lock().expect("seen lock"), Some(7));
+        assert_eq!(
+            watcher.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Success
+        );
+        assert_eq!(drain(&mut watcher), vec!["new"]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_rejects_oversized_config_and_keeps_tree() {
+        let path = temp_path();
+        fs::write(&path, r#"{"root":{"type":"action","name":"old"}}"#).expect("write initial");
+
+        let mut watcher = TreeWatcher::<()>::json(&path, registry())
+            .expect("watcher")
+            .with_max_config_bytes(32);
+
+        let mut world = ();
+        assert_eq!(
+            watcher.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Success
+        );
+        assert_eq!(drain(&mut watcher), vec!["old"]);
+
+        fs::write(&path, "x".repeat(64)).expect("write oversized config");
+        let error = watcher.reload_now().expect_err("oversized config");
+        assert!(
+            matches!(error, HotReloadError::ConfigTooLarge { .. }),
+            "unexpected error: {error}"
+        );
+
+        // The old tree is still usable.
+        assert_eq!(
+            watcher.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Success
+        );
+        assert_eq!(drain(&mut watcher), vec!["old"]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    fn wide_config(actions: usize) -> String {
+        let children = (0..actions)
+            .map(|_| r#"{"type":"action","name":"old"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"version":1,"root":{{"type":"sequence","children":[{children}]}}}}"#)
+    }
+
+    #[test]
+    fn initial_config_over_build_limits_is_rejected() {
+        let path = temp_path();
+        fs::write(&path, wide_config(10_001)).expect("write wide config");
+
+        let error = TreeWatcher::<()>::json(&path, registry())
+            .err()
+            .expect("node budget");
+        assert!(
+            matches!(error, HotReloadError::Build(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("max_nodes"),
+            "unexpected error: {error}"
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_rejects_config_over_build_limits_and_keeps_tree() {
+        let path = temp_path();
+        fs::write(&path, r#"{"root":{"type":"action","name":"old"}}"#).expect("write initial");
+
+        let mut watcher = TreeWatcher::<()>::json(&path, registry()).expect("watcher");
+        let mut world = ();
+
+        fs::write(&path, wide_config(10_001)).expect("write wide config");
+        let error = watcher.reload_now().expect_err("node budget");
+        assert!(
+            matches!(error, HotReloadError::Build(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("max_nodes"),
+            "unexpected error: {error}"
+        );
+
+        assert_eq!(
+            watcher.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Success
+        );
+        assert_eq!(drain(&mut watcher), vec!["old"]);
+
+        let _ = fs::remove_file(&path);
     }
 }

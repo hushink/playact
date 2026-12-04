@@ -71,8 +71,11 @@ impl ConfigFormat {
             #[cfg(not(feature = "toml"))]
             Self::Toml => Err(ConfigError::new("TOML parsing requires the `toml` feature")),
             #[cfg(feature = "yaml")]
-            Self::Yaml => serde_yaml_ng::from_str(input)
-                .map_err(|error| ConfigError::new(format!("invalid YAML: {error}"))),
+            Self::Yaml => {
+                super::check_yaml_aliases(input)?;
+                serde_yaml_ng::from_str(input)
+                    .map_err(|error| ConfigError::new(format!("invalid YAML: {error}")))
+            }
             #[cfg(not(feature = "yaml"))]
             Self::Yaml => Err(ConfigError::new("YAML parsing requires the `yaml` feature")),
             #[cfg(feature = "ron")]
@@ -356,6 +359,15 @@ mod tests {
             .expect("migrated spec");
         assert_eq!(spec.version, CURRENT_VERSION);
         assert!(matches!(spec.root, super::super::SpecNode::Action { .. }));
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn yaml_aliases_are_rejected() {
+        let error = ConfigMigrator::new()
+            .parse_yaml_str("root: &a ok\nother: *a\n")
+            .expect_err("alias rejected");
+        assert!(error.to_string().contains("alias"), "{error}");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::blackboard::Key;
 use crate::composite::Switch;
 use crate::context::Context;
 use crate::contract::KeySpec;
+use crate::error::BuildError;
 use crate::event::EventKey;
 use crate::leaf::{Action, Condition, SetValue, TryAction, WaitForEvent};
 use crate::node::BoxedNode;
@@ -29,7 +30,12 @@ type Factory<W> =
 type PredicateFactory<W> =
     Box<dyn Fn(&Value) -> Result<BoxedPredicate<W>, ConfigBuildError> + Send + Sync>;
 type SwitchFactory<W> = Box<
-    dyn Fn(Option<&str>, &[Value], Vec<BoxedNode<W>>) -> Result<BoxedNode<W>, ConfigBuildError>
+    dyn Fn(
+            Option<&str>,
+            &[Value],
+            Vec<BoxedNode<W>>,
+            Option<BoxedNode<W>>,
+        ) -> Result<BoxedNode<W>, ConfigBuildError>
         + Send
         + Sync,
 >;
@@ -390,7 +396,7 @@ impl<W: 'static> NodeRegistry<W> {
     {
         let name = String::from(key.name());
         ensure_name_available(&self.switch_keys, "switch key", &name)?;
-        let factory: SwitchFactory<W> = Box::new(move |display_name, values, children| {
+        let factory: SwitchFactory<W> = Box::new(move |display_name, values, children, default| {
             if values.len() != children.len() {
                 return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
                     message: format!(
@@ -412,7 +418,18 @@ impl<W: 'static> NodeRegistry<W> {
             }
 
             let name = display_name.unwrap_or("Switch");
-            Ok(Box::new(Switch::new(name, &key, branches)))
+            let node = Switch::try_new(name, &key, branches).map_err(|error| match error {
+                BuildError::DuplicateSwitchKey { index } => {
+                    ConfigBuildError::new(ConfigBuildErrorKind::DuplicateSwitchValue { index })
+                }
+                other => ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+                    message: format!("{other}"),
+                }),
+            })?;
+            Ok(Box::new(match default {
+                Some(default) => node.with_default(default),
+                None => node,
+            }))
         });
         self.switch_keys.insert(name, factory);
         Ok(())
@@ -1064,9 +1081,10 @@ impl<W: 'static> NodeRegistry<W> {
         name: Option<&str>,
         values: &[Value],
         children: Vec<BoxedNode<W>>,
+        default: Option<BoxedNode<W>>,
     ) -> Result<BoxedNode<W>, ConfigBuildError> {
         match self.switch_keys.get(key) {
-            Some(factory) => factory(name, values, children),
+            Some(factory) => factory(name, values, children, default),
             None => Err(ConfigBuildError::new(
                 ConfigBuildErrorKind::UnknownSwitchKey {
                     key: key.to_string(),

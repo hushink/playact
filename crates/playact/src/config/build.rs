@@ -3,6 +3,7 @@
 use core::time::Duration;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::composite::{
@@ -22,7 +23,7 @@ use crate::tree::{BehaviorTree, Named};
 
 use super::error::{ConfigBuildError, ConfigBuildErrorKind};
 use super::registry::NodeRegistry;
-use super::{CURRENT_VERSION, IncludeResolver, MAX_INCLUDE_DEPTH, SpecNode, TreeSpec};
+use super::{BuildLimits, CURRENT_VERSION, IncludeResolver, SpecNode, TreeSpec};
 
 impl TreeSpec {
     /// Builds a behavior tree and its configured services using the registry;
@@ -30,32 +31,58 @@ impl TreeSpec {
     ///
     /// All parameters are deserialized at build time. Unknown registered names,
     /// invalid params, an unsupported version, or an invalid threshold all
-    /// return a [`ConfigBuildError`] carrying a path.
+    /// return a [`ConfigBuildError`] carrying a path. The build is bounded by
+    /// [`BuildLimits::default`].
     pub fn build<W: 'static>(
         &self,
         registry: &NodeRegistry<W>,
     ) -> Result<BehaviorTree<W>, ConfigBuildError> {
-        self.build_inner(registry, None)
+        self.build_with_limits(registry, BuildLimits::default())
+    }
+
+    /// Builds with explicit [`BuildLimits`]; returns an error if the
+    /// configuration contains `include`.
+    pub fn build_with_limits<W: 'static>(
+        &self,
+        registry: &NodeRegistry<W>,
+        limits: BuildLimits,
+    ) -> Result<BehaviorTree<W>, ConfigBuildError> {
+        self.build_inner(registry, None, limits)
     }
 
     /// Builds a behavior tree and its configured services with an include
     /// resolver.
     ///
     /// The resolver interprets `include` paths; the engine handles version
-    /// validation, cycle detection, and the maximum nesting depth
-    /// [`MAX_INCLUDE_DEPTH`].
+    /// validation, cycle detection (using [`IncludeResolver::identity`] when
+    /// available), depth limits, and the default [`BuildLimits`].
     pub fn build_with_resolver<W: 'static>(
         &self,
         registry: &NodeRegistry<W>,
         resolver: &dyn IncludeResolver,
     ) -> Result<BehaviorTree<W>, ConfigBuildError> {
-        self.build_inner(registry, Some(resolver))
+        self.build_with_resolver_and_limits(registry, resolver, BuildLimits::default())
+    }
+
+    /// Builds with an include resolver and explicit [`BuildLimits`].
+    ///
+    /// The node and include budgets are shared across the root, services, and
+    /// every recursively expanded include, so a small include graph cannot
+    /// amplify into an unbounded build.
+    pub fn build_with_resolver_and_limits<W: 'static>(
+        &self,
+        registry: &NodeRegistry<W>,
+        resolver: &dyn IncludeResolver,
+        limits: BuildLimits,
+    ) -> Result<BehaviorTree<W>, ConfigBuildError> {
+        self.build_inner(registry, Some(resolver), limits)
     }
 
     fn build_inner<'a, W: 'static>(
         &self,
         registry: &'a NodeRegistry<W>,
         resolver: Option<&'a dyn IncludeResolver>,
+        limits: BuildLimits,
     ) -> Result<BehaviorTree<W>, ConfigBuildError> {
         if self.version != CURRENT_VERSION {
             return Err(
@@ -67,12 +94,22 @@ impl TreeSpec {
             );
         }
 
+        self.validate(&limits.validation()).map_err(|error| {
+            let path = String::from(error.path().unwrap_or("root"));
+            ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+                message: error.to_string(),
+            })
+            .at(path)
+        })?;
+
         let ctx = BuildCtx {
             registry,
             resolver,
+            limits,
             depth: 0,
             stack: Vec::new(),
             seen_ids: Rc::new(RefCell::new(BTreeSet::new())),
+            budget: Rc::new(RefCell::new(BuildBudget::default())),
         };
         let root = build_node(&self.root, &ctx, "root")?;
         let name = self
@@ -101,12 +138,63 @@ impl TreeSpec {
     }
 }
 
+#[derive(Clone)]
+struct IncludeFrame {
+    path: String,
+    identity: Option<PathBuf>,
+}
+
+impl IncludeFrame {
+    fn matches(&self, path: &str, identity: Option<&Path>) -> bool {
+        match (&self.identity, identity) {
+            (Some(known), Some(candidate)) => known == candidate,
+            _ => self.path == path,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BuildBudget {
+    nodes: usize,
+    includes: usize,
+}
+
 struct BuildCtx<'a, W: 'static> {
     registry: &'a NodeRegistry<W>,
     resolver: Option<&'a dyn IncludeResolver>,
+    limits: BuildLimits,
     depth: usize,
-    stack: Vec<String>,
+    stack: Vec<IncludeFrame>,
     seen_ids: Rc<RefCell<BTreeSet<String>>>,
+    budget: Rc<RefCell<BuildBudget>>,
+}
+
+impl<W: 'static> BuildCtx<'_, W> {
+    fn charge_node(&self, path: &str) -> Result<(), ConfigBuildError> {
+        let mut budget = self.budget.borrow_mut();
+        budget.nodes += 1;
+        if budget.nodes > self.limits.max_nodes {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::LimitExceeded {
+                limit: "max_nodes",
+                value: self.limits.max_nodes,
+            })
+            .at(path));
+        }
+        Ok(())
+    }
+
+    fn charge_include(&self, path: &str) -> Result<(), ConfigBuildError> {
+        let mut budget = self.budget.borrow_mut();
+        budget.includes += 1;
+        if budget.includes > self.limits.max_includes {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::LimitExceeded {
+                limit: "max_includes",
+                value: self.limits.max_includes,
+            })
+            .at(path));
+        }
+        Ok(())
+    }
 }
 
 fn build_node<W: 'static>(
@@ -114,6 +202,8 @@ fn build_node<W: 'static>(
     ctx: &BuildCtx<'_, W>,
     path: &str,
 ) -> Result<BoxedNode<W>, ConfigBuildError> {
+    ctx.charge_node(path)?;
+
     match spec {
         SpecNode::Sequence { name, children } => {
             let node = Sequence::new(build_children(children, ctx, path)?);
@@ -203,10 +293,15 @@ fn build_node<W: 'static>(
             key,
             values,
             children,
+            default,
         } => {
             let children = build_children(children, ctx, path)?;
+            let default = match default {
+                Some(default) => Some(build_node(default, ctx, &format!("{path}.default"))?),
+                None => None,
+            };
             ctx.registry
-                .build_switch(key, name.as_deref(), values, children)
+                .build_switch(key, name.as_deref(), values, children, default)
                 .map_err(|error| error.at(path))
         }
         SpecNode::UtilitySelector {
@@ -513,21 +608,31 @@ fn build_node<W: 'static>(
                 .at(path));
             };
 
-            if ctx.stack.iter().any(|entry| entry == include_path) {
+            ctx.charge_include(path)?;
+
+            let identity = resolver.identity(include_path);
+            if ctx
+                .stack
+                .iter()
+                .any(|frame| frame.matches(include_path, identity.as_deref()))
+            {
+                let chain = ctx
+                    .stack
+                    .iter()
+                    .map(|frame| frame.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
                 return Err(ConfigBuildError::new(ConfigBuildErrorKind::Include {
                     path: include_path.clone(),
-                    message: format!(
-                        "include cycle: {} -> {include_path}",
-                        ctx.stack.join(" -> ")
-                    ),
+                    message: format!("include cycle: {chain} -> {include_path}"),
                 })
                 .at(path));
             }
 
-            if ctx.depth >= MAX_INCLUDE_DEPTH {
-                return Err(ConfigBuildError::new(ConfigBuildErrorKind::Include {
-                    path: include_path.clone(),
-                    message: format!("include nesting exceeds {MAX_INCLUDE_DEPTH}"),
+            if ctx.depth >= ctx.limits.max_include_depth {
+                return Err(ConfigBuildError::new(ConfigBuildErrorKind::LimitExceeded {
+                    limit: "max_include_depth",
+                    value: ctx.limits.max_include_depth,
                 })
                 .at(path));
             }
@@ -550,14 +655,29 @@ fn build_node<W: 'static>(
                 );
             }
 
+            included
+                .validate(&ctx.limits.validation())
+                .map_err(|error| {
+                    ConfigBuildError::new(ConfigBuildErrorKind::Include {
+                        path: include_path.clone(),
+                        message: format!("included configuration: {error}"),
+                    })
+                    .at(path)
+                })?;
+
             let mut stack = ctx.stack.clone();
-            stack.push(include_path.clone());
+            stack.push(IncludeFrame {
+                path: include_path.clone(),
+                identity,
+            });
             let nested = BuildCtx {
                 registry: ctx.registry,
                 resolver: ctx.resolver,
+                limits: ctx.limits,
                 depth: ctx.depth + 1,
                 stack,
                 seen_ids: Rc::clone(&ctx.seen_ids),
+                budget: Rc::clone(&ctx.budget),
             };
             let root = build_node(&included.root, &nested, include_path)?;
             let node_name = name.clone().unwrap_or_else(|| include_path.clone());
