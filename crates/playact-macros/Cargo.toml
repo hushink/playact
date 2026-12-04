@@ -7,6 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Proc-macro DSL and derives for the playact behavior tree engine"
+readme = "README.md"
 
 [lib]
 proc-macro = true

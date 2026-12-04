@@ -6,7 +6,8 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Schema, catalog, and lint tools for playact behavior trees"
+description = "Configuration linting, formatting, conversion, and migration tools for playact behavior trees"
+readme = "README.md"
 publish = false
 
 [lib]

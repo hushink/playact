@@ -1190,3 +1190,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
   blackboard access, construction, and describe output.
 - CI runs stable and MSRV 1.95 on Linux and Windows, an embedded no_std check,
   and warning-free builds for individual feature combinations.
+
+## License
+
+Apache-2.0. See [LICENSE](https://github.com/hushink/playact/blob/main/LICENSE).

@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A bilingual onboarding guide covering the tick model, interruption, config,
   hot reload, remote config, snapshots, and migrations, plus a `first_tree`
   example that runs in CI.
+- Package READMEs for `playact-cli` and `playact-macros`; the root README is
+  reorganized as a landing page, with the full CLI reference moved to its crate.
 - `BehaviorTree::with_step_budget` / `set_step_budget`, and
   `Context::consume_step` / `steps_remaining` for custom loop nodes.
 - `Switch::try_new` for duplicate-key validation and `Switch::with_default` for

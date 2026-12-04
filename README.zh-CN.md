@@ -1,6 +1,6 @@
 # playact
 
-**面向游戏自动化的类型安全、可扩展行为树引擎。**
+**面向游戏 AI 与自动化的类型安全、可扩展行为树引擎。**
 
 [English](README.md) | 简体中文
 
@@ -17,59 +17,16 @@
 > 本库不定义任何业务类型。`W`（世界）、`C`（命令）、`P`（配置参数）均由应用
 > 提供。公共 API 不暴露 `Any`，也不做字符串查表。
 
-详细 API 文档：**[crates/playact/README.zh-CN.md](crates/playact/README.zh-CN.md)**。
-English guide: **[crates/playact/README.md](crates/playact/README.md)**。
+## 快速开始
 
-## 核心特性
-
-- **唯一节点契约。** 所有节点实现 `tick(&mut Context<W>) -> Status`；控制节点
-  负责编排，叶子节点真正干活。任意嵌套、替换与复用都自然成立。
-- **类型安全。** `Key<T>` 黑板槽与构建期反序列化的配置参数；公共 API 不暴露
-  `Any`，也不做字符串查表。
-- **编译期树形校验。** typestate 构建器在编译期拒绝非法的根节点/装饰器子节点数量。
-- **可预测的 tick。** tick 内不 sleep、不引入 async runtime、不隐藏线程；长动作
-  返回 `Running`，下一帧继续。所有节点共享每 tick 的 step budget，`Repeat`
-  这类循环节点不会在一次 tick 内无限展开。
-- **可中断。** Running 子树被抢占时先 `abort` 清理，再 `reset`。
-- **可选集成。** 配置格式、热重载、远程配置、Tokio 任务、tracing、快照、共享
-  黑板、HTML inspector 与 proc-macro DSL。
-- **可移植核心。** 默认 `std` 构建零第三方依赖；关闭默认 feature 后使用
-  `no_std + alloc`。
-
-## 工作区结构
-
-| 路径 | 用途 |
-|---|---|
-| [`crates/playact`](crates/playact) | 引擎库：节点、构建器、黑板、配置、重载、异步适配器、快照 |
-| [`crates/playact-macros`](crates/playact-macros) | `bt!` proc-macro DSL |
-| [`crates/playact/examples`](crates/playact/examples) | 可运行的战斗 AI 示例 |
-| [`crates/playact/tests`](crates/playact/tests) | 公共 API 与确定性压力测试 |
-| [`crates/playact/benches`](crates/playact/benches) | 零第三方依赖微基准 |
-
-## 安装
+添加依赖：
 
 ```toml
 [dependencies]
 playact = "0.2"
 ```
 
-启用可选集成：
-
-```toml
-[dependencies]
-playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
-```
-
-使用 `no_std` 核心：
-
-```toml
-[dependencies]
-playact = { version = "0.2", default-features = false }
-```
-
-最低 Rust 版本：**1.95**（edition 2024）。
-
-## 快速开始
+构建一棵树、tick 一次并打印结果：
 
 ```rust
 use playact::prelude::*;
@@ -86,10 +43,43 @@ fn main() -> Result<(), BuildError> {
         .build()?;
 
     let mut world = ();
-    assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+    let status = tree.tick(&mut world, Time::ZERO);
+    println!("{status:?}");
+    assert_eq!(status, Status::Success);
     Ok(())
 }
 ```
+
+预期输出：
+
+```text
+Success
+```
+
+按需启用可选集成：
+
+```toml
+[dependencies]
+playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+```
+
+使用 `no_std + alloc` 核心时关闭默认 feature。最低 Rust 版本：**1.95**
+（edition 2024）。完整矩阵见 [Feature 矩阵](#feature-矩阵)。
+
+## 核心特性
+
+- **唯一节点契约。** 所有节点实现 `tick(&mut Context<W>) -> Status`；控制节点
+  负责编排，叶子节点真正干活。任意嵌套、替换与复用都自然成立。
+- **类型安全。** `Key<T>` 黑板槽与构建期反序列化的配置参数；公共 API 不暴露
+  `Any`，也不做字符串查表。
+- **编译期树形校验。** typestate 构建器在编译期拒绝非法的根节点/装饰器子节点数量。
+- **可预测、可中断的 tick。** tick 内不 sleep、不引入 async runtime、不隐藏线程；
+  长动作返回 `Running`，所有节点共享 step budget，循环节点不会无限展开。被抢占的
+  子树先 `abort` 清理，再 `reset`。
+- **可选集成。** 配置格式、热重载、远程配置、Tokio 任务、tracing、快照、共享
+  黑板、HTML inspector 与 proc-macro DSL。
+- **可移植核心。** 默认 `std` 构建零第三方依赖；关闭默认 feature 后使用
+  `no_std + alloc`。
 
 ## 能力概览
 
@@ -106,15 +96,18 @@ fn main() -> Result<(), BuildError> {
 | 配置 | `TreeSpec` + `NodeRegistry`、JSON/TOML/YAML/RON、typed 参数、include、应用提供与声明式版本迁移、注册表感知 JSON Schema（含描述、参数与 key 值）、Markdown 节点目录、校验、热重载、远程加载 |
 | 异步 | 运行时无关 `AsyncTask`、`ThreadTask`、可选 `TokioTask` |
 | 可移植性 | `no_std + alloc` 核心；可选集成按 feature 门控 |
-| 开发体验 | `bt!` DSL、`BtNode` derive、两个完整战斗 AI 示例、基准与确定性压力测试 |
+| 开发体验 | `bt!` DSL、`BtNode` derive、可运行的入门与战斗示例、CLI 工具、基准与确定性压力测试 |
 
-详细语义、注意事项与 API 示例见
-[crate 中文文档](crates/playact/README.zh-CN.md)。初次使用请从
-[入门指南](crates/playact/docs/guide.zh-CN.md)（[English](crates/playact/docs/guide.md)）
-开始：从第一棵树到配置、热重载、远程配置、快照与迁移。方法级用法、方法表与场景
-配方见[API 指南](crates/playact/docs/api.zh-CN.md)
-（[English](crates/playact/docs/api.md)）。所有配置节点及其字段见
-[配置参考](crates/playact/docs/config.zh-CN.md)（[English](crates/playact/docs/config.md)）。
+## 工作区结构
+
+| 路径 | 用途 |
+|---|---|
+| [`crates/playact`](crates/playact) | 引擎库：节点、构建器、黑板、配置、重载、异步适配器、快照。见 [crate 指南](crates/playact/README.zh-CN.md) |
+| [`crates/playact-cli`](crates/playact-cli) | 配置 CLI：lint、fmt、convert、bundle、graph、diff、migrate。见 [CLI 文档](crates/playact-cli/README.zh-CN.md) |
+| [`crates/playact-macros`](crates/playact-macros) | `bt!` proc-macro DSL 与 `BtNode` derive。见 [macros 文档](crates/playact-macros/README.zh-CN.md) |
+| [`crates/playact/examples`](crates/playact/examples) | 可运行的入门、战斗、配置、重载、inspector 与存档示例 |
+| [`crates/playact/tests`](crates/playact/tests) | 公共 API、解析边界与确定性压力测试 |
+| [`crates/playact/benches`](crates/playact/benches) | 零第三方依赖微基准 |
 
 ## 示例
 
@@ -156,79 +149,19 @@ cargo run -p playact --example config_lint --features config,schema,toml,yaml,ro
 
 ## CLI
 
-工作区包含 `playact-cli`（二进制 `playact`，不发布），提供配置工具：
+工作区包含 `playact-cli`（二进制 `playact`，不发布），用于配置工作：
 
 ```text
-cargo run -p playact-cli -- schema > schema.json
-cargo run -p playact-cli -- catalog --schema schema.json
-cargo run -p playact-cli -- lint --schema schema.json --json config/*.toml
-cargo run -p playact-cli -- lint --watch config/*.toml
-cargo run -p playact-cli -- convert config/a.json config/b.yaml
-cargo run -p playact-cli -- convert --recursive --format yaml config/root.json dist/config
-cargo run -p playact-cli -- bundle config/root.json dist/config
-cargo run -p playact-cli -- graph --output graph.mmd config/root.json
-cargo run -p playact-cli -- graph --format dot config/root.json
-cargo run -p playact-cli -- fmt config/*.toml
-cargo run -p playact-cli -- fmt --check config/*.toml
-cargo run -p playact-cli -- fmt --recursive config/root.json
-cargo run -p playact-cli -- fmt --check --recursive config/root.json
+cargo run -p playact-cli -- lint --schema schema.json config/*.toml
 cargo run -p playact-cli -- check --schema schema.json config/root.json
-cargo run -p playact-cli -- check --json config/root.json
-cargo run -p playact-cli -- migrate --manifest-schema > migrations.schema.json
-cargo run -p playact-cli -- migrate --report-schema > migrations.report.schema.json
-cargo run -p playact-cli -- migrate --plan-schema > migrations.plan.schema.json
-cargo run -p playact-cli -- migrate --schemas schemas/
-cargo run -p playact-cli -- migrate --init migrations.json
+cargo run -p playact-cli -- fmt --recursive config/root.json
+cargo run -p playact-cli -- convert --recursive --format yaml config/root.json dist/config
 cargo run -p playact-cli -- migrate --manifest migrations.json config/root.json
-cargo run -p playact-cli -- migrate --output dist/config --manifest migrations.json config/root.json
-cargo run -p playact-cli -- migrate --check --diff --patch --manifest migrations.json config/root.json
-cargo run -p playact-cli -- migrate --check --strict --manifest migrations.json config/root.json
-cargo run -p playact-cli -- migrate --check --strict-files --manifest migrations.json config/root.json
-cargo run -p playact-cli -- migrate --explain --manifest migrations.json
-cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
-cargo run -p playact-cli -- diff config/old.json config/new.json
-cargo run -p playact-cli -- diff --json config/old.toml config/new.toml
 ```
 
-`schema` 输出基础 `TreeSpec` schema。把 `NodeRegistry::json_schema()` 生成的
-注册表感知 schema 通过 `--schema` 传入，即可包含注册名称、描述与参数 schema；
-`catalog`、`lint`、`convert`、`bundle`、`fmt`、`check`、`migrate` 与 `diff` 均支持
-该选项。`lint` 支持 JSON/TOML/YAML/RON，递归解析并校验 `include`（基准目录默认为
-根文件父目录，也可用 `--include-base` 指定），支持多文件与 watch，任一文件无效时
-非零退出。`convert` 在写入目标格式前先校验输入及其 include；
-TOML 无法表示 null，因此转换为 TOML 时会省略取值为 null 的可选字段。不使用
-`--recursive` 时 include 路径会被保留而不会复制文件，转换后应保持在相同 include
-基准目录内或自行调整路径。`bundle` 在验证根配置及 include 图后，把根文件与所有被
-包含文件复制到空输出目录，不重写 include 字符串。输出目录必须位于 include 基准目录
-之外；加载 bundle 根文件时以该输出目录作为 include 基准目录。
-`convert --recursive --format FORMAT` 可写入新的或空的输出目录，会把 include 图中的
-每个文件转换为目标格式，并把 include 路径改写为新扩展名；加载转换后的根文件时以该
-输出目录作为 include 基准目录。`graph` 把节点结构与 include 关系渲染为 Mermaid
-（默认）或 DOT；缺失或无效的 include 会显示为错误节点。`fmt` 校验输入后按规范格式
-重写；被包含文件只做校验，除非显式传入或使用 `--recursive` 格式化整个 include 图。
-所有目标都会先在内存中完成校验与格式化，并在写入前对实际写入的字节重新校验；普通
-文件通过同目录临时文件 + 原子 rename 替换，写入失败时会恢复已写入的文件。
-`fmt --check` 不写文件，存在需要格式化的文件时非零退出。`check` 把 include 感知的
-校验与只读格式检查结合：所有通过 lint 的根文件和被包含文件必须已经是规范格式。存在
-lint 错误、无法格式化或需要格式化的文件时非零退出；`--json` 同时输出根配置的 lint
-报告与逐文件格式状态。`migrate` 按声明式清单对根配置及其 include 图执行字段重命名、
-值映射、删除、默认值与数值换算规则，校验迁移结果后原地写入变更文件，或用 `--output
-DIR` 暂存完整 include 图。整数换算在系数为整数时使用精确运算；超出范围的结果，以及
-对大于 2^53 的整数做小数换算，会被拒绝而不是静默舍入。`--check` 只报告不写文件，
-`--diff` 输出字段级变化，
-`--patch` 输出 unified diff，`--json` 输出包含变更、逐操作 `matched`/`changed`
-计数、相对来源清单路径与逐文件 `file_operations` 计数的逐根报告。`--strict` 在写入前
-要求每条已执行操作至少匹配并修改一个对象，否则失败；`--strict-files` 按文件应用
-零匹配检查。未启用 `--strict` 时，零效果操作只在人类可读输出中产生警告。
-`--manifest-schema`、`--report-schema` 与 `--plan-schema` 分别输出清单、报告与解释计划
-的 JSON Schema；`--schemas DIR` 将三者写入新的或空目录。`--init PATH` 按扩展名生成
-starter 清单。清单可通过 `include` 复用片段；片段按版本合并操作、每个文件只加载一次，
-且必须位于根清单所在目录内。`--explain [--json] --manifest migrations.json` 不读取配置，
-直接输出人类可读或 JSON 格式的片段来源与合并操作顺序。声明式规则无法表达任意 Rust
-迁移；这类逻辑仍应使用应用内的 `ConfigMigrator`。`diff` 先校验两个配置，再按路径报告
-节点、参数与 include 文件集合变化；子节点按 type 与 name/kind/key 匹配，插入与重排会
-报告为 moved，而不是后续索引全部变化。相对路径相同的 include 文件会递归比较，其变化
-带有 `file` 字段。存在差异时非零退出，并支持 `--json` 供审阅工具使用。
+全部命令、schema 与节点目录生成、迁移清单，以及原子写入和校验保证见
+[CLI 文档](crates/playact-cli/README.zh-CN.md)
+（[English](crates/playact-cli/README.md)）。
 
 ## Feature 矩阵
 
@@ -255,9 +188,24 @@ starter 清单。清单可通过 `include` 复用片段；片段按版本合并�
 | `macros` | `playact-macros` 的 `bt!` DSL 与 `BtNode` derive |
 | `full` | 以上全部 |
 
+检查嵌入式核心：
+
 ```text
 cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --lib
 ```
+
+## 文档
+
+- [入门指南](crates/playact/docs/guide.zh-CN.md)
+  （[English](crates/playact/docs/guide.md)）
+- [crate 指南与语义](crates/playact/README.zh-CN.md)
+  （[English](crates/playact/README.md)）
+- [API 指南](crates/playact/docs/api.zh-CN.md)
+  （[English](crates/playact/docs/api.md)）
+- [配置参考](crates/playact/docs/config.zh-CN.md)
+  （[English](crates/playact/docs/config.md)）
+- [docs.rs API 文档](https://docs.rs/playact)
+- [安全策略](SECURITY.md)
 
 ## 开发
 
@@ -271,16 +219,10 @@ cargo doc --workspace --all-features --no-deps
 cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --lib
 ```
 
-测试覆盖所有节点、构建器、配置层、重载、远程加载、快照、异步适配器、公共 API
-集成测试、doctest、compile-fail 检查与确定性随机压力测试。基准零第三方依赖，
-覆盖 tick、黑板读写、构建与 `describe`。另有零依赖测试校验 README 与 `docs/`
-中的相对 Markdown 链接是否存在。CI 覆盖 stable 与 MSRV 1.95、Linux 与 Windows、
-嵌入式 `no_std` 检查，以及各 feature 组合的零警告构建。
+测试与基准布局见 [crate 指南](crates/playact/README.zh-CN.md#测试与基准)。CI 在
+Linux 与 Windows 上覆盖 stable 和 MSRV 1.95，并检查嵌入式 `no_std` 目标与各
+feature 组合。
 
-## 文档
+## License
 
-- [入门指南](crates/playact/docs/guide.zh-CN.md)
-- [英文 API 指南](crates/playact/README.md)
-- [中文 API 指南](crates/playact/README.zh-CN.md)
-- [docs.rs API 参考](https://docs.rs/playact)
-- [安全策略](SECURITY.md)
+Apache-2.0，见 [LICENSE](LICENSE)。

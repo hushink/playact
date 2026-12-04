@@ -1117,3 +1117,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 - `benches/engine.rs` 是零第三方依赖的微基准，覆盖 tick、黑板、构建与 describe。
 - CI 覆盖 stable 与 MSRV 1.95、Linux 与 Windows、嵌入式 no_std 检查，以及各
   feature 组合的零警告构建。
+
+## License
+
+Apache-2.0，见 [LICENSE](https://github.com/hushink/playact/blob/main/LICENSE)。
