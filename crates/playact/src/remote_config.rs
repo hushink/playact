@@ -6,6 +6,20 @@
 //! thread calling `poll`/`tick`, so in high-latency environments move refreshing
 //! to a worker thread or use a custom `Client` with a timeout.
 //!
+//! # Security defaults
+//!
+//! - Only `http` and `https` URLs are accepted. The default client enables
+//!   `https_only` for `https` URLs, follows at most five redirects, requires
+//!   every redirect to stay on the same host, and rejects `https` -> `http`
+//!   downgrades. A custom client passed to [`RemoteTreeLoader::with_client`]
+//!   owns its redirect and TLS policy.
+//! - Response bodies are capped at [`MAX_REMOTE_CONFIG_BYTES`] and read with a
+//!   total deadline ([`DEFAULT_BODY_TIMEOUT`]); a slow trickle cannot block the
+//!   caller indefinitely.
+//! - A [`ResponseVerifier`] runs before parsing. `verify_with_context` receives
+//!   the final URL and status after redirects, and `verify_not_modified` handles
+//!   304 responses.
+//!
 //! Refresh semantics match hot reload:
 //! - Once a new configuration builds successfully it replaces the old tree (root
 //!   and configured services), blackboard data is preserved, and node-internal
@@ -17,6 +31,12 @@
 //!   removed, moved, or renamed according to their `NodeId` and structural path;
 //!   [`RemoteTreeLoader::with_diff_history`] keeps a bounded history instead of
 //!   only the latest diff;
+//! - When a refresh is applied through [`RemoteTreeLoader::tick`] or
+//!   [`RemoteTreeLoader::refresh_now_with_world`], a Running old tree is aborted
+//!   before it is replaced; its blackboard is still available to abort callbacks
+//!   and is then moved to the new tree;
+//! - [`RemoteTreeLoader::poll`] and [`RemoteTreeLoader::refresh_now`] have no
+//!   world or time and therefore cannot run abort callbacks;
 //! - On parse/build/network failure the old tree stays untouched and the error
 //!   is returned;
 //! - ETag / Last-Modified conditional requests are supported, and a 304 skips
@@ -46,6 +66,12 @@ use crate::tree::BehaviorTree;
 /// Maximum response body accepted from a remote configuration endpoint.
 pub const MAX_REMOTE_CONFIG_BYTES: usize = 1024 * 1024;
 
+/// Default total time allowed for reading one response body: 30 seconds.
+pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum number of redirects followed by the default client.
+const MAX_REDIRECTS: usize = 5;
+
 /// Verifies remote configuration responses before parsing.
 ///
 /// Implement this for signatures, MACs, allowlists, or other transport-level
@@ -54,6 +80,34 @@ pub const MAX_REMOTE_CONFIG_BYTES: usize = 1024 * 1024;
 pub trait ResponseVerifier: Send + Sync {
     /// Returns an error message when the response must be rejected.
     fn verify(&self, headers: &HeaderMap, body: &[u8]) -> Result<(), String>;
+
+    /// Verifies a response together with its final URL and status.
+    ///
+    /// The default delegates to [`ResponseVerifier::verify`]. Override this to
+    /// bind a signature or allowlist to the final URL after redirects, or to
+    /// reject unexpected statuses.
+    fn verify_with_context(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+        _final_url: &reqwest::Url,
+        _status: StatusCode,
+    ) -> Result<(), String> {
+        self.verify(headers, body)
+    }
+
+    /// Verifies a `304 Not Modified` response.
+    ///
+    /// A 304 has no body and skips [`verify`](ResponseVerifier::verify); it
+    /// reuses the previously verified configuration. Override this to enforce
+    /// freshness or reject stale responses.
+    fn verify_not_modified(
+        &self,
+        _headers: &HeaderMap,
+        _final_url: &reqwest::Url,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Remote configuration error.
@@ -62,8 +116,15 @@ pub trait ResponseVerifier: Send + Sync {
 pub enum RemoteConfigError {
     /// HTTP request or response error.
     Http(reqwest::Error),
+    /// The URL is not a supported HTTP or HTTPS URL.
+    InvalidUrl(String),
     /// Failed to read the response body.
     Io(std::io::Error),
+    /// Reading the response body exceeded the configured deadline.
+    BodyTimeout {
+        /// Configured deadline.
+        limit: Duration,
+    },
     /// The response body exceeded [`MAX_REMOTE_CONFIG_BYTES`].
     ResponseTooLarge {
         /// Maximum accepted body size.
@@ -83,7 +144,11 @@ impl std::fmt::Display for RemoteConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Http(error) => write!(f, "remote-config HTTP error: {error}"),
+            Self::InvalidUrl(message) => write!(f, "remote-config invalid URL: {message}"),
             Self::Io(error) => write!(f, "remote-config body read error: {error}"),
+            Self::BodyTimeout { limit } => {
+                write!(f, "remote-config body read exceeded {limit:?}")
+            }
             Self::ResponseTooLarge { limit } => {
                 write!(f, "remote-config response exceeds {limit} bytes")
             }
@@ -104,7 +169,11 @@ impl std::error::Error for RemoteConfigError {
             Self::Io(error) => Some(error),
             Self::Parse(error) => Some(error),
             Self::Build(error) => Some(error),
-            Self::ResponseTooLarge { .. } | Self::Verification(_) | Self::NotModified => None,
+            Self::InvalidUrl(_)
+            | Self::BodyTimeout { .. }
+            | Self::ResponseTooLarge { .. }
+            | Self::Verification(_)
+            | Self::NotModified => None,
         }
     }
 }
@@ -141,6 +210,7 @@ pub struct RemoteTreeLoader<W: 'static> {
     verifier: Option<Box<dyn ResponseVerifier>>,
     tree: BehaviorTree<W>,
     refresh_interval: Duration,
+    body_timeout: Duration,
     last_refresh: Instant,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -237,12 +307,18 @@ impl<W: 'static> RemoteTreeLoader<W> {
         resolver: Option<Box<dyn IncludeResolver>>,
         verifier: Option<Box<dyn ResponseVerifier>>,
     ) -> Result<Self, RemoteConfigError> {
-        let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+        let url = url.into();
+        let client = default_client(&url)?;
         Self::with_client_impl(client, url, registry, parser, resolver, verifier)
     }
 
     /// Creates a loader with a custom `Client`, which is convenient for
     /// configuring proxies, timeouts, and TLS.
+    ///
+    /// The caller owns the client's redirect and TLS policy; the default
+    /// same-host redirect restriction and `https_only` setting are not applied.
+    /// Use [`ResponseVerifier::verify_with_context`] to validate the final URL
+    /// when redirects are allowed.
     pub fn with_client(
         client: Client,
         url: impl Into<String>,
@@ -336,6 +412,7 @@ impl<W: 'static> RemoteTreeLoader<W> {
         verifier: Option<Box<dyn ResponseVerifier>>,
     ) -> Result<Self, RemoteConfigError> {
         let url = url.into();
+        validate_url(&url)?;
         let Some((tree, etag, last_modified)) = fetch(FetchRequest {
             client: &client,
             url: &url,
@@ -345,6 +422,7 @@ impl<W: 'static> RemoteTreeLoader<W> {
             verifier: verifier.as_deref(),
             etag: None,
             last_modified: None,
+            body_timeout: DEFAULT_BODY_TIMEOUT,
         })?
         else {
             return Err(RemoteConfigError::NotModified);
@@ -359,6 +437,7 @@ impl<W: 'static> RemoteTreeLoader<W> {
             verifier,
             tree,
             refresh_interval: Duration::from_secs(30),
+            body_timeout: DEFAULT_BODY_TIMEOUT,
             last_refresh: Instant::now(),
             etag,
             last_modified,
@@ -426,6 +505,18 @@ impl<W: 'static> RemoteTreeLoader<W> {
     #[must_use]
     pub fn with_refresh_interval(mut self, interval: Duration) -> Self {
         self.refresh_interval = interval;
+        self
+    }
+
+    /// Sets the maximum total time spent reading one response body.
+    ///
+    /// Defaults to [`DEFAULT_BODY_TIMEOUT`] (30 seconds). The deadline is
+    /// checked between reads, so a single blocked read is additionally bounded
+    /// by the HTTP client's per-operation timeout. This applies to subsequent
+    /// refreshes; the initial load uses the default.
+    #[must_use]
+    pub fn with_body_timeout(mut self, timeout: Duration) -> Self {
+        self.body_timeout = timeout;
         self
     }
 
@@ -549,18 +640,50 @@ impl<W: 'static> RemoteTreeLoader<W> {
 
     /// Fetches according to the refresh interval; returns `true` when a reload
     /// happened, `false` on 304 or when the interval has not elapsed.
+    ///
+    /// This method has no world or time available, so it cannot abort a Running
+    /// old tree before replacing it. Use [`RemoteTreeLoader::tick`] or
+    /// [`RemoteTreeLoader::refresh_now_with_world`] for that.
     pub fn poll(&mut self) -> Result<bool, RemoteConfigError> {
+        self.poll_with_world(None)
+    }
+
+    fn poll_with_world(
+        &mut self,
+        world: Option<(&mut W, Time)>,
+    ) -> Result<bool, RemoteConfigError> {
         if self.last_refresh.elapsed() < self.refresh_interval {
             return Ok(false);
         }
-        self.refresh_now()
+        self.refresh_with_world(world)
     }
 
     /// Fetches once immediately, ignoring the refresh interval.
     ///
     /// Returns `false` on 304, and `true` when a new tree built successfully and
-    /// replaced the old one.
+    /// replaced the old one. Like [`RemoteTreeLoader::poll`], this does not
+    /// abort a Running old tree; use
+    /// [`RemoteTreeLoader::refresh_now_with_world`] for that.
     pub fn refresh_now(&mut self) -> Result<bool, RemoteConfigError> {
+        self.refresh_with_world(None)
+    }
+
+    /// Fetches once immediately and aborts a Running old tree first.
+    ///
+    /// `abort` runs before the old tree is replaced and before its blackboard is
+    /// moved to the new tree, so cleanup callbacks can still read old state.
+    pub fn refresh_now_with_world(
+        &mut self,
+        world: &mut W,
+        time: Time,
+    ) -> Result<bool, RemoteConfigError> {
+        self.refresh_with_world(Some((world, time)))
+    }
+
+    fn refresh_with_world(
+        &mut self,
+        world: Option<(&mut W, Time)>,
+    ) -> Result<bool, RemoteConfigError> {
         self.last_refresh = Instant::now();
 
         let etag = self.etag.clone();
@@ -574,6 +697,7 @@ impl<W: 'static> RemoteTreeLoader<W> {
             verifier: self.verifier.as_deref(),
             etag: etag.as_deref(),
             last_modified: last_modified.as_deref(),
+            body_timeout: self.body_timeout,
         })?
         else {
             return Ok(false);
@@ -584,6 +708,10 @@ impl<W: 'static> RemoteTreeLoader<W> {
         } else {
             None
         };
+
+        if let Some((world, time)) = world {
+            self.tree.abort(world, time);
+        }
 
         let board = std::mem::take(self.tree.blackboard_mut());
         *new_tree.blackboard_mut() = board;
@@ -612,12 +740,67 @@ impl<W: 'static> RemoteTreeLoader<W> {
 
     /// Refreshes according to the interval first, then ticks the current tree.
     ///
+    /// If a refresh is applied, the old Running tree is aborted before it is
+    /// replaced, so held keys and other external side effects are released.
     /// On refresh failure it returns an error and does not tick; to keep using
     /// the old tree, use [`RemoteTreeLoader::tree_mut`] directly.
     pub fn tick(&mut self, world: &mut W, time: Time) -> Result<Status, RemoteConfigError> {
-        self.poll()?;
+        self.poll_with_world(Some((world, time)))?;
         Ok(self.tree.tick(world, time))
     }
+}
+
+fn validate_url(url: &str) -> Result<reqwest::Url, RemoteConfigError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|error| RemoteConfigError::InvalidUrl(format!("{url}: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(RemoteConfigError::InvalidUrl(format!(
+            "{url}: expected http or https"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn default_client(url: &str) -> Result<Client, RemoteConfigError> {
+    let parsed = validate_url(url)?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(secure_redirect_policy())
+        .https_only(parsed.scheme() == "https")
+        .build()?;
+    Ok(client)
+}
+
+fn secure_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let Some(previous) = attempt.previous().last() else {
+            return attempt.follow();
+        };
+        if redirect_target_allowed(previous, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect must stay on the same host and must not downgrade HTTPS")
+        }
+    })
+}
+
+fn redirect_target_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> bool {
+    if !matches!(next.scheme(), "http" | "https") {
+        return false;
+    }
+    if !same_host(previous, next) {
+        return false;
+    }
+    !(previous.scheme() == "https" && next.scheme() == "http")
+}
+
+fn same_host(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+    left.host_str()
+        .zip(right.host_str())
+        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
 }
 
 struct FetchRequest<'a, W: 'static> {
@@ -629,6 +812,7 @@ struct FetchRequest<'a, W: 'static> {
     verifier: Option<&'a dyn ResponseVerifier>,
     etag: Option<&'a str>,
     last_modified: Option<&'a str>,
+    body_timeout: Duration,
 }
 
 fn fetch<W: 'static>(request: FetchRequest<'_, W>) -> Result<Fetched<W>, RemoteConfigError> {
@@ -641,6 +825,7 @@ fn fetch<W: 'static>(request: FetchRequest<'_, W>) -> Result<Fetched<W>, RemoteC
         verifier,
         etag,
         last_modified,
+        body_timeout,
     } = request;
 
     let mut request = client.get(url);
@@ -652,7 +837,14 @@ fn fetch<W: 'static>(request: FetchRequest<'_, W>) -> Result<Fetched<W>, RemoteC
     }
 
     let response = request.send()?;
-    if response.status() == StatusCode::NOT_MODIFIED {
+    let final_url = response.url().clone();
+    let status = response.status();
+    if status == StatusCode::NOT_MODIFIED {
+        if let Some(verifier) = verifier {
+            verifier
+                .verify_not_modified(response.headers(), &final_url)
+                .map_err(RemoteConfigError::Verification)?;
+        }
         return Ok(None);
     }
 
@@ -660,21 +852,43 @@ fn fetch<W: 'static>(request: FetchRequest<'_, W>) -> Result<Fetched<W>, RemoteC
     let etag = header_string(&response, "etag");
     let last_modified = header_string(&response, "last-modified");
     let headers = response.headers().clone();
-
-    let mut body = Vec::new();
-    response
-        .take((MAX_REMOTE_CONFIG_BYTES as u64) + 1)
-        .read_to_end(&mut body)
-        .map_err(RemoteConfigError::Io)?;
-    if body.len() > MAX_REMOTE_CONFIG_BYTES {
+    if let Some(length) = response.content_length()
+        && length > MAX_REMOTE_CONFIG_BYTES as u64
+    {
         return Err(RemoteConfigError::ResponseTooLarge {
             limit: MAX_REMOTE_CONFIG_BYTES,
         });
     }
 
+    let deadline = Instant::now().checked_add(body_timeout);
+    let mut stream = response.take((MAX_REMOTE_CONFIG_BYTES as u64) + 1);
+    let mut body = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(RemoteConfigError::BodyTimeout {
+                limit: body_timeout,
+            });
+        }
+        let read = match stream.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(RemoteConfigError::Io(error)),
+        };
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+        if body.len() > MAX_REMOTE_CONFIG_BYTES {
+            return Err(RemoteConfigError::ResponseTooLarge {
+                limit: MAX_REMOTE_CONFIG_BYTES,
+            });
+        }
+    }
+
     if let Some(verifier) = verifier {
         verifier
-            .verify(&headers, &body)
+            .verify_with_context(&headers, &body, &final_url, status)
             .map_err(RemoteConfigError::Verification)?;
     }
 
@@ -706,6 +920,8 @@ fn header_string(response: &Response, name: &str) -> Option<String> {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     use crate::blackboard::Key;
@@ -759,6 +975,44 @@ mod tests {
 
     fn body(action: &str) -> String {
         format!(r#"{{"root":{{"type":"action","name":"{action}"}}}}"#)
+    }
+
+    fn custom_body(kind: &str) -> String {
+        format!(r#"{{"version":1,"root":{{"type":"custom","kind":"{kind}"}}}}"#)
+    }
+
+    fn registry_with_hold(
+        aborts: Arc<AtomicU32>,
+        seen: Arc<Mutex<Option<u32>>>,
+    ) -> NodeRegistry<()> {
+        let mut registry = NodeRegistry::<()>::new();
+        registry
+            .custom::<()>(
+                "hold",
+                move |_params: (), _children: Vec<crate::node::BoxedNode<()>>| {
+                    let aborts = Arc::clone(&aborts);
+                    let seen = Arc::clone(&seen);
+                    Ok(Box::new(
+                        crate::leaf::Action::<()>::new("hold", |_| Status::Running).with_abort(
+                            move |ctx| {
+                                aborts.fetch_add(1, Ordering::Relaxed);
+                                *seen.lock().expect("seen lock") =
+                                    ctx.blackboard_ref().get(&MARKER).copied();
+                            },
+                        ),
+                    ))
+                },
+            )
+            .expect("register hold");
+        registry
+            .action::<()>("new", |_| {
+                move |ctx: &mut Context<'_, ()>| {
+                    push(ctx, "new");
+                    Status::Success
+                }
+            })
+            .expect("register new");
+        registry
     }
 
     fn legacy_body(action: &str) -> String {
@@ -1108,6 +1362,34 @@ mod tests {
     }
 
     #[test]
+    fn tick_refresh_aborts_a_running_tree() {
+        let url = serve_sequence(vec![custom_body("hold"), body("new")]);
+        let aborts = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(None));
+        let mut loader = RemoteTreeLoader::<()>::json(
+            url,
+            registry_with_hold(Arc::clone(&aborts), Arc::clone(&seen)),
+        )
+        .expect("loader")
+        .with_refresh_interval(Duration::ZERO);
+
+        let mut world = ();
+        assert_eq!(
+            loader.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Running
+        );
+        loader.tree_mut().blackboard_mut().set(&MARKER, 9);
+
+        assert_eq!(
+            loader.tick(&mut world, Time::ZERO).expect("refresh tick"),
+            Status::Success
+        );
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
+        assert_eq!(*seen.lock().expect("seen lock"), Some(9));
+        assert_eq!(drain(&mut loader), vec!["new"]);
+    }
+
+    #[test]
     fn response_verifier_can_accept_or_reject_payloads() {
         let url = serve_sequence_with_headers(vec![body("old")], "X-Signature: good\r\n");
         let mut loader =
@@ -1128,5 +1410,261 @@ mod tests {
             error,
             RemoteConfigError::Verification(message) if message == "invalid signature"
         ));
+    }
+
+    fn serve_raw_response(response: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let address = listener.local_addr().expect("local address");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{address}/tree.json")
+    }
+
+    fn serve_redirect_then_body(location: &str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let address = listener.local_addr().expect("local address");
+        let location = location.to_owned();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{address}/tree.json")
+    }
+
+    fn serve_responses(responses: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let address = listener.local_addr().expect("local address");
+        thread::spawn(move || {
+            for response in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut request = [0_u8; 4096];
+                    let _ = stream.read(&mut request);
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+        });
+        format!("http://{address}/tree.json")
+    }
+
+    fn serve_then_trickle(first_body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let address = listener.local_addr().expect("local address");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    first_body.len(),
+                    first_body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for _ in 0..64 {
+                    if stream.write_all(b" ").is_err() || stream.flush().is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        });
+        format!("http://{address}/tree.json")
+    }
+
+    #[test]
+    fn rejects_non_http_urls() {
+        let error = RemoteTreeLoader::<()>::json("ftp://example.com/tree.json", registry())
+            .err()
+            .expect("invalid scheme");
+        assert!(matches!(error, RemoteConfigError::InvalidUrl(_)), "{error}");
+    }
+
+    #[test]
+    fn redirect_policy_restricts_hosts_and_schemes() {
+        let http_a = reqwest::Url::parse("http://example.com/a").expect("url");
+        let http_b = reqwest::Url::parse("http://example.com/b").expect("url");
+        let https_b = reqwest::Url::parse("https://example.com/b").expect("url");
+        let other = reqwest::Url::parse("https://other.example/b").expect("url");
+
+        assert!(redirect_target_allowed(&http_a, &http_b));
+        assert!(redirect_target_allowed(&http_a, &https_b));
+        assert!(!redirect_target_allowed(&https_b, &http_b));
+        assert!(!redirect_target_allowed(&http_b, &other));
+    }
+
+    #[test]
+    fn follows_same_host_redirects() {
+        let url = serve_redirect_then_body("/config.json", body("new"));
+        let mut loader = RemoteTreeLoader::<()>::json(url, registry()).expect("redirected loader");
+
+        let mut world = ();
+        assert_eq!(
+            loader.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Success
+        );
+        assert_eq!(drain(&mut loader), vec!["new"]);
+    }
+
+    #[test]
+    fn rejects_cross_host_redirects() {
+        let url = serve_raw_response(String::from(
+            "HTTP/1.1 302 Found\r\nLocation: http://localhost:1/tree.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ));
+        let error = RemoteTreeLoader::<()>::json(url, registry())
+            .err()
+            .expect("cross-host redirect");
+        assert!(matches!(error, RemoteConfigError::Http(_)), "{error}");
+    }
+
+    #[test]
+    fn body_read_deadline_stops_a_slow_trickle() {
+        let url = serve_then_trickle(body("old"));
+        let client = Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .expect("client");
+        let mut loader =
+            RemoteTreeLoader::<()>::with_client(client, url, registry(), TreeSpec::from_json_str)
+                .expect("loader")
+                .with_body_timeout(Duration::from_millis(80));
+
+        let error = loader.refresh_now().expect_err("body deadline");
+        assert!(
+            matches!(error, RemoteConfigError::BodyTimeout { .. }),
+            "{error}"
+        );
+    }
+
+    struct ContextVerifier {
+        expected_host: &'static str,
+        seen: Arc<Mutex<Option<String>>>,
+    }
+
+    impl ResponseVerifier for ContextVerifier {
+        fn verify(&self, _headers: &HeaderMap, _body: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn verify_with_context(
+            &self,
+            _headers: &HeaderMap,
+            _body: &[u8],
+            final_url: &reqwest::Url,
+            status: StatusCode,
+        ) -> Result<(), String> {
+            if status != StatusCode::OK {
+                return Err(format!("unexpected status {status}"));
+            }
+            if final_url.host_str() != Some(self.expected_host) {
+                return Err(format!("unexpected final URL {final_url}"));
+            }
+            *self.seen.lock().expect("seen lock") = Some(final_url.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn verifier_receives_the_final_url_and_status() {
+        let url = serve_sequence(vec![body("old")]);
+        let seen = Arc::new(Mutex::new(None));
+        let verifier = ContextVerifier {
+            expected_host: "127.0.0.1",
+            seen: Arc::clone(&seen),
+        };
+        RemoteTreeLoader::<()>::with_parser_and_verifier(
+            url,
+            registry(),
+            TreeSpec::from_json_str,
+            verifier,
+        )
+        .expect("context verifier");
+        assert!(seen.lock().expect("seen lock").is_some());
+
+        let url = serve_sequence(vec![body("old")]);
+        let error = RemoteTreeLoader::<()>::with_parser_and_verifier(
+            url,
+            registry(),
+            TreeSpec::from_json_str,
+            ContextVerifier {
+                expected_host: "example.com",
+                seen: Arc::new(Mutex::new(None)),
+            },
+        )
+        .err()
+        .expect("verifier rejects final URL");
+        assert!(
+            matches!(error, RemoteConfigError::Verification(_)),
+            "{error}"
+        );
+    }
+
+    struct RejectNotModified;
+
+    impl ResponseVerifier for RejectNotModified {
+        fn verify(&self, _headers: &HeaderMap, _body: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn verify_not_modified(
+            &self,
+            _headers: &HeaderMap,
+            _final_url: &reqwest::Url,
+        ) -> Result<(), String> {
+            Err(String::from("stale response"))
+        }
+    }
+
+    #[test]
+    fn verifier_sees_not_modified_responses() {
+        let first = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body("old").len(),
+            body("old")
+        );
+        let second = String::from(
+            "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let url = serve_responses(vec![first, second]);
+        let mut loader = RemoteTreeLoader::<()>::with_parser_and_verifier(
+            url,
+            registry(),
+            TreeSpec::from_json_str,
+            RejectNotModified,
+        )
+        .expect("loader");
+
+        let error = loader.refresh_now().expect_err("not modified rejected");
+        assert!(
+            matches!(error, RemoteConfigError::Verification(_)),
+            "{error}"
+        );
     }
 }

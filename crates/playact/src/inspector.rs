@@ -52,15 +52,20 @@
 //! [`Inspector::with_reload_report`]) to include the restored node count and any
 //! restore error.
 //!
-//! The server is a debug tool: it has no authentication, and the report exposes
-//! node names, IDs, and timings. Bind it to a loopback address and never expose
-//! it on an untrusted network.
+//! The server is a debug tool. It validates the `Host` header against a
+//! loopback/bound-address allowlist (which blocks DNS-rebinding reads), accepts
+//! requests without `Host` for HTTP/1.0 clients, and supports an optional
+//! bearer token through [`InspectorServer::with_auth_token`]. Responses set a
+//! restrictive Content-Security-Policy and related headers, and reads/writes
+//! have timeouts. The report exposes node names, IDs, and timings, and the
+//! server has no TLS; bind it to a loopback address and never expose it on an
+//! untrusted network.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -75,6 +80,8 @@ use crate::tree::{BehaviorTree, NodePath, TreeDescription};
 const MAX_CONNECTIONS_PER_POLL: usize = 8;
 /// Maximum time spent waiting for one request line before dropping the connection.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(25);
+/// Maximum time spent writing one response before dropping the connection.
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum request head accepted from a client.
 const MAX_REQUEST_BYTES: usize = 4096;
 /// Default browser refresh interval used by [`InspectorServer`].
@@ -205,9 +212,20 @@ impl<'a, W> Inspector<'a, W> {
 
 /// A nonblocking HTTP server for live inspection reports.
 ///
-/// The server uses only `std::net` and has no authentication. It is intended
-/// for local debugging: bind it to `127.0.0.1`, run it in a debug build, and do
-/// not expose it on an untrusted network.
+/// The server uses only `std::net`. It validates the `Host` header against a
+/// loopback/bound-address allowlist, which blocks DNS-rebinding reads from web
+/// pages. HTTP/1.1 requests must carry a `Host` header; HTTP/1.0 requests
+/// without one are accepted. Incomplete request heads are rejected instead of
+/// being parsed as truncated data. [`InspectorServer::with_allowed_hosts`]
+/// changes the allowlist, and [`InspectorServer::with_auth_token`] requires a
+/// bearer token for local multi-process isolation.
+///
+/// Responses include a restrictive Content-Security-Policy,
+/// `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY`. Reads and
+/// writes have timeouts, so a slow or non-reading client cannot stall the
+/// calling loop indefinitely. The server still has no TLS; bind it to
+/// `127.0.0.1`, run it in a debug build, and do not expose it on an untrusted
+/// network.
 ///
 /// Endpoints:
 ///
@@ -224,17 +242,40 @@ pub struct InspectorServer {
     listener: TcpListener,
     title: Option<String>,
     refresh_seconds: u64,
+    allowed_hosts: Vec<AllowedHost>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AllowedHost {
+    Name(String),
+    Ip(IpAddr),
 }
 
 impl InspectorServer {
     /// Binds the debug server; the listener is set to nonblocking mode.
+    ///
+    /// The default `Host` allowlist is `localhost`, `127.0.0.1`, `::1`, and the
+    /// bound IP address when it is not a wildcard address.
     pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
+        let bound = listener.local_addr()?;
+        let mut allowed_hosts = vec![
+            AllowedHost::Name(String::from("localhost")),
+            AllowedHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            AllowedHost::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        ];
+        let ip = bound.ip();
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            allowed_hosts.push(AllowedHost::Ip(ip));
+        }
         Ok(Self {
             listener,
             title: None,
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
+            allowed_hosts,
+            token: None,
         })
     }
 
@@ -257,11 +298,57 @@ impl InspectorServer {
         self
     }
 
+    /// Replaces the default `Host` allowlist.
+    ///
+    /// The default allows `localhost`, `127.0.0.1`, `::1`, and the bound IP
+    /// address when it is not a wildcard address. Entries may be host names or
+    /// IP literals, optionally with a port; an empty list rejects every request
+    /// that carries a `Host` header. HTTP/1.0 requests without a `Host` header
+    /// are still accepted, while HTTP/1.1 requests without one are rejected.
+    #[must_use]
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_hosts = hosts
+            .into_iter()
+            .map(|host| {
+                let host = host.into();
+                let trimmed = host.trim();
+                let normalized = normalize_host(trimmed).unwrap_or(trimmed);
+                if let Ok(ip) = normalized.parse::<IpAddr>() {
+                    AllowedHost::Ip(ip)
+                } else {
+                    AllowedHost::Name(normalized.to_ascii_lowercase())
+                }
+            })
+            .collect();
+        self
+    }
+
+    /// Requires a bearer token on every request.
+    ///
+    /// The token is accepted from `Authorization: Bearer <token>` or a
+    /// `token=<token>` query parameter (convenient for the HTML page). An empty
+    /// token leaves authentication disabled. Query tokens can appear in browser
+    /// history, so prefer the header for tooling; the token must be URL-safe
+    /// when it is passed as a query parameter and should fit in the request
+    /// head (4096 bytes total).
+    #[must_use]
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        let token = token.trim();
+        self.token = (!token.is_empty()).then(|| token.to_owned());
+        self
+    }
+
     /// Serves all pending requests and returns how many connections were handled.
     ///
     /// Call this from the driver loop, for example once per frame. Each
-    /// connection waits at most `REQUEST_READ_TIMEOUT` for its request line, so
-    /// a slow client can delay the loop briefly. At most
+    /// connection waits at most `REQUEST_READ_TIMEOUT` for its request line and
+    /// `RESPONSE_WRITE_TIMEOUT` for a response write, so a slow or non-reading
+    /// client can delay the loop only briefly. At most
     /// `MAX_CONNECTIONS_PER_POLL` connections are handled per call.
     ///
     /// One malformed or disconnected client is ignored; listener errors are
@@ -352,6 +439,7 @@ impl InspectorServer {
         report: Option<ReloadReport<'_>>,
     ) -> io::Result<()> {
         stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT))?;
+        stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))?;
         let mut buffer = [0_u8; MAX_REQUEST_BYTES];
         let read = match stream.read(&mut buffer) {
             Ok(0) => return Ok(()),
@@ -372,12 +460,73 @@ impl InspectorServer {
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or_default();
         let target = parts.next().unwrap_or("/");
-        #[cfg(feature = "diff-serde")]
+        let version = parts.next().unwrap_or_default();
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        #[cfg(not(feature = "diff-serde"))]
-        let path = target.split('?').next().unwrap_or(target);
         let is_get = method.eq_ignore_ascii_case("GET");
         let is_head = method.eq_ignore_ascii_case("HEAD");
+
+        // The server reads the request head once. Reject a partial head instead
+        // of parsing truncated data: a Host header pushed past the read buffer
+        // would otherwise be treated as absent and bypass the allowlist.
+        if !request.contains("\r\n\r\n") {
+            return write_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                "incomplete request head\n",
+                is_head,
+                false,
+            );
+        }
+
+        let host = match host_header(&request) {
+            Ok(host) => host,
+            Err(()) => {
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain; charset=utf-8",
+                    "invalid Host header\n",
+                    is_head,
+                    false,
+                );
+            }
+        };
+        if host.is_none() && version.eq_ignore_ascii_case("HTTP/1.1") {
+            return write_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                "missing Host header\n",
+                is_head,
+                false,
+            );
+        }
+        if let Some(host) = host
+            && !self.host_allowed(host)
+        {
+            return write_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                "host not allowed\n",
+                is_head,
+                false,
+            );
+        }
+        if let Some(expected) = &self.token {
+            let supplied = request_token(&request, query);
+            if !supplied.is_some_and(|token| constant_time_eq(token, expected)) {
+                return write_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    "missing or invalid token\n",
+                    is_head,
+                    true,
+                );
+            }
+        }
 
         let (status, content_type, body) = match (is_get || is_head, path) {
             (true, "/") => {
@@ -480,15 +629,19 @@ impl InspectorServer {
             ),
         };
 
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(head.as_bytes())?;
-        if !is_head {
-            stream.write_all(body.as_bytes())?;
-        }
-        stream.flush()
+        write_response(&mut stream, status, content_type, &body, is_head, false)
+    }
+
+    fn host_allowed(&self, raw: &str) -> bool {
+        let Some(host) = normalize_host(raw) else {
+            return false;
+        };
+        self.allowed_hosts.iter().any(|allowed| match allowed {
+            AllowedHost::Name(name) => host.eq_ignore_ascii_case(name),
+            AllowedHost::Ip(ip) => host
+                .parse::<IpAddr>()
+                .is_ok_and(|candidate| candidate == *ip),
+        })
     }
 }
 
@@ -506,6 +659,126 @@ fn parse_since(query: &str) -> Result<Option<u64>, InvalidSince> {
         }
     }
     Ok(None)
+}
+
+/// Reads the `Host` header, rejecting duplicate values.
+fn host_header(request: &str) -> Result<Option<&str>, ()> {
+    let mut host = None;
+    for line in request.lines().skip(1) {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+        {
+            if host.is_some() {
+                return Err(());
+            }
+            host = Some(value.trim());
+        }
+    }
+    Ok(host)
+}
+
+fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    for line in request.lines().skip(1) {
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((header, value)) = line.split_once(':')
+            && header.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+fn request_token<'a>(request: &'a str, query: &'a str) -> Option<&'a str> {
+    let bearer = header_value(request, "authorization").and_then(|value| {
+        let (scheme, token) = value.split_once(' ')?;
+        scheme
+            .eq_ignore_ascii_case("bearer")
+            .then_some(token.trim())
+    });
+    bearer.or_else(|| query_param(query, "token"))
+}
+
+fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then_some(value)
+    })
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+/// Strips an optional port and brackets from a `Host` value.
+fn normalize_host(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+        }
+        host
+    } else if raw.contains(':') {
+        let (host, port) = raw.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        host
+    } else {
+        raw
+    };
+
+    let host = host.trim_end_matches('.');
+    (!host.is_empty()).then_some(host)
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    head_only: bool,
+    unauthorized: bool,
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n",
+        body.len()
+    );
+    if unauthorized {
+        head.push_str("WWW-Authenticate: Bearer realm=\"playact\"\r\n");
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes())?;
+    if !head_only {
+        stream.write_all(body.as_bytes())?;
+    }
+    stream.flush()
 }
 
 /// The diff section to render: one diff or the full bounded history.
@@ -1935,6 +2208,230 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(body).expect("status json");
         assert_eq!(value["restored"], 0);
         assert_eq!(value["restore_error"], "quoted \"boom\"");
+    }
+
+    #[test]
+    fn server_rejects_foreign_and_malformed_hosts() {
+        let tree = tree("hosts");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: attacker.example\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        assert!(!response.contains("<!doctype html>"));
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost:not-a-port\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+    }
+
+    #[test]
+    fn server_rejects_truncated_heads_and_missing_http_1_1_hosts() {
+        let tree = tree("hosts");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        // The header terminator is missing from the request head.
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
+        );
+
+        // Headers end before a later Host line; the parser must not scan past
+        // the blank line and accept a Host that is not part of the head.
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nX-Pad: value\r\n\r\nHost: attacker.example\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
+        );
+
+        // HTTP/1.1 requires a Host header.
+        let response = request(&mut server, &tree, None, addr, "GET / HTTP/1.1\r\n\r\n");
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn server_survives_malformed_requests_and_invalid_utf8() {
+        let tree = tree("hosts");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        for case in [
+            "\r\n\r\n",
+            "GET\r\nHost: localhost\r\n\r\n",
+            "GET / HTTP/9.9\r\nHost: localhost\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\nHost: other\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: [::1\r\n\r\n",
+            "GET /?since=not-a-number HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ] {
+            let response = request(&mut server, &tree, None, addr, case);
+            assert!(response.starts_with("HTTP/1.1 "), "{case:?}: {response}");
+            assert!(!response.contains("500"), "{case:?}: {response}");
+        }
+
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        stream
+            .write_all(&[0xff, 0xfe, b'\r', b'\n', b'\r', b'\n'])
+            .expect("write request");
+        assert_eq!(server.poll(&tree, None).expect("poll"), 1);
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read response");
+        assert!(!response.windows(3).any(|window| window == b"500"));
+    }
+
+    #[test]
+    fn server_allows_loopback_hosts_and_missing_host() {
+        let tree = tree("hosts");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let response = request(
+                &mut server,
+                &tree,
+                None,
+                addr,
+                &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            );
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "{host}: {response}"
+            );
+        }
+
+        let response = request(&mut server, &tree, None, addr, "GET / HTTP/1.0\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    }
+
+    #[test]
+    fn server_allows_configured_hosts() {
+        let tree = tree("hosts");
+        let mut server = InspectorServer::bind("127.0.0.1:0")
+            .expect("bind")
+            .with_allowed_hosts(["debug.internal"]);
+        let addr = server.local_addr().expect("addr");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: debug.internal:1234\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+    }
+
+    #[test]
+    fn server_requires_the_configured_token() {
+        let tree = tree("auth");
+        let mut server = InspectorServer::bind("127.0.0.1:0")
+            .expect("bind")
+            .with_auth_token("s3cret");
+        let addr = server.local_addr().expect("addr");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET /status.json HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+        assert!(response.contains("WWW-Authenticate: Bearer"), "{response}");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET /status.json HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET /status.json HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET /status.json?token=s3cret HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    }
+
+    #[test]
+    fn server_sets_security_headers() {
+        let tree = tree("headers");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            response.contains("X-Content-Type-Options: nosniff"),
+            "{response}"
+        );
+        assert!(response.contains("Content-Security-Policy:"), "{response}");
+        assert!(response.contains("X-Frame-Options: DENY"), "{response}");
     }
 
     fn request<W>(
