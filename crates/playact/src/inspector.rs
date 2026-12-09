@@ -350,6 +350,23 @@ impl InspectorServer {
         self
     }
 
+    /// Like [`InspectorServer::with_auth_token`], but rejects an empty or
+    /// whitespace-only token instead of silently disabling authentication.
+    ///
+    /// Use this when the token comes from configuration or an environment
+    /// variable, where an empty value would otherwise turn authentication off
+    /// without an error.
+    pub fn try_with_auth_token(self, token: impl Into<String>) -> io::Result<Self> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "inspector bearer token must not be empty",
+            ));
+        }
+        Ok(self.with_auth_token(token))
+    }
+
     /// Serves all pending requests and returns how many connections were handled.
     ///
     /// Call this from the driver loop, for example once per frame. A request
@@ -2445,6 +2462,19 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+    }
+
+    #[test]
+    fn fallible_token_builder_rejects_empty_tokens() {
+        let server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let error = server
+            .try_with_auth_token("  ")
+            .err()
+            .expect("an empty token must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+
+        let server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        assert!(server.try_with_auth_token("s3cret").is_ok());
     }
 
     #[test]

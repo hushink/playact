@@ -1571,10 +1571,25 @@ fn run_diff(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     })
 }
 
+/// Replaces control characters in untrusted text before printing it to a
+/// terminal. Newlines and tabs are kept so multi-line parser messages stay
+/// readable; escape sequences cannot reach the terminal.
+fn sanitize_output(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 fn print_human_reports(reports: &[LintReport]) {
     for report in reports {
         if report.valid {
-            println!("{}: valid", report.file);
+            println!("{}: valid", sanitize_output(&report.file));
         } else {
             print_report_issues(report);
         }
@@ -1587,17 +1602,22 @@ fn print_report_issues(report: &LintReport) {
 }
 
 fn print_labeled_issues(label: &str, issues: &[LintIssue]) {
-    eprintln!("{label}:");
+    eprintln!("{}:", sanitize_output(label));
     for issue in issues {
         if let Some(file) = &issue.file {
             eprintln!(
-                "  {} error in `{file}` at `{}`: {}",
-                issue.source, issue.path, issue.message
+                "  {} error in `{}` at `{}`: {}",
+                issue.source,
+                sanitize_output(file),
+                sanitize_output(&issue.path),
+                sanitize_output(&issue.message)
             );
         } else {
             eprintln!(
                 "  {} error at `{}`: {}",
-                issue.source, issue.path, issue.message
+                issue.source,
+                sanitize_output(&issue.path),
+                sanitize_output(&issue.message)
             );
         }
     }

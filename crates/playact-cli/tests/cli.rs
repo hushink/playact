@@ -2925,6 +2925,38 @@ fn graph_refuses_to_write_through_a_symbolic_link() {
 }
 
 #[test]
+fn lint_rejects_an_oversized_file() {
+    let directory = TempDir::new();
+    let content = "x".repeat((8 * 1024 * 1024) + 1);
+    let path = directory.write("big.json", &content);
+
+    let output = run(&["lint", path.to_str().expect("path")]);
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("limit"), "{stderr}");
+}
+
+#[test]
+fn lint_output_strips_control_characters() {
+    let directory = TempDir::new();
+    let path = directory.write("bad.toml", "bad = \u{1b}]0;pwn\u{7}");
+
+    let output = run(&["lint", path.to_str().expect("path")]);
+
+    assert!(!output.status.success(), "{output:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains('\u{1b}') && !combined.contains('\u{7}'),
+        "control characters must not reach the terminal: {combined:?}"
+    );
+}
+
+#[test]
 fn lint_stops_before_schema_checking_an_oversized_document() {
     let directory = TempDir::new();
     let children = vec![r#"{"type":"action","name":"a"}"#; 10_001];

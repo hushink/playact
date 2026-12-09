@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::node::{BoxedNode, Node, NodeId};
+use crate::node::{BoxedNode, Kind, Node, NodeId};
 
 /// Current structural snapshot format version.
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -276,6 +276,14 @@ fn capture_node_by_id<W>(
         }
     }
 
+    // Dynamic subtrees are created at runtime and have no stable position in
+    // the snapshot; the module contract excludes them from ID-keyed snapshots.
+    // They also have no `children_mut`, so capturing them could never be
+    // restored and would surface as a spurious `UnknownId`.
+    if node.kind() == Kind::SubtreeSlot {
+        return Ok(());
+    }
+
     for child in node.children() {
         capture_node_by_id(child.as_ref(), nodes, seen)?;
     }
@@ -321,6 +329,9 @@ fn collect_ids<W>(
         && !seen.insert(id.clone())
     {
         return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
+    }
+    if node.kind() == Kind::SubtreeSlot {
+        return Ok(());
     }
     for child in node.children() {
         collect_ids(child.as_ref(), seen)?;

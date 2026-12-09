@@ -397,13 +397,29 @@ fn node_detail<'a>(object: &'a serde_json::Map<String, Value>, kind: &str) -> Op
 }
 
 fn value_label(value: &Value) -> String {
-    if let Some(object) = value.as_object()
+    let label = if let Some(object) = value.as_object()
         && let Some(kind) = object.get("type").and_then(Value::as_str)
     {
-        return node_detail(object, kind)
-            .map_or_else(|| kind.to_string(), |detail| format!("{kind}: {detail}"));
-    }
-    truncate(&value.to_string(), 160)
+        node_detail(object, kind)
+            .map_or_else(|| kind.to_string(), |detail| format!("{kind}: {detail}"))
+    } else {
+        truncate(&value.to_string(), 160)
+    };
+    sanitize_controls(&label)
+}
+
+/// Replaces control characters in node names and kind labels before they are
+/// printed to a terminal.
+fn sanitize_controls(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 fn truncate(text: &str, limit: usize) -> String {
@@ -491,6 +507,17 @@ fn walk_includes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn value_labels_strip_control_characters() {
+        let value = serde_json::json!({"type": "action", "name": "a\u{1b}]0;b"});
+        let label = super::value_label(&value);
+        assert!(
+            !label.contains('\u{1b}'),
+            "control characters must not reach the terminal: {label:?}"
+        );
+        assert!(label.contains("action"), "{label}");
+    }
+
     use super::*;
     use serde_json::json;
 

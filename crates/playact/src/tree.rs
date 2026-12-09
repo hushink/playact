@@ -1021,6 +1021,48 @@ mod tests {
         assert!((1..=10).contains(&second), "{second}");
     }
 
+    struct StatefulLeaf;
+
+    impl Node<()> for StatefulLeaf {
+        fn tick(&mut self, _ctx: &mut Context<'_, ()>) -> Status {
+            Status::Running
+        }
+
+        fn save_own_state(&self) -> Option<Vec<u8>> {
+            Some(Vec::new())
+        }
+
+        fn load_own_state(&mut self, _state: &[u8]) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn id_snapshot_skips_subtree_slot_dynamic_subtrees() {
+        static PHASE: Key<u32> = Key::new("test.tree.snapshot_phase");
+        let mut tree = BehaviorTree::new(Box::new(crate::subtree::SubtreeSlot::<(), u32>::new(
+            "slot",
+            &PHASE,
+            |_| {
+                Box::new(crate::node::IdentifiedNode::new(
+                    "inner",
+                    Box::new(StatefulLeaf),
+                ))
+            },
+        )));
+
+        tree.blackboard_mut().set(&PHASE, 1_u32);
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+
+        let snapshot = tree.snapshot_by_id().expect("snapshot");
+        assert!(
+            snapshot.nodes.keys().all(|id| id.as_str() != "inner"),
+            "dynamic subtree IDs must not be captured: {:?}",
+            snapshot.nodes.keys().collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn failed_restore_keeps_running_state_for_abort() {
         let aborts = Arc::new(AtomicU32::new(0));

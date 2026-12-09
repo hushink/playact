@@ -486,16 +486,41 @@ fn graph_path(path: &Path) -> String {
 }
 
 fn escape_mermaid(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('|', "&#124;")
-        .replace(['\r', '\n'], " ")
+    sanitize_controls(
+        &text
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('|', "&#124;")
+            .replace(['\r', '\n'], " "),
+    )
 }
 
 fn escape_dot(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace(['\r', '\n'], " ")
+    sanitize_controls(
+        &text
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], " "),
+    )
+}
+
+/// Replaces control characters so a graph written to a terminal cannot carry
+/// escape sequences.
+fn sanitize_controls(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_dot, escape_mermaid};
+
+    #[test]
+    fn escapes_control_characters() {
+        assert_eq!(escape_mermaid("a\u{1b}]0;b"), "a\u{FFFD}]0;b");
+        assert_eq!(escape_dot("a\u{7}b"), "a\u{FFFD}b");
+    }
 }

@@ -13,6 +13,11 @@ use crate::format::Format;
 
 const MAX_NODE_DEPTH: usize = 128;
 
+/// Maximum configuration file size accepted by lint, matching the library's
+/// include limit. Reading and parsing a larger file is the first step of a
+/// resource-exhaustion attack against CI.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// One lint finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LintIssue {
@@ -92,6 +97,24 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             };
         }
     };
+    if let Ok(metadata) = fs::metadata(path)
+        && metadata.is_file()
+        && metadata.len() > MAX_FILE_BYTES
+    {
+        return LintReport {
+            file,
+            valid: false,
+            issues: vec![LintIssue::new(
+                "limits",
+                "",
+                format!(
+                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
+                    metadata.len()
+                ),
+            )],
+            included: Vec::new(),
+        };
+    }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -103,6 +126,23 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             };
         }
     };
+    // Re-check after reading: the metadata check races with writers, and
+    // `read_to_string` has already allocated the full file by this point.
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return LintReport {
+            file,
+            valid: false,
+            issues: vec![LintIssue::new(
+                "limits",
+                "",
+                format!(
+                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
+                    text.len()
+                ),
+            )],
+            included: Vec::new(),
+        };
+    }
     let document = match format.parse_document(&text) {
         Ok(document) => document,
         Err(error) => {

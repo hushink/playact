@@ -54,6 +54,12 @@ use crate::tree::BehaviorTree;
 /// Default maximum size of a watched configuration file: 8 MiB.
 pub const DEFAULT_MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum number of filesystem events queued between polls.
+///
+/// Events beyond this limit are dropped; the next poll still reloads when the
+/// watched files changed.
+const MAX_PENDING_EVENTS: usize = 1024;
+
 /// Hot reload error.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -304,9 +310,14 @@ impl<W: 'static> TreeWatcher<W> {
             .map(collect_watched_includes)
             .unwrap_or_default();
 
-        let (sender, events) = mpsc::channel();
+        // Bound the queue between the notify callback and `poll`. The callback
+        // runs on notify's thread and can fire faster than the driver polls; an
+        // unbounded channel would grow without limit if the directory is also
+        // used for logs or temporary files. Dropped events are safe because
+        // `poll` compares file stamps and reloads from the filesystem.
+        let (sender, events) = mpsc::sync_channel(MAX_PENDING_EVENTS);
         let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = sender.send(event);
+            let _ = sender.try_send(event);
         })?;
 
         let watch_root = path
@@ -573,7 +584,10 @@ impl<W: 'static> TreeWatcher<W> {
             }
         }
 
-        if relevant {
+        // Start the debounce clock on the first relevant event of a burst.
+        // Resetting it on every event would let a writer that edits more often
+        // than the debounce interval postpone the reload forever.
+        if relevant && self.pending_since.is_none() {
             self.pending_since = Some(Instant::now());
         }
         if self.pending_since.is_none() && self.includes_changed() {
@@ -594,11 +608,17 @@ impl<W: 'static> TreeWatcher<W> {
 
     fn reload_with_world(&mut self, world: Option<(&mut W, Time)>) -> Result<(), HotReloadError> {
         let result = self.reload_inner(world);
-        self.watched_includes = self
-            .resolver
-            .as_deref()
-            .map(collect_watched_includes)
-            .unwrap_or_default();
+        // Only a successful build describes the current include graph. Keeping
+        // the previous list after a failure lets a deleted-and-recreated
+        // include trigger a later reload instead of silently dropping out of
+        // the watched set.
+        if result.is_ok() {
+            self.watched_includes = self
+                .resolver
+                .as_deref()
+                .map(collect_watched_includes)
+                .unwrap_or_default();
+        }
         result
     }
 
@@ -738,6 +758,52 @@ mod tests {
     fn watcher_is_send_when_the_world_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<TreeWatcher<()>>();
+    }
+
+    #[test]
+    fn continuous_writes_do_not_starve_the_debounce() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"old"}}"#,
+        )
+        .expect("write config");
+        let mut watcher = TreeWatcher::json(path.clone(), registry())
+            .expect("watcher")
+            .with_debounce(Duration::from_millis(150));
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_path = path.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            while !writer_stop.load(Ordering::Relaxed) {
+                fs::write(
+                    &writer_path,
+                    r#"{"version":1,"root":{"type":"action","name":"old"}}"#,
+                )
+                .expect("rewrite config");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+
+        let started = Instant::now();
+        let mut reloaded = false;
+        while started.elapsed() < Duration::from_millis(900) {
+            if watcher.poll().expect("poll") {
+                reloaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer");
+        let _ = fs::remove_file(&path);
+
+        assert!(
+            reloaded,
+            "continuous writes must not starve the debounce forever"
+        );
     }
 
     fn registry_with_hold(
@@ -1139,6 +1205,43 @@ mod tests {
 
         drop(watcher);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_watched_include_list() {
+        use crate::config::FsIncludeResolver;
+
+        let dir = std::env::temp_dir().join(format!(
+            "playact_hot_reload_keep_include_{}_{}",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+        let root = dir.join("root.json");
+        let sub = dir.join("sub.json");
+        fs::write(&root, r#"{"root":{"type":"include","path":"sub.json"}}"#).expect("write root");
+        fs::write(&sub, r#"{"root":{"type":"action","name":"old"}}"#).expect("write sub");
+
+        let resolver = FsIncludeResolver::json(&dir).expect("resolver");
+        let mut watcher =
+            TreeWatcher::<()>::json_with_resolver(&root, registry(), resolver).expect("watcher");
+        assert!(
+            !watcher.watched_includes.is_empty(),
+            "the initial build must record the include"
+        );
+
+        fs::remove_file(&sub).expect("remove include");
+        watcher
+            .reload_now()
+            .expect_err("a missing include must fail");
+
+        assert!(
+            !watcher.watched_includes.is_empty(),
+            "a failed reload must keep the previous include list"
+        );
+
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
