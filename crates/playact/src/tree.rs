@@ -282,6 +282,10 @@ impl<W> BehaviorTree<W> {
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
+            } else {
+                // A terminal root can still contain nested trees whose own
+                // services are Running; release those engine-managed services.
+                abort_terminal_children(root, &mut ctx);
             }
 
             for (service, status) in services.iter_mut().zip(service_status.iter()) {
@@ -325,6 +329,10 @@ impl<W> BehaviorTree<W> {
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
+            } else {
+                // A terminal root can still contain nested trees whose own
+                // services are Running; release those engine-managed services.
+                abort_terminal_children(root, &mut ctx);
             }
 
             for (service, status) in services.iter_mut().zip(service_status.iter()) {
@@ -491,7 +499,8 @@ impl<W> BehaviorTree<W> {
 /// - its own tracer is inactive; the outer tracer sees the nested tree root and
 ///   its subtrees;
 /// - when preempted by the outer tree, `abort → reset` propagates to the nested
-///   tree root;
+///   tree root; if the nested root is terminal but one of its services is still
+///   Running, the outer tree's terminal-abort pass stops that service;
 /// - it shows up in `describe()` as `tree "<name>"`, with the original root
 ///   node as its only child.
 ///
@@ -512,6 +521,19 @@ impl<W> Node<W> for BehaviorTree<W> {
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
         ctx.abort_child(0, &mut self.root, AbortReason::Preempted);
 
+        for index in 0..self.services.len() {
+            let running = self.service_status.get(index) == Some(&Some(Status::Running));
+            let mut service_ctx = ctx.service_context();
+            if running {
+                self.services[index].abort(&mut service_ctx);
+            }
+            self.services[index].reset();
+        }
+        self.service_status.fill(None);
+        self.last_status = None;
+    }
+
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
         for index in 0..self.services.len() {
             let running = self.service_status.get(index) == Some(&Some(Status::Running));
             let mut service_ctx = ctx.service_context();
@@ -653,6 +675,15 @@ impl NodePath {
             rest = tail;
         }
         Some(node_path)
+    }
+}
+
+/// Walks a terminal subtree and lets every node release engine-managed work
+/// that is still running, such as services of a nested behavior tree.
+fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>) {
+    node.abort_terminal(ctx);
+    for child in node.children_mut() {
+        abort_terminal_children(child, ctx);
     }
 }
 
@@ -1060,6 +1091,30 @@ mod tests {
             snapshot.nodes.keys().all(|id| id.as_str() != "inner"),
             "dynamic subtree IDs must not be captured: {:?}",
             snapshot.nodes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn aborting_a_terminal_tree_reaches_nested_running_services() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_service = Arc::clone(&aborts);
+        let mut inner = BehaviorTree::new(Box::new(Action::<()>::new("root", |_| Status::Success)));
+        inner.add_service(Box::new(
+            Action::<()>::new("service", |_| Status::Running).with_abort(move |_| {
+                aborts_in_service.fetch_add(1, Ordering::Relaxed);
+            }),
+        ));
+        let inner_root: BoxedNode<()> = Box::new(inner);
+        let mut outer = BehaviorTree::new(inner_root);
+
+        let mut world = ();
+        assert_eq!(outer.tick(&mut world, Time::ZERO), Status::Success);
+        outer.abort(&mut world, Time::ZERO);
+
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            1,
+            "a nested Running service must be aborted even when the nested root is terminal"
         );
     }
 

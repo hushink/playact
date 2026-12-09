@@ -408,6 +408,15 @@ pub trait Node<W>: Send {
     /// cleaning up external side effects.
     fn abort(&mut self, _ctx: &mut Context<'_, W>) {}
 
+    /// Releases engine-managed work that can still be `Running` when a
+    /// terminal subtree is abandoned.
+    ///
+    /// [`BehaviorTree::abort`](crate::BehaviorTree::abort) calls this on a
+    /// terminal root so a nested tree can stop services that are still
+    /// running. The default does nothing; wrapper nodes that hide children
+    /// should forward it.
+    fn abort_terminal(&mut self, _ctx: &mut Context<'_, W>) {}
+
     /// Clear internal memory. Called on global reset or by the engine after
     /// abort.
     fn reset(&mut self) {}
