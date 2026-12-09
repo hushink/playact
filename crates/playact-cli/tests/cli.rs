@@ -2925,6 +2925,29 @@ fn graph_refuses_to_write_through_a_symbolic_link() {
 }
 
 #[test]
+fn lint_rejects_non_finite_floats() {
+    let directory = TempDir::new();
+
+    let yaml = directory.write(
+        "nan.yaml",
+        "version: 1\nroot:\n  type: action\n  name: wait\n  params:\n    x: .nan\n",
+    );
+    let output = run(&["lint", yaml.to_str().expect("yaml path")]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("non-finite"), "{stderr}");
+
+    let toml = directory.write(
+        "nan.toml",
+        "version = 1\n[root]\ntype = \"action\"\nname = \"wait\"\n[root.params]\nx = nan\n",
+    );
+    let output = run(&["lint", toml.to_str().expect("toml path")]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("non-finite"), "{stderr}");
+}
+
+#[test]
 fn lint_rejects_an_oversized_file() {
     let directory = TempDir::new();
     let content = "x".repeat((8 * 1024 * 1024) + 1);
