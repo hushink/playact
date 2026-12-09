@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/hushink/playact/compare/playact-macros-v0.3.0...playact-macros-v0.4.0) - 2026-12-09
+
+### Fixed
+
+- *(security)* harden inspector, remote config, events, and CLI limits
+
 ## [0.3.0](https://github.com/hushink/playact/compare/playact-macros-v0.2.0...playact-macros-v0.3.0) - 2026-12-04
 
 ### Other
