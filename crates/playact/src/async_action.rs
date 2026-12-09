@@ -12,10 +12,10 @@
 //!   standard-library thread and uses [`CancellationToken`] for cooperative
 //!   cancellation.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crate::context::Context;
 use crate::node::{Kind, Node};
@@ -36,9 +36,20 @@ pub trait AsyncTask: Send {
 }
 
 /// A cooperative cancellation signal.
+///
+/// Besides polling [`is_cancelled`](CancellationToken::is_cancelled), a task
+/// that blocks can wait on the token with [`wait`](CancellationToken::wait) or
+/// [`wait_timeout`](CancellationToken::wait_timeout); cancelling wakes every
+/// waiter.
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken {
-    flag: Arc<AtomicBool>,
+    inner: Arc<CancelState>,
+}
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: Mutex<bool>,
+    wake: Condvar,
 }
 
 impl CancellationToken {
@@ -48,15 +59,63 @@ impl CancellationToken {
         Self::default()
     }
 
-    /// Requests cancellation; idempotent.
+    /// Requests cancellation; idempotent. Wakes every thread waiting on the
+    /// token.
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
+        let mut cancelled = self
+            .inner
+            .cancelled
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cancelled = true;
+        drop(cancelled);
+        self.inner.wake.notify_all();
     }
 
     /// Whether cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        *self
+            .inner
+            .cancelled
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Blocks until cancellation is requested.
+    pub fn wait(&self) {
+        let mut cancelled = self
+            .inner
+            .cancelled
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while !*cancelled {
+            cancelled = self
+                .inner
+                .wake
+                .wait(cancelled)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    /// Waits up to `timeout` for cancellation.
+    ///
+    /// Returns `true` when the token is cancelled, `false` on timeout.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let cancelled = self
+            .inner
+            .cancelled
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if *cancelled {
+            return true;
+        }
+        let (cancelled, _) = self
+            .inner
+            .wake
+            .wait_timeout(cancelled, timeout)
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cancelled
     }
 }
 
@@ -280,6 +339,25 @@ impl<W> Node<W> for AsyncAction<W> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wait_returns_when_cancelled_from_another_thread() {
+        let token = super::CancellationToken::new();
+        let waiter = token.clone();
+        let handle = std::thread::spawn(move || waiter.wait());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        token.cancel();
+        handle.join().expect("waiter");
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn wait_timeout_reports_the_cancellation_state() {
+        let token = super::CancellationToken::new();
+        assert!(!token.wait_timeout(std::time::Duration::from_millis(10)));
+        token.cancel();
+        assert!(token.wait_timeout(std::time::Duration::from_millis(10)));
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
