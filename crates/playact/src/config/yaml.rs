@@ -5,124 +5,67 @@
 //! small document can materialize an arbitrarily large tree before any
 //! validation runs. Configuration documents use `include` for reuse; aliases
 //! are therefore rejected in untrusted input.
+//!
+//! The check parses the document into YAML events with `yaml-rust2` and rejects
+//! the first `Alias` event. Event parsing happens before alias expansion, so a
+//! document cannot amplify memory use before the rejection. This replaces an
+//! earlier lexical scan that missed aliases hidden after CR-only line breaks,
+//! comments, or quotes inside plain scalars.
 
 use super::ConfigError;
+use yaml_rust2::parser::{Event, Parser};
 
 /// Rejects YAML aliases (`*name`) before deserialization.
 ///
-/// The scan is lexical and deliberately conservative: quoted scalars,
-/// comments, and block scalar contents are ignored. A plain scalar
-/// continuation line that begins with `*` can be rejected; quote such values.
+/// The document is parsed into an event stream; the first alias event is
+/// rejected. Anchors without aliases remain allowed because they do not amplify
+/// the document.
 ///
 /// # Errors
 ///
-/// Returns a [`ConfigError`] naming the line of the first alias.
+/// Returns a [`ConfigError`] naming the line of the first alias, or describing
+/// a YAML syntax error.
 pub fn check_yaml_aliases(input: &str) -> Result<(), ConfigError> {
-    let mut quote: Option<char> = None;
-    let mut block_scalar_parent: Option<usize> = None;
+    // libyaml, which `serde_yaml_ng` uses, treats NEL, LINE SEPARATOR, and
+    // PARAGRAPH SEPARATOR as line breaks (YAML 1.1). yaml-rust2 follows YAML
+    // 1.2 and keeps them as ordinary characters, so normalize them here to make
+    // both parsers see the same line structure.
+    let normalized;
+    let input = if input.chars().any(is_unicode_line_separator) {
+        normalized = input.replace(is_unicode_line_separator, "\n");
+        normalized.as_str()
+    } else {
+        input
+    };
 
-    for (line_index, raw_line) in input.split('\n').enumerate() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let indent = line.chars().take_while(|ch| *ch == ' ').count();
-
-        if let Some(parent) = block_scalar_parent {
-            if line.trim().is_empty() || indent > parent {
-                continue;
+    let mut parser = Parser::new_from_str(input);
+    loop {
+        match parser.next_token() {
+            Ok((Event::Alias(_), marker)) => {
+                return Err(ConfigError::new(format!(
+                    "YAML alias on line {} is not supported; use `include` or repeat the value",
+                    marker.line()
+                )));
             }
-            block_scalar_parent = None;
-        }
-
-        let chars: Vec<char> = line.chars().collect();
-        let mut previous_significant: Option<char> = None;
-        let mut index = 0;
-
-        while index < chars.len() {
-            let ch = chars[index];
-
-            if let Some(active_quote) = quote {
-                if active_quote == '"' && ch == '\\' {
-                    index += 2;
-                    continue;
-                }
-                if ch == active_quote {
-                    if active_quote == '\'' && chars.get(index + 1) == Some(&'\'') {
-                        index += 2;
-                        continue;
-                    }
-                    quote = None;
-                    previous_significant = Some(active_quote);
-                }
-                index += 1;
-                continue;
-            }
-
-            match ch {
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    previous_significant = Some(ch);
-                }
-                '#' if index == 0 || chars[index - 1].is_whitespace() => break,
-                '|' | '>' if block_scalar_start(&chars, index, previous_significant) => {
-                    block_scalar_parent = Some(indent);
-                    break;
-                }
-                '*' if alias_indicator(&chars, index, previous_significant) => {
-                    let name: String = chars[index + 1..]
-                        .iter()
-                        .take_while(|ch| is_anchor_char(**ch))
-                        .collect();
+            Ok((Event::StreamEnd, _)) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("unknown anchor") || message.contains("alias") {
                     return Err(ConfigError::new(format!(
-                        "YAML alias `*{name}` on line {} is not supported; use `include` or repeat the value",
-                        line_index + 1
+                        "YAML alias is not supported; use `include` or repeat the value ({message})"
                     )));
                 }
-                _ => {}
+                return Err(ConfigError::new(format!(
+                    "invalid YAML; aliases are not supported ({message})"
+                )));
             }
-
-            if !ch.is_whitespace() {
-                previous_significant = Some(ch);
-            }
-            index += 1;
         }
     }
-
-    Ok(())
 }
 
-fn block_scalar_start(chars: &[char], index: usize, previous: Option<char>) -> bool {
-    if !matches!(previous, None | Some(':') | Some('-') | Some('?')) {
-        return false;
-    }
-
-    let mut rest = index + 1;
-    if matches!(chars.get(rest), Some('+') | Some('-')) {
-        rest += 1;
-    }
-    if matches!(chars.get(rest), Some(ch) if ch.is_ascii_digit()) {
-        rest += 1;
-    }
-    while chars.get(rest).is_some_and(|ch| ch.is_whitespace()) {
-        rest += 1;
-    }
-
-    rest == chars.len() || chars[rest] == '#'
-}
-
-fn alias_indicator(chars: &[char], index: usize, previous: Option<char>) -> bool {
-    let Some(next) = chars.get(index + 1) else {
-        return false;
-    };
-    if !is_anchor_char(*next) {
-        return false;
-    }
-    matches!(
-        previous,
-        None | Some('[') | Some('{') | Some(',') | Some(':') | Some('-') | Some('?')
-    )
-}
-
-fn is_anchor_char(ch: char) -> bool {
-    !ch.is_whitespace() && !matches!(ch, '[' | ']' | '{' | '}' | ',' | '#')
+fn is_unicode_line_separator(ch: char) -> bool {
+    matches!(ch, '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 #[cfg(test)]
@@ -158,5 +101,34 @@ script: |
     #[test]
     fn allows_anchors_without_aliases() {
         check_yaml_aliases("name: &n value\n").expect("an anchor alone is not amplification");
+    }
+
+    #[test]
+    fn rejects_aliases_hidden_after_cr_separated_comment() {
+        // YAML treats CR as a line break. A scanner that only splits on LF sees
+        // one line that starts with a comment, hiding the alias from the check.
+        let yaml = "#x\rroot:\r  type: action\r  name: &a ok\rref: *a\r";
+        let error = check_yaml_aliases(yaml).expect_err("alias rejected");
+        assert!(error.to_string().contains("alias"), "{error}");
+    }
+
+    #[test]
+    fn rejects_aliases_after_plain_scalar_quotes() {
+        // A quote inside a plain scalar does not open a quoted scalar in YAML,
+        // so the alias below is real even though a lexical scanner may treat
+        // everything after `don't` as quoted content.
+        let yaml = "name: don't\nroot: &a {type: action, name: ok}\nref: *a\n";
+        let error = check_yaml_aliases(yaml).expect_err("alias rejected");
+        assert!(error.to_string().contains("alias"), "{error}");
+    }
+
+    #[test]
+    fn rejects_aliases_after_unicode_line_separators() {
+        // NEL, LINE SEPARATOR, and PARAGRAPH SEPARATOR also end YAML lines.
+        for separator in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            let yaml = format!("#x{separator}root: &a {{type: action, name: ok}}{separator}ref: *a{separator}");
+            let error = check_yaml_aliases(&yaml).expect_err("alias rejected");
+            assert!(error.to_string().contains("alias"), "{error}");
+        }
     }
 }

@@ -441,6 +441,12 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     let text = fs::read_to_string(input)?;
     let spec = input_format.parse_spec(&text)?;
     let output_bytes = output_format.serialize_spec(&spec)?;
+    let mut protected: Vec<&Path> = vec![input.as_path()];
+    protected.extend(report.included.iter().map(PathBuf::as_path));
+    if let Some(schema) = schema_path.as_deref() {
+        protected.push(schema);
+    }
+    ensure_output_not_protected(output, &protected)?;
     write_output(Some(&paths[1]), &output_bytes)?;
     println!("converted {} -> {}", paths[0].display(), paths[1].display());
     Ok(Outcome::Success)
@@ -557,8 +563,13 @@ fn run_graph(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         return Err(String::from("graph output must differ from the input configuration").into());
     }
 
-    let rendered = graph::render(&paths[0], include_base.as_deref(), graph_format)?;
-    write_output(output.as_deref(), rendered.as_bytes())?;
+    let rendered = graph::render_with_files(&paths[0], include_base.as_deref(), graph_format)?;
+    let mut protected: Vec<&Path> = vec![paths[0].as_path()];
+    protected.extend(rendered.files.iter().map(PathBuf::as_path));
+    if let Some(output) = output.as_deref() {
+        ensure_output_not_protected(output, &protected)?;
+    }
+    write_output(output.as_deref(), rendered.text.as_bytes())?;
     Ok(Outcome::Success)
 }
 
@@ -815,6 +826,24 @@ fn same_existing_file(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+/// Rejects an output path that resolves to one of the command's inputs.
+///
+/// The comparison is canonical, so `./root.json`, symlinks, and paths that spell
+/// the same file differently are caught. Both sides must exist for a match; a
+/// new output path cannot overwrite an input by definition.
+fn ensure_output_not_protected(output: &Path, protected: &[&Path]) -> Result<(), String> {
+    for candidate in protected {
+        if same_existing_file(output, candidate) {
+            return Err(format!(
+                "output `{}` would overwrite input `{}`; choose a different path",
+                lint::display_path(output),
+                lint::display_path(candidate)
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]

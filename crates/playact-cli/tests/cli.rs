@@ -2905,3 +2905,84 @@ fn lint_uses_registry_names_from_the_schema() {
     assert!(stderr.contains("/root/name"), "{stderr}");
     assert!(stderr.contains("missing"), "{stderr}");
 }
+
+#[test]
+fn convert_rejects_overwriting_the_schema_file() {
+    let directory = TempDir::new();
+    let schema = directory.write("schema.json", r#"{"type":"object"}"#);
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+    let original = fs::read_to_string(&schema).expect("read schema");
+
+    let output = run(&[
+        "convert",
+        "--schema",
+        schema.to_str().expect("schema path"),
+        root.to_str().expect("root path"),
+        schema.to_str().expect("schema path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&schema).expect("read schema"),
+        original,
+        "the schema file must not be overwritten"
+    );
+}
+
+#[test]
+fn convert_rejects_overwriting_an_include_file() {
+    let directory = TempDir::new();
+    let child = directory.write(
+        "child.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"sequence","children":[{"type":"include","path":"child.json"}]}}"#,
+    );
+    let original = fs::read_to_string(&child).expect("read include");
+
+    let output = run(&[
+        "convert",
+        root.to_str().expect("root path"),
+        child.to_str().expect("child path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&child).expect("read include"),
+        original,
+        "an include file must not be overwritten"
+    );
+}
+
+#[test]
+fn graph_rejects_overwriting_an_include_file() {
+    let directory = TempDir::new();
+    let child = directory.write(
+        "child.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"sequence","children":[{"type":"include","path":"child.json"}]}}"#,
+    );
+    let original = fs::read_to_string(&child).expect("read include");
+
+    let output = run(&[
+        "graph",
+        "--output",
+        child.to_str().expect("child path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&child).expect("read include"),
+        original,
+        "an include file must not be overwritten"
+    );
+}

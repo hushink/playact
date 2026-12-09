@@ -29,12 +29,19 @@ impl GraphFormat {
     }
 }
 
-/// Renders a configuration and its include graph.
-pub(crate) fn render(
+/// A rendered graph and the canonical paths of every file it read.
+pub(crate) struct RenderedGraph {
+    pub(crate) text: String,
+    pub(crate) files: Vec<PathBuf>,
+}
+
+/// Renders a configuration and reports every canonical file path it read, so
+/// callers can refuse to write over an input or include.
+pub(crate) fn render_with_files(
     input: &Path,
     include_base: Option<&Path>,
     format: GraphFormat,
-) -> Result<String, String> {
+) -> Result<RenderedGraph, String> {
     let input_format = Format::from_path(input)?;
     let text = fs::read_to_string(input)
         .map_err(|error| format!("read `{}`: {error}", display_path(input)))?;
@@ -48,9 +55,13 @@ pub(crate) fn render(
 
     let mut builder = GraphBuilder::new(&base);
     builder.add_file(root, graph_path(input), input_format, &document)?;
-    Ok(match format {
+    let text = match format {
         GraphFormat::Mermaid => builder.render_mermaid(),
         GraphFormat::Dot => builder.render_dot(),
+    };
+    Ok(RenderedGraph {
+        text,
+        files: builder.file_roots.keys().cloned().collect(),
     })
 }
 

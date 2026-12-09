@@ -16,6 +16,19 @@ fn single_child<W>(child: &BoxedNode<W>) -> &[BoxedNode<W>] {
     core::slice::from_ref(child)
 }
 
+/// Counts the nodes beneath (and including) `root` with an explicit stack, so a
+/// deep tree cannot overflow the call stack while a loop node estimates its
+/// per-iteration cost.
+fn subtree_cost<W>(root: &BoxedNode<W>) -> usize {
+    let mut total = 1usize;
+    let mut stack: Vec<&BoxedNode<W>> = root.children().iter().collect();
+    while let Some(node) = stack.pop() {
+        total = total.saturating_add(1);
+        stack.extend(node.children().iter());
+    }
+    total
+}
+
 fn single_child_mut<W>(child: &mut BoxedNode<W>) -> &mut [BoxedNode<W>] {
     core::slice::from_mut(child)
 }
@@ -252,6 +265,7 @@ pub struct Repeat<W> {
     child: BoxedNode<W>,
     times: NonZeroUsize,
     done: usize,
+    child_running: bool,
 }
 
 impl<W> Repeat<W> {
@@ -263,6 +277,7 @@ impl<W> Repeat<W> {
             child,
             times,
             done: 0,
+            child_running: false,
         }
     }
 
@@ -277,14 +292,29 @@ impl<W> Repeat<W> {
 impl<W> Node<W> for Repeat<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         let mut steps = 0usize;
+        // Charge the whole expanded subtree per iteration, not just one unit
+        // per loop iteration. Otherwise a wide subtree multiplied by a large
+        // `times` could tick millions of nodes in one frame while consuming
+        // only one budget unit per iteration.
+        let cost = subtree_cost(&self.child);
 
         while self.done < self.times.get() {
-            if steps >= MAX_REPEAT_STEPS_PER_TICK || !ctx.consume_step() {
+            if steps >= MAX_REPEAT_STEPS_PER_TICK {
+                // The child was not ticked in this call. If it was left Running
+                // by the previous iteration, keep `child_running` set so abort
+                // still cleans it up.
+                return Status::Running;
+            }
+            // Always allow the first iteration of a tick to make progress, even
+            // when the subtree is larger than the remaining budget. Later
+            // iterations must fit in the budget.
+            if !ctx.consume_steps(cost) && steps > 0 {
                 return Status::Running;
             }
 
             match ctx.tick_child(0, &mut self.child) {
                 Status::Success => {
+                    self.child_running = false;
                     self.done += 1;
                     steps += 1;
                     if self.done >= self.times.get() {
@@ -294,23 +324,32 @@ impl<W> Node<W> for Repeat<W> {
                     self.child.reset();
                 }
                 Status::Failure => {
+                    self.child_running = false;
                     self.done = 0;
                     return Status::Failure;
                 }
-                Status::Running => return Status::Running,
+                Status::Running => {
+                    self.child_running = true;
+                    return Status::Running;
+                }
             }
         }
+        self.child_running = false;
         self.done = 0;
         Status::Success
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
         self.done = 0;
-        ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+            self.child_running = false;
+        }
     }
 
     fn reset(&mut self) {
         self.done = 0;
+        self.child_running = false;
         self.child.reset();
     }
 
@@ -342,6 +381,7 @@ impl<W> Node<W> for Repeat<W> {
             return false;
         }
         self.done = done;
+        self.child_running = false;
         true
     }
 
@@ -357,6 +397,7 @@ impl<W> Node<W> for Repeat<W> {
             return false;
         }
         self.done = done;
+        self.child_running = false;
         true
     }
 }
@@ -1724,6 +1765,84 @@ mod tests {
 
         assert_eq!(node.tick(&mut ctx), Status::Success);
         assert_eq!(calls.load(Ordering::Relaxed), times as u32);
+    }
+
+    #[test]
+    fn repeat_charges_for_the_whole_subtree() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_in_action = Arc::clone(&calls);
+        let children: Vec<BoxedNode<()>> = (0..50)
+            .map(|_| {
+                let calls = Arc::clone(&calls_in_action);
+                Box::new(Action::<()>::new("count", move |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Status::Success
+                })) as BoxedNode<()>
+            })
+            .collect();
+        let wide = crate::composite::Sequence::new(children);
+        let mut node = Repeat::new(NonZeroUsize::new(100).unwrap(), Box::new(wide));
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut ctx = context(&mut world, &mut board);
+        // The subtree holds 51 nodes (the sequence plus 50 actions), so a
+        // 10-unit budget covers a single iteration, not ten.
+        ctx.set_step_budget(10);
+
+        assert_eq!(node.tick(&mut ctx), Status::Running);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            50,
+            "one iteration must execute the subtree once"
+        );
+    }
+
+    #[test]
+    fn repeat_budget_yield_does_not_abort_an_unrun_child() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_child = Arc::clone(&aborts);
+        let child = Action::<()>::new("child", |_| Status::Success).with_abort(move |_| {
+            aborts_in_child.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut node = Repeat::new(NonZeroUsize::new(2).unwrap(), Box::new(child));
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut ctx = context(&mut world, &mut board);
+        ctx.set_step_budget(0);
+
+        assert_eq!(node.tick(&mut ctx), Status::Running);
+        node.abort(&mut ctx);
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            0,
+            "a child that never ticked must not receive abort"
+        );
+    }
+
+    #[test]
+    fn repeat_aborts_a_running_child_once() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_child = Arc::clone(&aborts);
+        let child = Action::<()>::new("child", |_| Status::Running).with_abort(move |_| {
+            aborts_in_child.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut node = Repeat::new(NonZeroUsize::new(2).unwrap(), Box::new(child));
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        let mut ctx = context(&mut world, &mut board);
+
+        assert_eq!(node.tick(&mut ctx), Status::Running);
+        node.abort(&mut ctx);
+        assert_eq!(aborts.load(Ordering::Relaxed), 1);
+        node.abort(&mut ctx);
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            1,
+            "the child was reset after abort and must not be aborted twice"
+        );
     }
 
     #[test]

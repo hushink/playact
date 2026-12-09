@@ -153,8 +153,12 @@ impl<W> Node<W> for ScopedSubtree<W> {
                 scoped.abort_child(0, &mut self.child, AbortReason::Preempted);
             }
             self.active = false;
+            // Only clear outputs when this activation is actually being
+            // abandoned. A node that already reached a terminal status owns no
+            // outputs of a live activation, so abort must not destroy values
+            // that another node may have written meanwhile.
+            Self::clear_outputs(ctx.blackboard(), &self.outputs);
         }
-        Self::clear_outputs(ctx.blackboard(), &self.outputs);
     }
 
     fn reset(&mut self) {
@@ -303,5 +307,27 @@ mod tests {
         tree.abort(&mut world, Time::ZERO);
         assert_eq!(aborts.load(Ordering::Relaxed), 1);
         assert_eq!(tree.blackboard().get(&OUTPUT), None);
+    }
+
+    #[test]
+    fn abort_without_activation_keeps_parent_output() {
+        let mut node = ScopedSubtree::<()>::new(
+            "scoped",
+            Box::new(Action::new("child", |_| Status::Success)),
+        )
+        .output(&OUTPUT);
+
+        let mut world = ();
+        let mut board = crate::blackboard::Blackboard::new();
+        board.set(&OUTPUT, 99_u32);
+        let mut ctx = Context::new(&mut world, &mut board, Time::ZERO);
+
+        node.abort(&mut ctx);
+
+        assert_eq!(
+            ctx.blackboard().get(&OUTPUT),
+            Some(&99),
+            "aborting a never-activated scope must not clear parent outputs"
+        );
     }
 }

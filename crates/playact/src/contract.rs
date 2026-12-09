@@ -141,9 +141,14 @@ impl<W> Node<W> for SubtreeContract<W> {
         if self.child_running {
             ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
         }
+        if self.active {
+            // Only a live activation owns the provided keys. After a terminal
+            // status the outputs belong to whoever consumed or overwrote them,
+            // so abort must leave them alone.
+            self.clear_outputs(ctx.blackboard());
+        }
         self.active = false;
         self.child_running = false;
-        self.clear_outputs(ctx.blackboard());
     }
 
     fn reset(&mut self) {
@@ -297,6 +302,28 @@ mod tests {
         // A later tick has no Running child left to abort.
         assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
         assert_eq!(aborts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn abort_without_activation_keeps_parent_output() {
+        let mut node = SubtreeContract::<()>::new(
+            "subtree",
+            Box::new(Action::new("child", |_| Status::Success)),
+        )
+        .provide(&OUTPUT);
+
+        let mut world = ();
+        let mut board = crate::blackboard::Blackboard::new();
+        board.set(&OUTPUT, 99_u32);
+        let mut ctx = crate::context::Context::new(&mut world, &mut board, Time::ZERO);
+
+        node.abort(&mut ctx);
+
+        assert_eq!(
+            ctx.blackboard().get(&OUTPUT),
+            Some(&99),
+            "aborting a never-activated contract must not clear parent outputs"
+        );
     }
 
     #[test]

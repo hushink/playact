@@ -399,18 +399,22 @@ impl<W> BehaviorTree<W> {
     /// Restores node state from a snapshot.
     ///
     /// The root and service nodes are `reset` first; then each node's state is
-    /// restored from the snapshot, and `last_status` plus the service status
-    /// records are cleared. Use the same tree structure the snapshot was taken
-    /// from; the number of services must match. Nodes that do not support state
-    /// snapshots are left in their post-reset state. On failure the tree may be
-    /// partially restored, so callers should `reset` again as needed.
+    /// restored from the snapshot, and on success `last_status` plus the
+    /// service status records are cleared. Use the same tree structure the
+    /// snapshot was taken from; the number of services must match. Nodes that do
+    /// not support state snapshots are left in their post-reset state. On
+    /// failure the tree may be partially restored, so callers should `reset`
+    /// again as needed; the previous status bookkeeping is kept so that a later
+    /// `abort` still reaches a subtree that was Running before the attempt.
     pub fn restore(
         &mut self,
         snapshot: &crate::snapshot::TreeSnapshot,
     ) -> Result<(), crate::snapshot::RestoreError> {
         let result = crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
-        self.last_status = None;
-        self.service_status.fill(None);
+        if result.is_ok() {
+            self.last_status = None;
+            self.service_status.fill(None);
+        }
         result
     }
 
@@ -954,7 +958,10 @@ mod tests {
     use crate::builder::BehaviorTreeBuilder;
     use crate::decorator::{Limiter, Repeat};
     use crate::leaf::{Action, Condition};
-    use crate::snapshot::{NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError};
+    use crate::snapshot::{
+        NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError, SNAPSHOT_VERSION,
+        TreeSnapshot,
+    };
     use crate::trace::TraceEvent;
 
     use super::*;
@@ -1012,6 +1019,34 @@ mod tests {
         assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
         let second = calls.load(Ordering::Relaxed) - first;
         assert!((1..=10).contains(&second), "{second}");
+    }
+
+    #[test]
+    fn failed_restore_keeps_running_state_for_abort() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_child = Arc::clone(&aborts);
+        let mut tree = BehaviorTree::new(Box::new(
+            Action::new("running", |_| Status::Running).with_abort(move |_| {
+                aborts_in_child.fetch_add(1, Ordering::Relaxed);
+            }),
+        ));
+
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+
+        let snapshot = TreeSnapshot {
+            version: SNAPSHOT_VERSION + 1,
+            root: None,
+            services: Vec::new(),
+        };
+        assert!(tree.restore(&snapshot).is_err());
+
+        tree.abort(&mut world, Time::ZERO);
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            1,
+            "a failed restore must not hide a Running root from abort"
+        );
     }
 
     #[test]
