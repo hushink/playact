@@ -217,6 +217,15 @@ pub enum NodeIdSnapshotError {
         /// Node identity.
         id: String,
     },
+    /// The stored state was captured from a different node kind.
+    KindMismatch {
+        /// Node identity.
+        id: String,
+        /// Kind expected by the tree.
+        expected: String,
+        /// Kind recorded in the snapshot.
+        found: String,
+    },
 }
 
 impl fmt::Display for NodeIdSnapshotError {
@@ -229,6 +238,14 @@ impl fmt::Display for NodeIdSnapshotError {
             Self::DuplicateId(id) => write!(f, "duplicate node id `{id}`"),
             Self::UnknownId(id) => write!(f, "ID snapshot contains unknown node `{id}`"),
             Self::InvalidState { id } => write!(f, "node `{id}` rejected its own snapshot state"),
+            Self::KindMismatch {
+                id,
+                expected,
+                found,
+            } => write!(
+                f,
+                "node `{id}` state was captured from kind `{found}`, but the tree has `{expected}`"
+            ),
         }
     }
 }
@@ -356,6 +373,47 @@ pub(crate) fn load_children<W>(children: &mut [BoxedNode<W>], states: &[Option<V
     true
 }
 
+/// Magic prefix for kind-tagged own-state values in ID-keyed snapshots.
+const STATE_TAG_MAGIC: &[u8; 4] = b"PLS1";
+
+fn tag_own_state(kind: Kind, state: &[u8]) -> Vec<u8> {
+    let name = kind.as_str();
+    let mut tagged = Vec::with_capacity(STATE_TAG_MAGIC.len() + 4 + name.len() + state.len());
+    tagged.extend_from_slice(STATE_TAG_MAGIC);
+    tagged.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    tagged.extend_from_slice(name.as_bytes());
+    tagged.extend_from_slice(state);
+    tagged
+}
+
+enum StateTagError {
+    KindMismatch(String),
+    Malformed,
+}
+
+fn untag_own_state(kind: Kind, bytes: &[u8]) -> Result<&[u8], StateTagError> {
+    if !bytes.starts_with(STATE_TAG_MAGIC) {
+        // Legacy snapshot written before kind tags; accept it unchanged.
+        return Ok(bytes);
+    }
+    let rest = &bytes[STATE_TAG_MAGIC.len()..];
+    if rest.len() < 4 {
+        return Err(StateTagError::Malformed);
+    }
+    let name_len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    let rest = &rest[4..];
+    if rest.len() < name_len {
+        return Err(StateTagError::Malformed);
+    }
+    let (name, state) = rest.split_at(name_len);
+    if name != kind.as_str().as_bytes() {
+        return Err(StateTagError::KindMismatch(
+            String::from_utf8_lossy(name).into_owned(),
+        ));
+    }
+    Ok(state)
+}
+
 pub(crate) fn capture_by_id<W>(
     root: &BoxedNode<W>,
     services: &[BoxedNode<W>],
@@ -384,7 +442,7 @@ fn capture_node_by_id<W>(
             return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
         }
         if let Some(state) = node.save_own_state() {
-            nodes.insert(id.clone(), state);
+            nodes.insert(id.clone(), tag_own_state(node.kind(), &state));
         }
     }
 
@@ -514,6 +572,22 @@ fn restore_node_by_id<W>(
             return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
         }
         if let Some(state) = snapshot.nodes.get(&id) {
+            let kind = node.kind();
+            let state = match untag_own_state(kind, state) {
+                Ok(state) => state,
+                Err(StateTagError::KindMismatch(found)) => {
+                    return Err(NodeIdSnapshotError::KindMismatch {
+                        id: String::from(id.as_str()),
+                        expected: String::from(kind.as_str()),
+                        found,
+                    });
+                }
+                Err(StateTagError::Malformed) => {
+                    return Err(NodeIdSnapshotError::InvalidState {
+                        id: String::from(id.as_str()),
+                    });
+                }
+            };
             if !node.load_own_state(state) {
                 return Err(NodeIdSnapshotError::InvalidState {
                     id: String::from(id.as_str()),
@@ -905,6 +979,36 @@ mod tests {
         assert_eq!(
             restored.tick(&mut world, Time::from_millis(100, 100)),
             Status::Success
+        );
+    }
+
+    #[test]
+    fn restore_by_id_rejects_state_from_a_different_kind() {
+        let source = BehaviorTreeBuilder::<()>::new("source")
+            .limiter(NonZeroUsize::new(2).expect("non-zero"), |b| {
+                b.action("work", |_| Status::Success)
+            })
+            .id("step")
+            .build()
+            .expect("source");
+        let snapshot = source.snapshot_by_id().expect("snapshot");
+        assert!(
+            snapshot
+                .nodes
+                .get(&crate::NodeId::new("step"))
+                .is_some_and(|state| state.starts_with(b"PLS1")),
+            "captured state must carry a kind tag"
+        );
+
+        let mut target = BehaviorTreeBuilder::<()>::new("target")
+            .action("work", |_| Status::Success)
+            .id("step")
+            .build()
+            .expect("target");
+        let error = target.restore_by_id(&snapshot).expect_err("kind mismatch");
+        assert!(
+            matches!(error, NodeIdSnapshotError::KindMismatch { .. }),
+            "{error}"
         );
     }
 
