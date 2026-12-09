@@ -761,13 +761,35 @@ impl<W: 'static> RemoteTreeLoader<W> {
 
 fn validate_url(url: &str) -> Result<reqwest::Url, RemoteConfigError> {
     let parsed = reqwest::Url::parse(url)
-        .map_err(|error| RemoteConfigError::InvalidUrl(format!("{url}: {error}")))?;
+        .map_err(|error| RemoteConfigError::InvalidUrl(format!("{}: {error}", redact_url(url))))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(RemoteConfigError::InvalidUrl(format!(
-            "{url}: expected http or https"
+            "{}: expected http or https",
+            redact_url(url)
         )));
     }
     Ok(parsed)
+}
+
+/// Strips credentials, query parameters, and fragments from a URL.
+///
+/// Configuration URLs often carry signed query tokens or userinfo; errors and
+/// logs must not echo them.
+fn redact_url(input: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(input) else {
+        return String::from("<invalid URL>");
+    };
+    let mut out = String::from(url.scheme());
+    out.push_str("://");
+    if let Some(host) = url.host_str() {
+        out.push_str(host);
+    }
+    if let Some(port) = url.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push_str(url.path());
+    out
 }
 
 fn default_client(url: &str) -> Result<Client, RemoteConfigError> {
@@ -1536,6 +1558,16 @@ mod tests {
         assert!(redirect_target_allowed(&http_a, &https_b));
         assert!(!redirect_target_allowed(&https_b, &http_b));
         assert!(!redirect_target_allowed(&http_b, &other));
+    }
+
+    #[test]
+    fn invalid_url_errors_redact_credentials_and_query_tokens() {
+        let error = validate_url("ftp://user:pass@example.com/config?token=secret")
+            .expect_err("unsupported scheme");
+        let text = error.to_string();
+        assert!(!text.contains("user:pass"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("example.com"), "{text}");
     }
 
     #[test]
