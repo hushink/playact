@@ -1188,7 +1188,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
   `docs/` resolve, skipping external URLs and fenced code.
 - `benches/engine.rs` is a dependency-free microbenchmark suite for tick paths,
   blackboard access, construction, and describe output.
-- CI runs stable and MSRV 1.95 on Linux and Windows, an embedded no_std check,
+- CI runs stable and MSRV 1.95 on Linux, Windows, and macOS, an embedded no_std check,
   and warning-free builds for individual feature combinations.
 
 ## License

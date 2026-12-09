@@ -1115,7 +1115,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 - `tests/docs_links.rs` 校验 README 与 `docs/` 中的相对 Markdown 链接，跳过外链与
   代码块。
 - `benches/engine.rs` 是零第三方依赖的微基准，覆盖 tick、黑板、构建与 describe。
-- CI 覆盖 stable 与 MSRV 1.95、Linux 与 Windows、嵌入式 no_std 检查，以及各
+- CI 覆盖 stable 与 MSRV 1.95、Linux、Windows 与 macOS、嵌入式 no_std 检查，以及各
   feature 组合的零警告构建。
 
 ## License
