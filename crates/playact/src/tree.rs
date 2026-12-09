@@ -406,24 +406,35 @@ impl<W> BehaviorTree<W> {
 
     /// Restores node state from a snapshot.
     ///
-    /// The root and service nodes are `reset` first; then each node's state is
-    /// restored from the snapshot, and on success `last_status` plus the
-    /// service status records are cleared. Use the same tree structure the
-    /// snapshot was taken from; the number of services must match. Nodes that do
-    /// not support state snapshots are left in their post-reset state. On
-    /// failure the tree may be partially restored, so callers should `reset`
-    /// again as needed; the previous status bookkeeping is kept so that a later
-    /// `abort` still reaches a subtree that was Running before the attempt.
+    /// A version or service-count mismatch is rejected before the tree is
+    /// touched. Otherwise the root and service nodes are `reset` first, state is
+    /// loaded, and on success `last_status` plus the service status records are
+    /// cleared. If a node rejects its state, the engine rolls the tree back to
+    /// the state captured just before the attempt; nodes that do not support
+    /// state snapshots cannot be rolled back and are left reset. The previous
+    /// status bookkeeping is kept so that a later `abort` still reaches a
+    /// subtree that was Running before the attempt.
     pub fn restore(
         &mut self,
         snapshot: &crate::snapshot::TreeSnapshot,
     ) -> Result<(), crate::snapshot::RestoreError> {
-        let result = crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
-        if result.is_ok() {
-            self.last_status = None;
-            self.service_status.fill(None);
+        if snapshot.version != crate::snapshot::SNAPSHOT_VERSION
+            || snapshot.services.len() != self.services.len()
+        {
+            // `apply` reports the precise error without resetting the tree.
+            return crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
         }
-        result
+
+        let backup = crate::snapshot::capture(&self.root, &self.services);
+        let result = crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
+        if result.is_err() {
+            let _ = crate::snapshot::apply(&mut self.root, &mut self.services, &backup);
+            return result;
+        }
+
+        self.last_status = None;
+        self.service_status.fill(None);
+        Ok(())
     }
 
     /// Exports state keyed by stable [`NodeId`].
@@ -1116,6 +1127,29 @@ mod tests {
             1,
             "a nested Running service must be aborted even when the nested root is terminal"
         );
+    }
+
+    #[test]
+    fn failed_restore_rolls_back_the_tree_state() {
+        let mut tree = BehaviorTreeBuilder::<()>::new("rollback")
+            .limiter(NonZeroUsize::new(2).expect("non-zero"), |b| {
+                b.action("work", |_| Status::Success)
+            })
+            .build()
+            .expect("tree");
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+
+        let corrupt = TreeSnapshot {
+            version: SNAPSHOT_VERSION,
+            root: Some(vec![0xFF; 8]),
+            services: Vec::new(),
+        };
+        assert!(tree.restore(&corrupt).is_err());
+
+        // The limiter had one use left; a failed restore must not reset it.
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
     }
 
     #[test]

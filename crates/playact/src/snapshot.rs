@@ -1360,7 +1360,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "snapshot-serde")]
     #[test]
     fn tree_snapshot_rejects_a_different_root_kind() {
         let source = BehaviorTreeBuilder::<()>::new("source")
@@ -1387,6 +1386,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "snapshot-serde")]
     #[test]
     fn tree_snapshot_json_roundtrip() {
         let mut tree = BehaviorTreeBuilder::<()>::new("snap")
