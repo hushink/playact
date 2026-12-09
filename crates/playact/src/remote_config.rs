@@ -8,14 +8,13 @@
 //!
 //! # Security defaults
 //!
-//! - Only `http` and `https` URLs are accepted. `http` is plaintext and
-//!   unauthenticated: use it only for a trusted local or intranet mirror, and
-//!   configure a [`ResponseVerifier`] when the response can be influenced on the
-//!   network. The default client enables `https_only` for `https` URLs, follows
+//! - Only `http` and `https` URLs are accepted. Plaintext `http` is rejected
+//!   for non-loopback hosts; it remains available for `localhost`/loopback
+//!   testing. The default client enables `https_only` for `https` URLs, follows
 //!   at most five redirects, requires every redirect to stay on the same host
 //!   and explicit port, and rejects `https` -> `http` downgrades. A custom
 //!   client passed to [`RemoteTreeLoader::with_client`] owns its redirect and
-//!   TLS policy.
+//!   TLS policy but still has to pass URL validation.
 //! - Response bodies are capped at [`MAX_REMOTE_CONFIG_BYTES`] and read with a
 //!   total deadline ([`DEFAULT_BODY_TIMEOUT`]); a slow trickle cannot block the
 //!   caller indefinitely. A deadline that overflows `Instant` is rejected
@@ -768,7 +767,28 @@ fn validate_url(url: &str) -> Result<reqwest::Url, RemoteConfigError> {
             redact_url(url)
         )));
     }
+    if parsed.scheme() == "http" && !is_loopback_host(&parsed) {
+        return Err(RemoteConfigError::InvalidUrl(format!(
+            "{}: plaintext HTTP is only allowed for loopback hosts; use HTTPS",
+            redact_url(url)
+        )));
+    }
     Ok(parsed)
+}
+
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Strips credentials, query parameters, and fragments from a URL.
@@ -1558,6 +1578,26 @@ mod tests {
         assert!(redirect_target_allowed(&http_a, &https_b));
         assert!(!redirect_target_allowed(&https_b, &http_b));
         assert!(!redirect_target_allowed(&http_b, &other));
+    }
+
+    #[test]
+    fn plaintext_http_is_rejected_for_non_loopback_hosts() {
+        assert!(
+            validate_url("http://example.com/config").is_err(),
+            "plaintext HTTP to a remote host must be rejected"
+        );
+        assert!(
+            validate_url("http://127.0.0.1:8080/config").is_ok(),
+            "loopback HTTP is allowed for local testing"
+        );
+        assert!(
+            validate_url("http://localhost/config").is_ok(),
+            "localhost HTTP is allowed for local testing"
+        );
+        assert!(
+            validate_url("https://example.com/config").is_ok(),
+            "HTTPS to a remote host remains allowed"
+        );
     }
 
     #[test]
