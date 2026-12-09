@@ -1851,7 +1851,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_replacing_preserves_symlinks() {
+    fn write_replacing_rejects_symlinks() {
         use std::os::unix::fs::symlink;
 
         let root =
@@ -1863,15 +1863,17 @@ mod tests {
         fs::write(&target, b"old").expect("write target");
         symlink(&target, &link).expect("create symlink");
 
-        write_replacing(&link, "link.json", b"new").expect("atomic write through symlink");
+        let error = write_replacing(&link, "link.json", b"new")
+            .expect_err("a symbolic link output must be rejected");
+        assert!(error.contains("symbolic link"), "{error}");
         assert!(
             fs::symlink_metadata(&link)
                 .expect("link metadata")
                 .file_type()
                 .is_symlink(),
-            "the symlink must be preserved"
+            "the symlink must be left untouched"
         );
-        assert_eq!(fs::read(&target).expect("read target"), b"new");
+        assert_eq!(fs::read(&target).expect("read target"), b"old");
 
         fs::remove_dir_all(&root).expect("remove test directory");
     }
