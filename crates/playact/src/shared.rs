@@ -3,11 +3,33 @@
 //! [`SharedBlackboard`] is a thin wrapper around `Arc<Mutex<Blackboard>>`. A call
 //! to [`SharedBlackboard::tick`] holds the lock for the entire tree tick, so:
 //! - multiple trees can share typed-key data;
-//! - do not lock the same `SharedBlackboard` again inside actions/conditions (it
-//!   deadlocks); use `ctx.blackboard()` / `ctx.blackboard_ref()` instead;
+//! - do not lock the same `SharedBlackboard` again inside actions/conditions;
+//!   use `ctx.blackboard()` / `ctx.blackboard_ref()` instead. A reentrant
+//!   `lock`/`with`/`with_mut` during this thread's `tick` panics with a
+//!   diagnostic instead of deadlocking;
 //! - ticks from multiple threads are serialized by the blackboard lock.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+
+thread_local! {
+    /// `SharedBlackboard` addresses whose lock is held by the current thread
+    /// through `with`/`with_mut`/`tick`/`abort`.
+    static ACTIVE_BOARDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ReentryGuard(usize);
+
+impl Drop for ReentryGuard {
+    fn drop(&mut self) {
+        ACTIVE_BOARDS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(position) = active.iter().rposition(|id| *id == self.0) {
+                active.remove(position);
+            }
+        });
+    }
+}
 
 use crate::blackboard::Blackboard;
 use crate::status::Status;
@@ -57,9 +79,37 @@ impl SharedBlackboard {
         }
     }
 
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.board) as usize
+    }
+
+    fn ensure_not_reentrant(&self) {
+        let id = self.id();
+        if ACTIVE_BOARDS.with(|active| active.borrow().contains(&id)) {
+            panic!(
+                "SharedBlackboard is already locked on this thread; a node must use \
+                 ctx.blackboard()/ctx.blackboard_ref() instead of locking the shared board again"
+            );
+        }
+    }
+
+    fn enter(&self) -> ReentryGuard {
+        let id = self.id();
+        ACTIVE_BOARDS.with(|active| active.borrow_mut().push(id));
+        ReentryGuard(id)
+    }
+
     /// Lock the blackboard. If the lock is poisoned, the inner data is recovered
     /// and used.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from inside this thread's
+    /// [`tick`](SharedBlackboard::tick), [`abort`](SharedBlackboard::abort),
+    /// [`with`](SharedBlackboard::with), or [`with_mut`](SharedBlackboard::with_mut)
+    /// on the same board; that reentrant lock would otherwise deadlock.
     pub fn lock(&self) -> MutexGuard<'_, Blackboard> {
+        self.ensure_not_reentrant();
         self.board
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -80,12 +130,14 @@ impl SharedBlackboard {
     /// Run a closure with read-only access while holding the lock.
     pub fn with<R>(&self, f: impl FnOnce(&Blackboard) -> R) -> R {
         let board = self.lock();
+        let _guard = self.enter();
         f(&board)
     }
 
     /// Run a closure with mutable access while holding the lock.
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut Blackboard) -> R) -> R {
         let mut board = self.lock();
+        let _guard = self.enter();
         f(&mut board)
     }
 
@@ -95,12 +147,14 @@ impl SharedBlackboard {
     /// this tick.
     pub fn tick<W>(&self, tree: &mut BehaviorTree<W>, world: &mut W, time: Time) -> Status {
         let mut board = self.lock();
+        let _guard = self.enter();
         tree.tick_with_blackboard(world, time, &mut board)
     }
 
     /// Abort a tree with the shared blackboard.
     pub fn abort<W>(&self, tree: &mut BehaviorTree<W>, world: &mut W, time: Time) {
         let mut board = self.lock();
+        let _guard = self.enter();
         tree.abort_with_blackboard(world, time, &mut board);
     }
 
@@ -183,6 +237,33 @@ mod tests {
             shared.with(|board| board.get(&SHARED_VALUE).copied()),
             Some(7)
         );
+    }
+
+    #[test]
+    fn reentrant_lock_inside_tick_panics_instead_of_deadlocking() {
+        let shared = SharedBlackboard::new();
+        let node_shared = shared.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let mut tree = BehaviorTree::new(Box::new(Action::<()>::new("reenter", move |_ctx| {
+                node_shared.with(|_| {});
+                Status::Success
+            })));
+            let mut world = ();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared.tick(&mut tree, &mut world, Time::ZERO)
+            }))
+            .is_err();
+            let _ = sender.send(panicked);
+        });
+
+        let panicked = receiver
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect(
+                "a reentrant lock must panic with a diagnostic instead of deadlocking the tick",
+            );
+        assert!(panicked, "the reentrant lock must panic");
     }
 
     #[test]
