@@ -122,6 +122,13 @@ script: |
         assert!(error.to_string().contains("alias"), "{error}");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_text_never_panics(text in ".*") {
+            let _ = check_yaml_aliases(&text);
+        }
+    }
+
     #[test]
     fn rejects_aliases_after_unicode_line_separators() {
         // NEL, LINE SEPARATOR, and PARAGRAPH SEPARATOR also end YAML lines.

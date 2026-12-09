@@ -73,6 +73,7 @@ playact-macros = { version = "0.3.0", path = "../playact-macros", optional = tru
 
 [dev-dependencies]
 jsonschema = { workspace = true }
+proptest = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 

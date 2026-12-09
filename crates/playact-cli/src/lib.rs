@@ -747,13 +747,20 @@ pub(crate) fn apply_writes(pending: &[PendingWrite]) -> Result<(), String> {
 
 /// Writes through a temporary file and an atomic rename for regular files.
 ///
-/// Symlinks are resolved first, so the link itself is preserved. Special files
+/// Symbolic links are rejected: following one would let a file in an untrusted
+/// checkout redirect the write outside the intended output path. Special files
 /// (for example `/dev/stdout`) are written directly.
 fn write_replacing(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
-    if let Ok(metadata) = fs::metadata(path)
-        && !metadata.is_file()
-    {
-        return fs::write(path, bytes).map_err(|error| format!("write `{display}`: {error}"));
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(format!(
+                "write `{display}`: refusing to write through a symbolic link"
+            ));
+        }
+        if !file_type.is_file() {
+            return fs::write(path, bytes).map_err(|error| format!("write `{display}`: {error}"));
+        }
     }
     write_atomic(path, display, bytes)
 }
@@ -781,7 +788,16 @@ fn write_atomic(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> 
         ));
         let temp = parent.join(temp_name);
 
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Create the temporary file with restrictive permissions on Unix so a
+        // private target is not briefly world-readable before the rename.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = Some(error);

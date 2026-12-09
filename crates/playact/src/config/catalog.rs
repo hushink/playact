@@ -168,7 +168,10 @@ fn resolve_ref<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
 
 /// Escapes table cell content: pipes separate columns and newlines break rows.
 fn cell(text: &str) -> String {
-    text.replace('|', "\\|")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "\\|")
         .replace(['\r', '\n'], " ")
         .trim()
         .to_string()
@@ -184,5 +187,18 @@ fn code_span(text: &str) -> String {
         format!("{fence} {text} {fence}")
     } else {
         format!("{fence}{text}{fence}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cell;
+
+    #[test]
+    fn cell_escapes_html_and_table_markers() {
+        assert_eq!(
+            cell("<script>&|x</script>"),
+            "&lt;script&gt;&amp;\\|x&lt;/script&gt;"
+        );
     }
 }

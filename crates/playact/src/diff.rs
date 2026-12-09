@@ -331,7 +331,7 @@ impl DiffHistory {
             self.diffs.pop_front();
         }
         let revision = self.next_revision;
-        self.next_revision += 1;
+        self.next_revision = self.next_revision.saturating_add(1);
         self.diffs.push_back(StoredDiff {
             revision,
             timestamp,
@@ -378,6 +378,8 @@ impl DiffHistory {
     /// [`set_limit`](DiffHistory::set_limit) to choose a different bound.
     #[cfg(feature = "diff-serde")]
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+
         #[derive(serde::Deserialize)]
         struct JsonEntry {
             revision: u64,
@@ -389,6 +391,11 @@ impl DiffHistory {
         let entries: Vec<JsonEntry> = serde_json::from_str(json)?;
         let mut history = Self::new(entries.len().max(1));
         for entry in entries {
+            if entry.revision == u64::MAX {
+                return Err(serde_json::Error::custom(
+                    "revision u64::MAX cannot be followed by another revision",
+                ));
+            }
             history.next_revision = history.next_revision.max(entry.revision.saturating_add(1));
             history.diffs.push_back(StoredDiff {
                 revision: entry.revision,
@@ -507,6 +514,33 @@ mod tests {
 
     fn tree(children: Vec<BoxedNode<()>>) -> BehaviorTree<()> {
         BehaviorTree::new(Box::new(crate::composite::Sequence::new(children)))
+    }
+
+    #[test]
+    fn push_revision_saturates_instead_of_overflowing() {
+        let mut history = DiffHistory::new(1);
+        history.next_revision = u64::MAX;
+
+        let revision = history.push_entry(TreeDiff::default(), None);
+
+        assert_eq!(revision, Some(u64::MAX));
+        assert_eq!(history.next_revision, u64::MAX);
+    }
+
+    #[cfg(feature = "diff-serde")]
+    #[test]
+    fn from_json_rejects_the_maximum_revision() {
+        let mut history = DiffHistory::new(1);
+        history.push_entry(TreeDiff::default(), None);
+        let mut entries: serde_json::Value =
+            serde_json::from_str(&history.to_json()).expect("history json");
+        entries[0]["revision"] = serde_json::json!(u64::MAX);
+        let json = serde_json::to_string(&entries).expect("serialize entries");
+
+        assert!(
+            DiffHistory::from_json(&json).is_err(),
+            "u64::MAX cannot be followed by another revision"
+        );
     }
 
     #[test]

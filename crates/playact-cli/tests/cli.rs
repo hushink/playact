@@ -2895,6 +2895,35 @@ fn diff_rejects_invalid_configurations() {
     assert!(stderr.contains("no_such_node"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn graph_refuses_to_write_through_a_symbolic_link() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new();
+    let target = directory.write("target.txt", "keep me");
+    let link = directory.path.join("link.txt");
+    symlink(&target, &link).expect("create symlink");
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+
+    let output = run(&[
+        "graph",
+        "--output",
+        link.to_str().expect("link path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&target).expect("read target"),
+        "keep me",
+        "a symbolic link target must not be overwritten"
+    );
+}
+
 #[test]
 fn lint_stops_before_schema_checking_an_oversized_document() {
     let directory = TempDir::new();
