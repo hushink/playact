@@ -38,6 +38,89 @@ pub struct TreeSnapshot {
     pub services: Vec<Option<Vec<u8>>>,
 }
 
+/// Version of the signed snapshot wrapper format.
+#[cfg(feature = "snapshot-serde")]
+pub const SIGNED_SNAPSHOT_VERSION: u32 = 1;
+
+/// A JSON snapshot wrapped with an application-provided signature.
+///
+/// The signature covers the exact UTF-8 bytes in `payload`, so the payload
+/// must be verified before it is parsed. Implement [`SnapshotSigner`] with
+/// HMAC-SHA256, Ed25519, or another authenticity scheme; the engine does not
+/// bundle a cryptographic dependency.
+#[cfg(feature = "snapshot-serde")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedSnapshot {
+    /// Wrapper format version.
+    pub version: u32,
+    /// The exact snapshot JSON bytes, UTF-8.
+    pub payload: String,
+    /// Application-defined signature over `payload.as_bytes()`.
+    pub signature: Vec<u8>,
+}
+
+/// Signs and verifies the exact snapshot JSON bytes.
+#[cfg(feature = "snapshot-serde")]
+pub trait SnapshotSigner {
+    /// Returns a signature over `bytes`.
+    fn sign(&self, bytes: &[u8]) -> Vec<u8>;
+
+    /// Returns whether `signature` is valid for `bytes`.
+    fn verify(&self, bytes: &[u8], signature: &[u8]) -> bool;
+}
+
+/// Errors produced by signed snapshot encoding or decoding.
+#[cfg(feature = "snapshot-serde")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SignedSnapshotError {
+    /// The wrapper JSON is invalid.
+    Json(serde_json::Error),
+    /// The wrapper version is not supported.
+    UnsupportedVersion {
+        /// Version found in the wrapper.
+        found: u32,
+        /// Currently supported version.
+        supported: u32,
+    },
+    /// The signature did not verify.
+    Verification,
+    /// The verified payload is not a valid snapshot.
+    Payload(serde_json::Error),
+}
+
+#[cfg(feature = "snapshot-serde")]
+impl fmt::Display for SignedSnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "invalid signed snapshot JSON: {error}"),
+            Self::UnsupportedVersion { found, supported } => write!(
+                f,
+                "signed snapshot version {found} is not supported (expected {supported})"
+            ),
+            Self::Verification => f.write_str("signed snapshot verification failed"),
+            Self::Payload(error) => write!(f, "verified snapshot payload is invalid: {error}"),
+        }
+    }
+}
+
+#[cfg(feature = "snapshot-serde")]
+impl std::error::Error for SignedSnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(error) | Self::Payload(error) => Some(error),
+            Self::UnsupportedVersion { .. } | Self::Verification => None,
+        }
+    }
+}
+
+#[cfg(feature = "snapshot-serde")]
+impl From<serde_json::Error> for SignedSnapshotError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
 #[cfg(feature = "snapshot-serde")]
 impl TreeSnapshot {
     /// Serializes the snapshot as compact JSON.
@@ -49,6 +132,35 @@ impl TreeSnapshot {
     /// Parses a snapshot from JSON produced by [`TreeSnapshot::to_json`].
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    /// Serializes the snapshot and signs the exact JSON bytes.
+    pub fn to_signed_json(&self, signer: &dyn SnapshotSigner) -> Result<String, serde_json::Error> {
+        let payload = self.to_json();
+        let signature = signer.sign(payload.as_bytes());
+        serde_json::to_string(&SignedSnapshot {
+            version: SIGNED_SNAPSHOT_VERSION,
+            payload,
+            signature,
+        })
+    }
+
+    /// Verifies the signature, then parses the snapshot.
+    pub fn from_signed_json(
+        json: &str,
+        verifier: &dyn SnapshotSigner,
+    ) -> Result<Self, SignedSnapshotError> {
+        let wrapper: SignedSnapshot = serde_json::from_str(json)?;
+        if wrapper.version != SIGNED_SNAPSHOT_VERSION {
+            return Err(SignedSnapshotError::UnsupportedVersion {
+                found: wrapper.version,
+                supported: SIGNED_SNAPSHOT_VERSION,
+            });
+        }
+        if !verifier.verify(wrapper.payload.as_bytes(), &wrapper.signature) {
+            return Err(SignedSnapshotError::Verification);
+        }
+        Self::from_json(&wrapper.payload).map_err(SignedSnapshotError::Payload)
     }
 }
 
@@ -690,6 +802,46 @@ pub(crate) mod state {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "snapshot-serde")]
+    #[test]
+    fn signed_snapshot_roundtrips_and_rejects_tampering() {
+        struct Fnv;
+
+        impl SnapshotSigner for Fnv {
+            fn sign(&self, bytes: &[u8]) -> Vec<u8> {
+                let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+                for byte in bytes {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x100_0000_01b3);
+                }
+                hash.to_le_bytes().to_vec()
+            }
+
+            fn verify(&self, bytes: &[u8], signature: &[u8]) -> bool {
+                self.sign(bytes) == signature
+            }
+        }
+
+        let snapshot = TreeSnapshot {
+            version: SNAPSHOT_VERSION,
+            root: Some(vec![1, 2, 3]),
+            services: vec![None],
+        };
+        let json = snapshot.to_signed_json(&Fnv).expect("signed snapshot");
+        assert_eq!(
+            TreeSnapshot::from_signed_json(&json, &Fnv).expect("verified snapshot"),
+            snapshot
+        );
+
+        let mut wrapper: SignedSnapshot = serde_json::from_str(&json).expect("wrapper");
+        wrapper.payload = wrapper.payload.replace("[1,2,3]", "[9,9,9]");
+        let tampered = serde_json::to_string(&wrapper).expect("tampered snapshot");
+        assert!(matches!(
+            TreeSnapshot::from_signed_json(&tampered, &Fnv),
+            Err(SignedSnapshotError::Verification)
+        ));
+    }
+
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
