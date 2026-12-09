@@ -126,7 +126,9 @@ script: |
     fn rejects_aliases_after_unicode_line_separators() {
         // NEL, LINE SEPARATOR, and PARAGRAPH SEPARATOR also end YAML lines.
         for separator in ['\u{85}', '\u{2028}', '\u{2029}'] {
-            let yaml = format!("#x{separator}root: &a {{type: action, name: ok}}{separator}ref: *a{separator}");
+            let yaml = format!(
+                "#x{separator}root: &a {{type: action, name: ok}}{separator}ref: *a{separator}"
+            );
             let error = check_yaml_aliases(&yaml).expect_err("alias rejected");
             assert!(error.to_string().contains("alias"), "{error}");
         }

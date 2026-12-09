@@ -11,7 +11,7 @@
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["macros"] }
+playact = { version = "0.3", features = ["macros"] }
 ```
 
 本 crate 以 `playact::bt` 与 `playact::BtNode` 重新导出；只有需要脱离父 crate

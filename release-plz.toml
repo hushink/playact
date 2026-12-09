@@ -40,3 +40,10 @@ name = "playact"
 [[package]]
 name = "playact-macros"
 semver_check = false
+
+# The CLI is a workspace tool (`publish = false`) and must not receive tags,
+# GitHub releases, or changelog entries.
+[[package]]
+name = "playact-cli"
+release = false
+publish = false

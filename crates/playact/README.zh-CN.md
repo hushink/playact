@@ -37,7 +37,7 @@
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.3"
 ```
 
 最低 Rust 版本：**1.95**（edition 2024）。
@@ -1004,7 +1004,7 @@ impl Scan {
 
 ```toml
 [dependencies]
-playact = { version = "0.2", default-features = false }
+playact = { version = "0.3", default-features = false }
 ```
 
 核心可用：节点、`BehaviorTree`（含 services 与快照）、builder、`Blackboard`

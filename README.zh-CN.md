@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.3"
 ```
 
 构建一棵树、tick 一次并打印结果：
@@ -60,7 +60,7 @@ Success
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.3", features = ["config", "hot-reload", "macros"] }
 ```
 
 使用 `no_std + alloc` 核心时关闭默认 feature。最低 Rust 版本：**1.95**

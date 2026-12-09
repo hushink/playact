@@ -451,6 +451,11 @@ pub(crate) mod state {
             Some(bytes)
         }
 
+        /// Bytes left to decode.
+        fn remaining(&self) -> usize {
+            self.bytes.len().saturating_sub(self.pos)
+        }
+
         fn u8(&mut self) -> Option<u8> {
             Some(*self.take(1)?.first()?)
         }
@@ -567,7 +572,11 @@ pub(crate) mod state {
             if len > MAX_ITEMS {
                 return None;
             }
-            let mut values = Vec::with_capacity(len);
+            // Every encoded element occupies at least one byte, so the
+            // remaining input is a hard upper bound on the element count. Do
+            // not let a tiny malicious input trigger a large up-front
+            // allocation before decoding fails.
+            let mut values = Vec::with_capacity(len.min(reader.remaining()));
             for _ in 0..len {
                 values.push(T::decode(reader)?);
             }
@@ -633,6 +642,37 @@ pub(crate) mod state {
                 D::decode(reader)?,
                 E::decode(reader)?,
             ))
+        }
+    }
+
+    #[cfg(test)]
+    mod vector_tests {
+        use super::{Reader, decode, encode};
+
+        #[test]
+        fn vector_roundtrip_is_unchanged() {
+            let value = vec![1_u8, 2, 3];
+            let bytes = encode(&value);
+            assert_eq!(decode::<Vec<u8>>(&bytes), Some(value));
+        }
+
+        #[test]
+        fn declared_length_beyond_the_input_is_rejected() {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(1_u64 << 20).to_le_bytes());
+            assert!(decode::<Vec<u8>>(&bytes).is_none());
+        }
+
+        #[test]
+        fn reader_reports_remaining_bytes() {
+            let bytes = [1_u8, 2, 3];
+            let mut reader = Reader {
+                bytes: &bytes,
+                pos: 0,
+            };
+            assert_eq!(reader.remaining(), 3);
+            assert_eq!(reader.take(1), Some(&bytes[..1]));
+            assert_eq!(reader.remaining(), 2);
         }
     }
 }

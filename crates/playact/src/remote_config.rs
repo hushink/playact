@@ -8,17 +8,22 @@
 //!
 //! # Security defaults
 //!
-//! - Only `http` and `https` URLs are accepted. The default client enables
-//!   `https_only` for `https` URLs, follows at most five redirects, requires
-//!   every redirect to stay on the same host, and rejects `https` -> `http`
-//!   downgrades. A custom client passed to [`RemoteTreeLoader::with_client`]
-//!   owns its redirect and TLS policy.
+//! - Only `http` and `https` URLs are accepted. `http` is plaintext and
+//!   unauthenticated: use it only for a trusted local or intranet mirror, and
+//!   configure a [`ResponseVerifier`] when the response can be influenced on the
+//!   network. The default client enables `https_only` for `https` URLs, follows
+//!   at most five redirects, requires every redirect to stay on the same host
+//!   and explicit port, and rejects `https` -> `http` downgrades. A custom
+//!   client passed to [`RemoteTreeLoader::with_client`] owns its redirect and
+//!   TLS policy.
 //! - Response bodies are capped at [`MAX_REMOTE_CONFIG_BYTES`] and read with a
 //!   total deadline ([`DEFAULT_BODY_TIMEOUT`]); a slow trickle cannot block the
-//!   caller indefinitely.
+//!   caller indefinitely. A deadline that overflows `Instant` is rejected
+//!   instead of silently disabling the timeout.
 //! - A [`ResponseVerifier`] runs before parsing. `verify_with_context` receives
-//!   the final URL and status after redirects, and `verify_not_modified` handles
-//!   304 responses.
+//!   the final URL and status after redirects. If a verifier is installed it
+//!   must also implement `verify_not_modified`; the default rejects 304
+//!   responses so a cached representation cannot bypass verification forever.
 //!
 //! Refresh semantics match hot reload:
 //! - Once a new configuration builds successfully it replaces the old tree (root
@@ -99,14 +104,18 @@ pub trait ResponseVerifier: Send + Sync {
     /// Verifies a `304 Not Modified` response.
     ///
     /// A 304 has no body and skips [`verify`](ResponseVerifier::verify); it
-    /// reuses the previously verified configuration. Override this to enforce
-    /// freshness or reject stale responses.
+    /// reuses the previously verified configuration. The default rejects the
+    /// response: a verifier that cannot check freshness must not silently
+    /// accept a cached representation forever. Override this to accept and
+    /// validate 304 responses.
     fn verify_not_modified(
         &self,
         _headers: &HeaderMap,
         _final_url: &reqwest::Url,
     ) -> Result<(), String> {
-        Ok(())
+        Err(String::from(
+            "304 responses require verify_not_modified to accept them",
+        ))
     }
 }
 
@@ -794,6 +803,11 @@ fn redirect_target_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> bool
     if !same_host(previous, next) {
         return false;
     }
+    // Stay on the same explicit port. Default ports are intentionally allowed
+    // to differ (http -> https), matching the documented scheme-upgrade rule.
+    if previous.port() != next.port() {
+        return false;
+    }
     !(previous.scheme() == "https" && next.scheme() == "http")
 }
 
@@ -860,12 +874,16 @@ fn fetch<W: 'static>(request: FetchRequest<'_, W>) -> Result<Fetched<W>, RemoteC
         });
     }
 
-    let deadline = Instant::now().checked_add(body_timeout);
+    let Some(deadline) = Instant::now().checked_add(body_timeout) else {
+        return Err(RemoteConfigError::BodyTimeout {
+            limit: body_timeout,
+        });
+    };
     let mut stream = response.take((MAX_REMOTE_CONFIG_BYTES as u64) + 1);
     let mut body = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
     loop {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if Instant::now() >= deadline {
             return Err(RemoteConfigError::BodyTimeout {
                 limit: body_timeout,
             });
@@ -1518,6 +1536,85 @@ mod tests {
         assert!(redirect_target_allowed(&http_a, &https_b));
         assert!(!redirect_target_allowed(&https_b, &http_b));
         assert!(!redirect_target_allowed(&http_b, &other));
+    }
+
+    #[test]
+    fn loader_is_send_so_refreshing_can_move_to_a_worker_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<RemoteTreeLoader<()>>();
+    }
+
+    #[test]
+    fn redirect_policy_rejects_other_ports_on_the_same_host() {
+        let same = reqwest::Url::parse("http://example.com/a").expect("url");
+        let same_again = reqwest::Url::parse("http://example.com/b").expect("url");
+        let other_port = reqwest::Url::parse("http://example.com:8080/b").expect("url");
+
+        assert!(redirect_target_allowed(&same, &same_again));
+        assert!(!redirect_target_allowed(&same, &other_port));
+    }
+
+    #[test]
+    fn default_not_modified_verification_fails_closed() {
+        struct VerifyOnly;
+
+        impl ResponseVerifier for VerifyOnly {
+            fn verify(&self, _headers: &HeaderMap, _body: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let first = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body("old").len(),
+            body("old")
+        );
+        let second = String::from(
+            "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let url = serve_responses(vec![first, second]);
+        let mut loader = RemoteTreeLoader::<()>::with_parser_and_verifier(
+            url,
+            registry(),
+            TreeSpec::from_json_str,
+            VerifyOnly,
+        )
+        .expect("loader");
+
+        let error = loader
+            .refresh_now()
+            .expect_err("a verifier that does not handle 304 must fail closed");
+        assert!(
+            matches!(error, RemoteConfigError::Verification(_)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn extreme_body_timeout_is_rejected() {
+        let url = serve_responses(vec![
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body("old").len(),
+                body("old")
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body("new").len(),
+                body("new")
+            ),
+        ]);
+        let mut loader = RemoteTreeLoader::<()>::json(url, registry())
+            .expect("loader")
+            .with_body_timeout(Duration::MAX);
+
+        let error = loader
+            .refresh_now()
+            .expect_err("an overflowing deadline must not disable the timeout");
+        assert!(
+            matches!(error, RemoteConfigError::BodyTimeout { .. }),
+            "{error}"
+        );
     }
 
     #[test]

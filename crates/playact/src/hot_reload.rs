@@ -734,6 +734,12 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[test]
+    fn watcher_is_send_when_the_world_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<TreeWatcher<()>>();
+    }
+
     fn registry_with_hold(
         aborts: Arc<AtomicU32>,
         seen: Arc<Mutex<Option<u32>>>,

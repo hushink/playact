@@ -2896,6 +2896,23 @@ fn diff_rejects_invalid_configurations() {
 }
 
 #[test]
+fn lint_stops_before_schema_checking_an_oversized_document() {
+    let directory = TempDir::new();
+    let children = vec![r#"{"type":"action","name":"a"}"#; 10_001];
+    let root = format!(
+        r#"{{"version":1,"root":{{"type":"sequence","children":[{}]}}}}"#,
+        children.join(",")
+    );
+    let path = directory.write("big.json", &root);
+
+    let output = run(&["lint", path.to_str().expect("path")]);
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("lint limit"), "{stderr}");
+}
+
+#[test]
 fn lint_uses_registry_names_from_the_schema() {
     let schema = TempFile::new("json", &registry_schema());
     let bad = TempFile::new("json", r#"{"root":{"type":"action","name":"missing"}}"#);
