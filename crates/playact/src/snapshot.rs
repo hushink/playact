@@ -276,6 +276,15 @@ pub enum RestoreError {
         /// Node name, or `service[i] name`.
         node: String,
     },
+    /// The stored state was captured from a different root or service kind.
+    KindMismatch {
+        /// Node name, or `service[i] name`.
+        node: String,
+        /// Kind expected by the tree.
+        expected: String,
+        /// Kind recorded in the snapshot.
+        found: String,
+    },
 }
 
 impl fmt::Display for RestoreError {
@@ -292,6 +301,14 @@ impl fmt::Display for RestoreError {
                 "snapshot has {snapshot} services but the tree has {tree}"
             ),
             Self::InvalidState { node } => write!(f, "node `{node}` rejected snapshot state"),
+            Self::KindMismatch {
+                node,
+                expected,
+                found,
+            } => write!(
+                f,
+                "node `{node}` state was captured from kind `{found}`, but the tree has `{expected}`"
+            ),
         }
     }
 }
@@ -301,10 +318,16 @@ impl core::error::Error for RestoreError {}
 pub(crate) fn capture<W>(root: &BoxedNode<W>, services: &[BoxedNode<W>]) -> TreeSnapshot {
     TreeSnapshot {
         version: SNAPSHOT_VERSION,
-        root: root.save_state(),
+        root: root
+            .save_state()
+            .map(|state| tag_own_state(root.kind(), &state)),
         services: services
             .iter()
-            .map(|service| service.save_state())
+            .map(|service| {
+                service
+                    .save_state()
+                    .map(|state| tag_own_state(service.kind(), &state))
+            })
             .collect(),
     }
 }
@@ -332,21 +355,50 @@ pub(crate) fn apply<W>(
         service.reset();
     }
 
-    if let Some(state) = &snapshot.root
-        && !root.load_state(state)
-    {
-        return Err(RestoreError::InvalidState {
-            node: String::from(root.name()),
-        });
+    if let Some(state) = &snapshot.root {
+        let kind = root.kind();
+        let state = match untag_own_state(kind, state) {
+            Ok(state) => state,
+            Err(StateTagError::KindMismatch(found)) => {
+                return Err(RestoreError::KindMismatch {
+                    node: String::from(root.name()),
+                    expected: String::from(kind.as_str()),
+                    found,
+                });
+            }
+            Err(StateTagError::Malformed) => {
+                return Err(RestoreError::InvalidState {
+                    node: String::from(root.name()),
+                });
+            }
+        };
+        if !root.load_state(state) {
+            return Err(RestoreError::InvalidState {
+                node: String::from(root.name()),
+            });
+        }
     }
 
     for (index, (service, state)) in services.iter_mut().zip(&snapshot.services).enumerate() {
-        if let Some(state) = state
-            && !service.load_state(state)
-        {
-            return Err(RestoreError::InvalidState {
-                node: alloc::format!("service[{index}] {}", service.name()),
-            });
+        if let Some(state) = state {
+            let kind = service.kind();
+            let node = alloc::format!("service[{index}] {}", service.name());
+            let state = match untag_own_state(kind, state) {
+                Ok(state) => state,
+                Err(StateTagError::KindMismatch(found)) => {
+                    return Err(RestoreError::KindMismatch {
+                        node,
+                        expected: String::from(kind.as_str()),
+                        found,
+                    });
+                }
+                Err(StateTagError::Malformed) => {
+                    return Err(RestoreError::InvalidState { node });
+                }
+            };
+            if !service.load_state(state) {
+                return Err(RestoreError::InvalidState { node });
+            }
         }
     }
 
@@ -1309,6 +1361,32 @@ mod tests {
     }
 
     #[cfg(feature = "snapshot-serde")]
+    #[test]
+    fn tree_snapshot_rejects_a_different_root_kind() {
+        let source = BehaviorTreeBuilder::<()>::new("source")
+            .sequence(|b| b.action("work", |_| Status::Success))
+            .build()
+            .expect("source");
+        let snapshot = source.snapshot();
+        assert!(
+            snapshot
+                .root
+                .as_ref()
+                .is_some_and(|state| state.starts_with(b"PLS1")),
+            "tree snapshot root must carry a kind tag"
+        );
+
+        let mut target = BehaviorTreeBuilder::<()>::new("target")
+            .selector(|b| b.action("work", |_| Status::Success))
+            .build()
+            .expect("target");
+        let error = target.restore(&snapshot).expect_err("root kind mismatch");
+        assert!(
+            matches!(error, RestoreError::KindMismatch { .. }),
+            "{error}"
+        );
+    }
+
     #[test]
     fn tree_snapshot_json_roundtrip() {
         let mut tree = BehaviorTreeBuilder::<()>::new("snap")
