@@ -9,13 +9,83 @@
 //! - `cancel` is called on preemption; implementations should cooperatively
 //!   cancel remote work where possible;
 //! - the built-in [`ThreadTask`] runs blocking calls or remote requests on a
-//!   standard-library thread and uses [`CancellationToken`] for cooperative
-//!   cancellation.
+//!   bounded worker [`ThreadPool`] and uses [`CancellationToken`] for
+//!   cooperative cancellation; a task cancelled while queued is not executed.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Maximum number of tasks queued by a [`ThreadPool`] before new tasks fail
+/// immediately (their [`ThreadTask::poll`] returns `Failure`).
+const QUEUE_CAPACITY: usize = 1024;
+
+/// A bounded pool of worker threads used by [`ThreadTask`].
+///
+/// [`ThreadTask::spawn`] uses a process-wide default pool; construct a
+/// `ThreadPool` to isolate a group of tasks or to cap its concurrency.
+pub struct ThreadPool {
+    sender: SyncSender<Job>,
+}
+
+impl ThreadPool {
+    /// Creates a pool with `max_workers` worker threads and a bounded queue.
+    ///
+    /// At most `max_workers` tasks run concurrently; additional tasks wait in
+    /// the queue. If the queue is full, spawning fails and the task reports
+    /// `Failure` on its first poll.
+    #[must_use]
+    pub fn new(max_workers: usize) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..max_workers.max(1) {
+            let receiver = Arc::clone(&receiver);
+            let _ = thread::Builder::new()
+                .name(format!("playact-worker-{index}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard =
+                                receiver.lock().unwrap_or_else(|poison| poison.into_inner());
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => {
+                                // A panicking task must not take the worker down; the
+                                // task's result sender is dropped and poll reports
+                                // Failure.
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        Self { sender }
+    }
+
+    /// Spawns one task on this pool.
+    pub fn spawn<F>(&self, work: F) -> ThreadTask
+    where
+        F: FnOnce(CancellationToken) -> Status + Send + 'static,
+    {
+        ThreadTask::spawn_in(self, work)
+    }
+}
+
+fn global_pool() -> &'static ThreadPool {
+    static POOL: OnceLock<ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        ThreadPool::new(workers)
+    })
+}
 
 use crate::context::Context;
 use crate::node::{Kind, Node};
@@ -119,44 +189,57 @@ impl CancellationToken {
     }
 }
 
-/// A task that performs blocking or remote work on a standard-library thread.
+/// A task that performs blocking or remote work on a pooled worker thread.
 ///
-/// The thread only runs `work` and reports the `Status` through a channel; the
+/// The worker only runs `work` and reports the `Status` through a channel; the
 /// tick side only calls `try_recv`, so it never blocks. `cancel` sets the
-/// [`CancellationToken`], and the thread should check the token and exit
-/// promptly. If the thread does not check the token for a long time, drop
-/// detaches it rather than force-terminating it.
+/// [`CancellationToken`], and `work` should check the token and exit promptly.
+/// A task cancelled while still queued is not executed at all.
+///
+/// [`ThreadTask::spawn`] submits to a process-wide default [`ThreadPool`]
+/// (one to eight workers). Use [`ThreadTask::spawn_in`] to share a dedicated
+/// pool or a stricter concurrency limit.
 pub struct ThreadTask {
     result: Receiver<Status>,
     cancel: CancellationToken,
-    _handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ThreadTask {
-    /// Spawns a worker thread.
+    /// Submits `work` to the process-wide default [`ThreadPool`].
     ///
-    /// If thread creation fails, this degrades to a task that immediately
-    /// returns `Failure` (without panicking).
+    /// If the pool queue is full, the task reports `Failure` on its first poll.
     #[must_use]
     pub fn spawn<F>(work: F) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Status + Send + 'static,
+    {
+        Self::spawn_in(global_pool(), work)
+    }
+
+    /// Submits `work` to `pool`.
+    ///
+    /// If the push to the bounded queue fails, the task reports `Failure` on
+    /// its first poll instead of blocking the caller.
+    #[must_use]
+    pub fn spawn_in<F>(pool: &ThreadPool, work: F) -> Self
     where
         F: FnOnce(CancellationToken) -> Status + Send + 'static,
     {
         let (sender, receiver) = mpsc::channel();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
-
-        let handle = thread::Builder::new()
-            .spawn(move || {
-                let status = work(token);
-                let _ = sender.send(status);
-            })
-            .ok();
-
+        let job: Job = Box::new(move || {
+            if token.is_cancelled() {
+                let _ = sender.send(Status::Failure);
+                return;
+            }
+            let status = work(token);
+            let _ = sender.send(status);
+        });
+        let _ = pool.sender.try_send(job);
         Self {
             result: receiver,
             cancel,
-            _handle: handle,
         }
     }
 }
@@ -365,6 +448,89 @@ mod tests {
     use crate::blackboard::Blackboard;
 
     use super::*;
+
+    #[test]
+    fn a_queued_task_cancelled_before_it_runs_is_not_executed() {
+        let pool = ThreadPool::new(1);
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let mut blocker = ThreadTask::spawn_in(&pool, move |_| {
+            let _ = started_sender.send(());
+            let _ = release_receiver.recv();
+            Status::Success
+        });
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker must start");
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let executed_in_task = Arc::clone(&executed);
+        let mut queued = ThreadTask::spawn_in(&pool, move |_| {
+            executed_in_task.store(true, Ordering::SeqCst);
+            Status::Success
+        });
+        queued.cancel();
+        release_sender.send(()).expect("release blocker");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while blocker.poll() == Status::Running {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "blocker did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = queued.poll();
+            if status != Status::Running {
+                assert_eq!(status, Status::Failure);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued task did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "a task cancelled while queued must not run"
+        );
+    }
+
+    #[test]
+    fn thread_pool_limits_concurrency() {
+        let pool = ThreadPool::new(1);
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks: Vec<ThreadTask> = (0..4)
+            .map(|_| {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                ThreadTask::spawn_in(&pool, move |_| {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Status::Success
+                })
+            })
+            .collect();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        for task in &mut tasks {
+            while task.poll() == Status::Running {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "pool task did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
 
     struct FakeTask {
         polls: u32,
