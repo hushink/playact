@@ -2612,6 +2612,58 @@ fn migrate_patch_prints_unified_diff_without_writing() {
 }
 
 #[test]
+fn migrate_patch_without_check_is_a_dry_run() {
+    let directory = TempDir::new();
+    let root = directory.write(
+        "root.json",
+        r#"{"version":0,"tree":{"type":"action","name":"anything"}}"#,
+    );
+    let manifest = rename_manifest(&directory);
+    let original = fs::read_to_string(&root).expect("original");
+
+    let output = run(&[
+        "migrate",
+        "--patch",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--- "), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&root).expect("unchanged"),
+        original,
+        "--patch must preview without writing unless --write is given"
+    );
+}
+
+#[test]
+fn migrate_patch_with_write_applies_the_migration() {
+    let directory = TempDir::new();
+    let root = directory.write(
+        "root.json",
+        r#"{"version":0,"tree":{"type":"action","name":"anything"}}"#,
+    );
+    let manifest = rename_manifest(&directory);
+
+    let output = run(&[
+        "migrate",
+        "--patch",
+        "--write",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let migrated = fs::read_to_string(&root).expect("migrated");
+    assert!(migrated.contains("\"version\": 1"), "{migrated}");
+    assert!(migrated.contains("\"root\""), "{migrated}");
+}
+
+#[test]
 fn migrate_patch_cannot_be_combined_with_json() {
     let directory = TempDir::new();
     let root = directory.write(

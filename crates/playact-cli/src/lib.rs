@@ -124,7 +124,7 @@ formatting for every lint-valid file. Writes nothing and exits nonzero when any
 file is invalid, cannot be formatted, or would be reformatted. --json prints a
 machine-readable report.";
 const MIGRATE_USAGE: &str = "\
-usage: playact migrate --manifest PATH [--schema PATH] [--include-base PATH] [--output DIR] [--check] [--diff] [--patch] [--strict] [--strict-files] CONFIG...
+usage: playact migrate --manifest PATH [--schema PATH] [--include-base PATH] [--output DIR] [--check] [--diff] [--patch] [--write] [--strict] [--strict-files] CONFIG...
        playact migrate --manifest PATH --explain [--json]
        playact migrate --manifest-schema
        playact migrate --report-schema
@@ -143,10 +143,11 @@ version merge before the including manifest's own operations. Files are written
 in place only when the whole graph is valid, or into a new/empty --output
 directory with include strings preserved. --output requires exactly one
 root, cannot be combined with --check, and stages the complete include graph.
---check reports files that would change without writing; --diff prints
-field-level changes; --patch prints unified diffs; --json prints per-root reports
-including changes, operation match counts, relative source manifest paths, and
-per-file counters. --patch and --json are mutually exclusive. --strict fails before writing when an
+--check reports files that would change without writing. --diff prints
+field-level changes; --patch prints unified diffs; both preview without writing
+unless --write is also given. --json prints per-root reports including changes,
+operation match counts, relative source manifest paths, and per-file counters.
+--patch and --json are mutually exclusive. --strict fails before writing when an
 executed operation matches no objects or changes none; without it, such operations
 are warnings in human output. --strict-files fails when an operation matches no
 objects in a specific migrated file; per-file counters are always in --json
@@ -1020,6 +1021,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     let mut json_output = false;
     let mut diff_output = false;
     let mut patch_output = false;
+    let mut write = false;
     let mut strict = false;
     let mut strict_files = false;
     let mut explain = false;
@@ -1073,6 +1075,10 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
                 }
                 Some("--patch") => {
                     patch_output = true;
+                    continue;
+                }
+                Some("--write") => {
+                    write = true;
                     continue;
                 }
                 Some("--strict") => {
@@ -1133,6 +1139,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             || json_output
             || diff_output
             || patch_output
+            || write
             || strict
             || strict_files
             || explain
@@ -1193,6 +1200,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             || check
             || diff_output
             || patch_output
+            || write
             || strict
             || strict_files
         {
@@ -1218,6 +1226,9 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     }
     if patch_output && json_output {
         return Err(String::from("--patch cannot be combined with --json").into());
+    }
+    if check && write {
+        return Err(String::from("--check cannot be combined with --write").into());
     }
     if output.is_some() && check {
         return Err(String::from("--output cannot be combined with --check").into());
@@ -1265,6 +1276,10 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         }
     }
 
+    // `--diff`/`--patch` preview without writing unless `--write` is given;
+    // a plain `migrate` still applies the migration in place.
+    let write_in_place = !check && (write || (!diff_output && !patch_output));
+
     if !has_issues {
         if let Some(output_dir) = output.as_deref() {
             staged = Some(migrate::stage_output(
@@ -1273,7 +1288,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
                 include_base.as_deref(),
                 &outcome.writes,
             )?);
-        } else if !check && !outcome.writes.is_empty() {
+        } else if write_in_place && !outcome.writes.is_empty() {
             apply_writes(&outcome.writes)?;
         }
     }
@@ -1309,7 +1324,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             if !migrated.is_empty() {
                 println!("migrated {} source file(s)", migrated.len());
             }
-        } else if check {
+        } else if !write_in_place {
             for file in &migrated {
                 eprintln!("would migrate {file}");
             }
