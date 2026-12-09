@@ -2612,6 +2612,62 @@ fn migrate_patch_prints_unified_diff_without_writing() {
 }
 
 #[test]
+fn migrate_diff_strips_control_characters() {
+    let directory = TempDir::new();
+    let manifest = directory.write(
+        "migrations.json",
+        "{\"version\":1,\"migrations\":[{\"from\":0,\"operations\":[{\"op\":\"set_field\",\"at\":\"/root/params\",\"field\":\"note\\u001b\",\"value\":1,\"overwrite\":true}]}]}",
+    );
+    let root = directory.write(
+        "root.json",
+        r#"{"version":0,"root":{"type":"action","name":"anything","params":{}}}"#,
+    );
+
+    let output = run(&[
+        "migrate",
+        "--diff",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains('\u{1b}'),
+        "control characters must not reach the terminal: {combined:?}"
+    );
+}
+
+#[test]
+fn migrate_explain_strips_control_characters() {
+    let directory = TempDir::new();
+    let manifest = directory.write(
+        "migrations.json",
+        "{\"version\":1,\"migrations\":[{\"from\":0,\"operations\":[{\"op\":\"rename_field\",\"from\":\"tree\\u001b\",\"to\":\"root\"}]}]}",
+    );
+
+    let output = run(&[
+        "migrate",
+        "--explain",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("rename_field"), "{stdout}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "control characters must not reach the terminal: {stdout:?}"
+    );
+}
+
+#[test]
 fn migrate_patch_without_check_is_a_dry_run() {
     let directory = TempDir::new();
     let root = directory.write(

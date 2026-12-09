@@ -956,7 +956,9 @@ pub(crate) fn load_manifest(path: &Path) -> Result<LoadedManifest, String> {
 
 /// Renders the resolved fragment sources and merged migration plan.
 pub(crate) fn explain_manifest(path: &Path) -> Result<String, String> {
-    Ok(render_plan(&load_manifest_data(path)?))
+    Ok(crate::sanitize_output(&render_plan(&load_manifest_data(
+        path,
+    )?)))
 }
 
 /// Builds the machine-readable migration plan.

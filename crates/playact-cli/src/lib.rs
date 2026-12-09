@@ -1443,26 +1443,22 @@ fn print_field_changes(changes: &[&migrate::FieldChange]) {
         } else {
             change.path.clone()
         };
+        let file = sanitize_output(&change.file);
+        let path = sanitize_output(&path);
         match change.kind {
-            migrate::ChangeKind::Added => println!(
-                "+ {} {}{}",
-                change.file,
-                path,
-                change_value_suffix(change.to.as_ref())
-            ),
-            migrate::ChangeKind::Removed => println!(
-                "- {} {}{}",
-                change.file,
-                path,
-                change_value_suffix(change.from.as_ref())
-            ),
-            migrate::ChangeKind::Changed => println!(
-                "~ {} {}: {} -> {}",
-                change.file,
-                path,
-                compact_change_value(change.from.as_ref()),
-                compact_change_value(change.to.as_ref())
-            ),
+            migrate::ChangeKind::Added => {
+                let suffix = sanitize_output(&change_value_suffix(change.to.as_ref()));
+                println!("+ {file} {path}{suffix}");
+            }
+            migrate::ChangeKind::Removed => {
+                let suffix = sanitize_output(&change_value_suffix(change.from.as_ref()));
+                println!("- {file} {path}{suffix}");
+            }
+            migrate::ChangeKind::Changed => {
+                let from = sanitize_output(&compact_change_value(change.from.as_ref()));
+                let to = sanitize_output(&compact_change_value(change.to.as_ref()));
+                println!("~ {file} {path}: {from} -> {to}");
+            }
         }
     }
     if !changes.is_empty() {
@@ -1513,7 +1509,7 @@ fn print_patches(writes: &[PendingWrite]) {
             .context_radius(3)
             .header(&write.display, &write.display);
         let rendered = unified.to_string();
-        print!("{rendered}");
+        print!("{}", sanitize_output(&rendered));
         if !rendered.ends_with('\n') {
             println!();
         }
@@ -1589,7 +1585,7 @@ fn run_diff(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
 /// Replaces control characters in untrusted text before printing it to a
 /// terminal. Newlines and tabs are kept so multi-line parser messages stay
 /// readable; escape sequences cannot reach the terminal.
-fn sanitize_output(text: &str) -> String {
+pub(crate) fn sanitize_output(text: &str) -> String {
     text.chars()
         .map(|ch| {
             if ch.is_control() && ch != '\n' && ch != '\t' {
