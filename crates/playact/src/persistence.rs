@@ -29,6 +29,7 @@ struct Payload {
 
 trait KeyCodec: Send + Sync {
     fn encode(&self, board: &Blackboard) -> Result<Option<Value>, BlackboardCodecError>;
+    fn validate(&self, value: &Value) -> Result<(), BlackboardCodecError>;
     fn decode(&self, board: &mut Blackboard, value: &Value) -> Result<(), BlackboardCodecError>;
 }
 
@@ -53,8 +54,17 @@ where
             })
     }
 
+    fn validate(&self, value: &Value) -> Result<(), BlackboardCodecError> {
+        serde_json::from_value::<T>(value.clone())
+            .map(|_| ())
+            .map_err(|source| BlackboardCodecError::Decode {
+                key: String::from(self.key.name()),
+                source,
+            })
+    }
+
     fn decode(&self, board: &mut Blackboard, value: &Value) -> Result<(), BlackboardCodecError> {
-        let decoded = serde_json::from_value(value.clone()).map_err(|source| {
+        let decoded = serde_json::from_value::<T>(value.clone()).map_err(|source| {
             BlackboardCodecError::Decode {
                 key: String::from(self.key.name()),
                 source,
@@ -137,7 +147,8 @@ impl BlackboardCodec {
     /// Restores values from [`BlackboardCodec::encode`].
     ///
     /// Unknown keys, unsupported versions, or wrong value types return an error.
-    /// The blackboard may be partially updated before an error is returned.
+    /// Every value is validated before the first key is written, so a failed
+    /// decode leaves the blackboard unchanged.
     pub fn decode(&self, board: &mut Blackboard, bytes: &[u8]) -> Result<(), BlackboardCodecError> {
         let payload: Payload =
             serde_json::from_slice(bytes).map_err(BlackboardCodecError::Deserialize)?;
@@ -147,6 +158,13 @@ impl BlackboardCodec {
                 found: payload.version,
                 supported: BLACKBOARD_SNAPSHOT_VERSION,
             });
+        }
+
+        for (name, value) in &payload.values {
+            let Some(codec) = self.keys.get(name.as_str()) else {
+                return Err(BlackboardCodecError::UnknownKey(name.clone()));
+            };
+            codec.validate(value)?;
         }
 
         for (name, value) in &payload.values {
@@ -283,6 +301,33 @@ mod tests {
             codec.register(&COUNT),
             Err(BlackboardCodecError::DuplicateKey(_))
         ));
+    }
+
+    #[test]
+    fn failed_decode_does_not_partially_update_the_blackboard() {
+        let mut codec = BlackboardCodec::new();
+        codec.register(&COUNT).unwrap();
+        codec.register(&LABEL).unwrap();
+
+        let payload =
+            br#"{"version":1,"values":{"test.blackboard.count":7,"test.blackboard.label":123}}"#;
+        let mut board = Blackboard::new();
+        board.set(&COUNT, 1_u32);
+        board.set(&LABEL, String::from("original"));
+
+        let error = codec
+            .decode(&mut board, payload)
+            .expect_err("wrong label type");
+        assert!(
+            matches!(error, BlackboardCodecError::Decode { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            board.get(&COUNT),
+            Some(&1),
+            "an earlier key must not be written before validation finishes"
+        );
+        assert_eq!(board.get(&LABEL).map(String::as_str), Some("original"));
     }
 
     #[test]
