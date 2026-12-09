@@ -10,6 +10,7 @@ use crate::context::Context;
 use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
+use crate::time::Time;
 use crate::trace::AbortReason;
 
 fn single_child<W>(child: &BoxedNode<W>) -> &[BoxedNode<W>] {
@@ -1067,6 +1068,15 @@ impl<W> Node<W> for Cooldown<W> {
         self.child.reset();
     }
 
+    fn normalize_time(&mut self, now: Time) {
+        if self
+            .last_success
+            .is_some_and(|last_success| last_success > now.now)
+        {
+            self.last_success = Some(now.now);
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -1188,6 +1198,12 @@ impl<W> Node<W> for Timeout<W> {
         self.start = None;
         self.child_running = false;
         self.child.reset();
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if self.start.is_some_and(|start| start > now.now) {
+            self.start = Some(now.now);
+        }
     }
 
     fn name(&self) -> &str {
@@ -1539,6 +1555,15 @@ impl<W> Node<W> for Throttle<W> {
         self.window_start = None;
         self.used = 0;
         self.child.reset();
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if self
+            .window_start
+            .is_some_and(|window_start| window_start > now.now)
+        {
+            self.window_start = Some(now.now);
+        }
     }
 
     fn name(&self) -> &str {

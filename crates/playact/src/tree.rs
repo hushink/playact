@@ -437,6 +437,26 @@ impl<W> BehaviorTree<W> {
         Ok(())
     }
 
+    /// Restores a snapshot and clamps absolute timestamps to `now`.
+    ///
+    /// Saves written under a different clock base (for example a previous
+    /// process with a larger uptime) would otherwise leave `Wait`, `Cooldown`,
+    /// `Timeout`, and `Throttle` disabled until the old timestamp is reached.
+    /// This calls [`Node::normalize_time`] on every node after a successful
+    /// restore.
+    pub fn restore_at(
+        &mut self,
+        snapshot: &crate::snapshot::TreeSnapshot,
+        now: Time,
+    ) -> Result<(), crate::snapshot::RestoreError> {
+        self.restore(snapshot)?;
+        normalize_time_tree(&mut self.root, now);
+        for service in &mut self.services {
+            normalize_time_tree(service, now);
+        }
+        Ok(())
+    }
+
     /// Exports state keyed by stable [`NodeId`].
     ///
     /// Only nodes that have an ID and implement
@@ -695,6 +715,13 @@ fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>)
     node.abort_terminal(ctx);
     for child in node.children_mut() {
         abort_terminal_children(child, ctx);
+    }
+}
+
+fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
+    node.normalize_time(now);
+    for child in node.children_mut() {
+        normalize_time_tree(child, now);
     }
 }
 
@@ -1126,6 +1153,36 @@ mod tests {
             aborts.load(Ordering::Relaxed),
             1,
             "a nested Running service must be aborted even when the nested root is terminal"
+        );
+    }
+
+    #[test]
+    fn restore_at_normalizes_absolute_timestamps() {
+        let mut source = BehaviorTreeBuilder::<()>::new("source")
+            .wait(core::time::Duration::from_secs(1))
+            .build()
+            .expect("source");
+        let mut world = ();
+        assert_eq!(
+            source.tick(&mut world, Time::from_millis(10_000, 0)),
+            Status::Running
+        );
+        let snapshot = source.snapshot();
+
+        let mut target = BehaviorTreeBuilder::<()>::new("target")
+            .wait(core::time::Duration::from_secs(1))
+            .build()
+            .expect("target");
+        target
+            .restore_at(&snapshot, Time::ZERO)
+            .expect("restore at zero");
+        assert_eq!(
+            target.tick(&mut world, Time::from_millis(500, 500)),
+            Status::Running
+        );
+        assert_eq!(
+            target.tick(&mut world, Time::from_millis(1_000, 500)),
+            Status::Success
         );
     }
 

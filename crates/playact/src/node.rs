@@ -7,6 +7,7 @@ use core::fmt;
 
 use crate::context::Context;
 use crate::status::Status;
+use crate::time::Time;
 
 /// A node type tag.
 ///
@@ -416,6 +417,14 @@ pub trait Node<W>: Send {
     /// running. The default does nothing; wrapper nodes that hide children
     /// should forward it.
     fn abort_terminal(&mut self, _ctx: &mut Context<'_, W>) {}
+
+    /// Clamps restored absolute timestamps to `now`.
+    ///
+    /// [`BehaviorTree::restore_at`](crate::BehaviorTree::restore_at) calls this
+    /// after loading state, so a save written under a different clock base does
+    /// not keep time-based nodes disabled until the old timestamp is reached.
+    /// The default does nothing; time-based nodes override it.
+    fn normalize_time(&mut self, _now: Time) {}
 
     /// Clear internal memory. Called on global reset or by the engine after
     /// abort.
