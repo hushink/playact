@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.3"
 ```
 
 构建一棵树、tick 一次并打印结果：
@@ -60,7 +60,7 @@ Success
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.3", features = ["config", "hot-reload", "macros"] }
 ```
 
 使用 `no_std + alloc` 核心时关闭默认 feature。最低 Rust 版本：**1.95**
@@ -220,7 +220,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 ```
 
 测试与基准布局见 [crate 指南](crates/playact/README.zh-CN.md#测试与基准)。CI 在
-Linux 与 Windows 上覆盖 stable 和 MSRV 1.95，并检查嵌入式 `no_std` 目标与各
+Linux、Windows 与 macOS 上覆盖 stable 和 MSRV 1.95，并检查嵌入式 `no_std` 目标与各
 feature 组合。
 
 ## License

@@ -8,8 +8,8 @@ before reporting.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.2.x   | Yes       |
-| < 0.2   | No        |
+| 0.3.x   | Yes       |
+| < 0.3   | No        |
 
 `playact-cli` is a workspace tool and is not published to crates.io.
 

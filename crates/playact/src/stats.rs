@@ -382,7 +382,7 @@ fn node_labels(path: &[usize], node: &NodeStats) -> String {
         "path=\"{}\",name=\"{}\",kind=\"{}\",id=\"{}\"",
         escape_label(&path),
         escape_label(&node.name),
-        node.kind.as_str(),
+        escape_label(node.kind.as_str()),
         escape_label(id)
     )
 }
@@ -394,10 +394,26 @@ fn escape_label(value: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ch if ch.is_control() => out.push('\u{FFFD}'),
             _ => out.push(ch),
         }
     }
     out
+}
+
+/// Replaces control characters that would otherwise reach a terminal raw.
+fn sanitize_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\t' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 fn render_status_tree(
@@ -423,12 +439,14 @@ fn render_status_tree(
     let id = node
         .id
         .as_ref()
-        .map(|id| alloc::format!(" ({id})"))
+        .map(|id| alloc::format!(" ({})", sanitize_line(id.as_str())))
         .unwrap_or_default();
     let _ = writeln!(
         out,
         "{prefix}{connector}{} \"{}\"{} [{status}]",
-        node.kind, node.name, id
+        sanitize_line(node.kind.as_str()),
+        sanitize_line(&node.name),
+        id
     );
 
     let child_prefix = if root {
@@ -529,6 +547,23 @@ mod tests {
     use crate::time::Time;
 
     use super::*;
+
+    #[test]
+    fn prometheus_labels_escape_control_characters_and_kinds() {
+        assert_eq!(escape_label("a\rb\u{1b}c"), "a\\rb\u{FFFD}c");
+
+        let stats = NodeStats::new("n", Kind::Custom("bad\"kind"));
+        let labels = node_labels(&[], &stats);
+        assert!(labels.contains("kind=\"bad\\\"kind\""), "{labels}");
+    }
+
+    #[test]
+    fn terminal_tree_strips_control_characters() {
+        assert_eq!(
+            sanitize_line("a\u{1b}]0;b\u{7}c\tok"),
+            "a\u{FFFD}]0;b\u{FFFD}c\tok"
+        );
+    }
 
     #[test]
     fn collects_status_and_abort_counts() {

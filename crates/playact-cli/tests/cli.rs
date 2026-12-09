@@ -2612,6 +2612,114 @@ fn migrate_patch_prints_unified_diff_without_writing() {
 }
 
 #[test]
+fn migrate_diff_strips_control_characters() {
+    let directory = TempDir::new();
+    let manifest = directory.write(
+        "migrations.json",
+        "{\"version\":1,\"migrations\":[{\"from\":0,\"operations\":[{\"op\":\"set_field\",\"at\":\"/root/params\",\"field\":\"note\\u001b\",\"value\":1,\"overwrite\":true}]}]}",
+    );
+    let root = directory.write(
+        "root.json",
+        r#"{"version":0,"root":{"type":"action","name":"anything","params":{}}}"#,
+    );
+
+    let output = run(&[
+        "migrate",
+        "--diff",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains('\u{1b}'),
+        "control characters must not reach the terminal: {combined:?}"
+    );
+}
+
+#[test]
+fn migrate_explain_strips_control_characters() {
+    let directory = TempDir::new();
+    let manifest = directory.write(
+        "migrations.json",
+        "{\"version\":1,\"migrations\":[{\"from\":0,\"operations\":[{\"op\":\"rename_field\",\"from\":\"tree\\u001b\",\"to\":\"root\"}]}]}",
+    );
+
+    let output = run(&[
+        "migrate",
+        "--explain",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("rename_field"), "{stdout}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "control characters must not reach the terminal: {stdout:?}"
+    );
+}
+
+#[test]
+fn migrate_patch_without_check_is_a_dry_run() {
+    let directory = TempDir::new();
+    let root = directory.write(
+        "root.json",
+        r#"{"version":0,"tree":{"type":"action","name":"anything"}}"#,
+    );
+    let manifest = rename_manifest(&directory);
+    let original = fs::read_to_string(&root).expect("original");
+
+    let output = run(&[
+        "migrate",
+        "--patch",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--- "), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(&root).expect("unchanged"),
+        original,
+        "--patch must preview without writing unless --write is given"
+    );
+}
+
+#[test]
+fn migrate_patch_with_write_applies_the_migration() {
+    let directory = TempDir::new();
+    let root = directory.write(
+        "root.json",
+        r#"{"version":0,"tree":{"type":"action","name":"anything"}}"#,
+    );
+    let manifest = rename_manifest(&directory);
+
+    let output = run(&[
+        "migrate",
+        "--patch",
+        "--write",
+        "--manifest",
+        manifest.to_str().expect("manifest path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(output.status.success(), "{output:?}");
+    let migrated = fs::read_to_string(&root).expect("migrated");
+    assert!(migrated.contains("\"version\": 1"), "{migrated}");
+    assert!(migrated.contains("\"root\""), "{migrated}");
+}
+
+#[test]
 fn migrate_patch_cannot_be_combined_with_json() {
     let directory = TempDir::new();
     let root = directory.write(
@@ -2895,6 +3003,107 @@ fn diff_rejects_invalid_configurations() {
     assert!(stderr.contains("no_such_node"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn graph_refuses_to_write_through_a_symbolic_link() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TempDir::new();
+    let target = directory.write("target.txt", "keep me");
+    let link = directory.path.join("link.txt");
+    symlink(&target, &link).expect("create symlink");
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+
+    let output = run(&[
+        "graph",
+        "--output",
+        link.to_str().expect("link path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&target).expect("read target"),
+        "keep me",
+        "a symbolic link target must not be overwritten"
+    );
+}
+
+#[test]
+fn lint_rejects_non_finite_floats() {
+    let directory = TempDir::new();
+
+    let yaml = directory.write(
+        "nan.yaml",
+        "version: 1\nroot:\n  type: action\n  name: wait\n  params:\n    x: .nan\n",
+    );
+    let output = run(&["lint", yaml.to_str().expect("yaml path")]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("non-finite"), "{stderr}");
+
+    let toml = directory.write(
+        "nan.toml",
+        "version = 1\n[root]\ntype = \"action\"\nname = \"wait\"\n[root.params]\nx = nan\n",
+    );
+    let output = run(&["lint", toml.to_str().expect("toml path")]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("non-finite"), "{stderr}");
+}
+
+#[test]
+fn lint_rejects_an_oversized_file() {
+    let directory = TempDir::new();
+    let content = "x".repeat((8 * 1024 * 1024) + 1);
+    let path = directory.write("big.json", &content);
+
+    let output = run(&["lint", path.to_str().expect("path")]);
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("limit"), "{stderr}");
+}
+
+#[test]
+fn lint_output_strips_control_characters() {
+    let directory = TempDir::new();
+    let path = directory.write("bad.toml", "bad = \u{1b}]0;pwn\u{7}");
+
+    let output = run(&["lint", path.to_str().expect("path")]);
+
+    assert!(!output.status.success(), "{output:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains('\u{1b}') && !combined.contains('\u{7}'),
+        "control characters must not reach the terminal: {combined:?}"
+    );
+}
+
+#[test]
+fn lint_stops_before_schema_checking_an_oversized_document() {
+    let directory = TempDir::new();
+    let children = vec![r#"{"type":"action","name":"a"}"#; 10_001];
+    let root = format!(
+        r#"{{"version":1,"root":{{"type":"sequence","children":[{}]}}}}"#,
+        children.join(",")
+    );
+    let path = directory.write("big.json", &root);
+
+    let output = run(&["lint", path.to_str().expect("path")]);
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("lint limit"), "{stderr}");
+}
+
 #[test]
 fn lint_uses_registry_names_from_the_schema() {
     let schema = TempFile::new("json", &registry_schema());
@@ -2904,4 +3113,85 @@ fn lint_uses_registry_names_from_the_schema() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("/root/name"), "{stderr}");
     assert!(stderr.contains("missing"), "{stderr}");
+}
+
+#[test]
+fn convert_rejects_overwriting_the_schema_file() {
+    let directory = TempDir::new();
+    let schema = directory.write("schema.json", r#"{"type":"object"}"#);
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+    let original = fs::read_to_string(&schema).expect("read schema");
+
+    let output = run(&[
+        "convert",
+        "--schema",
+        schema.to_str().expect("schema path"),
+        root.to_str().expect("root path"),
+        schema.to_str().expect("schema path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&schema).expect("read schema"),
+        original,
+        "the schema file must not be overwritten"
+    );
+}
+
+#[test]
+fn convert_rejects_overwriting_an_include_file() {
+    let directory = TempDir::new();
+    let child = directory.write(
+        "child.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"sequence","children":[{"type":"include","path":"child.json"}]}}"#,
+    );
+    let original = fs::read_to_string(&child).expect("read include");
+
+    let output = run(&[
+        "convert",
+        root.to_str().expect("root path"),
+        child.to_str().expect("child path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&child).expect("read include"),
+        original,
+        "an include file must not be overwritten"
+    );
+}
+
+#[test]
+fn graph_rejects_overwriting_an_include_file() {
+    let directory = TempDir::new();
+    let child = directory.write(
+        "child.json",
+        r#"{"version":1,"root":{"type":"action","name":"wait"}}"#,
+    );
+    let root = directory.write(
+        "root.json",
+        r#"{"version":1,"root":{"type":"sequence","children":[{"type":"include","path":"child.json"}]}}"#,
+    );
+    let original = fs::read_to_string(&child).expect("read include");
+
+    let output = run(&[
+        "graph",
+        "--output",
+        child.to_str().expect("child path"),
+        root.to_str().expect("root path"),
+    ]);
+
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(&child).expect("read include"),
+        original,
+        "an include file must not be overwritten"
+    );
 }

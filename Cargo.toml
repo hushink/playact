@@ -1,12 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["fuzz"]
 
 [workspace.dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde_path_to_error = "0.1"
 serde_yaml_ng = "0.10"
+yaml-rust2 = { version = "0.11", default-features = false }
 ron = "0.12"
 toml = { version = "1.2", features = ["preserve_order"] }
 tracing = "0.1"

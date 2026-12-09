@@ -126,7 +126,10 @@ fn descriptions(one_of: Option<&Value>) -> HashMap<String, String> {
 }
 
 fn cell(text: &str) -> String {
-    text.replace('|', "\\|")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "\\|")
         .replace(['\r', '\n'], " ")
         .trim()
         .to_string()
@@ -187,5 +190,13 @@ mod tests {
     fn reports_missing_spec_node_definition() {
         let catalog = render(&serde_json::json!({}));
         assert!(catalog.contains("No `$defs/SpecNode/oneOf` definition"));
+    }
+
+    #[test]
+    fn cell_escapes_html_and_table_markers() {
+        assert_eq!(
+            cell("<script>&|x</script>"),
+            "&lt;script&gt;&amp;\\|x&lt;/script&gt;"
+        );
     }
 }

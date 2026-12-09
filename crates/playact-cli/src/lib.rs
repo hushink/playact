@@ -124,7 +124,7 @@ formatting for every lint-valid file. Writes nothing and exits nonzero when any
 file is invalid, cannot be formatted, or would be reformatted. --json prints a
 machine-readable report.";
 const MIGRATE_USAGE: &str = "\
-usage: playact migrate --manifest PATH [--schema PATH] [--include-base PATH] [--output DIR] [--check] [--diff] [--patch] [--strict] [--strict-files] CONFIG...
+usage: playact migrate --manifest PATH [--schema PATH] [--include-base PATH] [--output DIR] [--check] [--diff] [--patch] [--write] [--strict] [--strict-files] CONFIG...
        playact migrate --manifest PATH --explain [--json]
        playact migrate --manifest-schema
        playact migrate --report-schema
@@ -143,10 +143,11 @@ version merge before the including manifest's own operations. Files are written
 in place only when the whole graph is valid, or into a new/empty --output
 directory with include strings preserved. --output requires exactly one
 root, cannot be combined with --check, and stages the complete include graph.
---check reports files that would change without writing; --diff prints
-field-level changes; --patch prints unified diffs; --json prints per-root reports
-including changes, operation match counts, relative source manifest paths, and
-per-file counters. --patch and --json are mutually exclusive. --strict fails before writing when an
+--check reports files that would change without writing. --diff prints
+field-level changes; --patch prints unified diffs; both preview without writing
+unless --write is also given. --json prints per-root reports including changes,
+operation match counts, relative source manifest paths, and per-file counters.
+--patch and --json are mutually exclusive. --strict fails before writing when an
 executed operation matches no objects or changes none; without it, such operations
 are warnings in human output. --strict-files fails when an operation matches no
 objects in a specific migrated file; per-file counters are always in --json
@@ -441,6 +442,12 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     let text = fs::read_to_string(input)?;
     let spec = input_format.parse_spec(&text)?;
     let output_bytes = output_format.serialize_spec(&spec)?;
+    let mut protected: Vec<&Path> = vec![input.as_path()];
+    protected.extend(report.included.iter().map(PathBuf::as_path));
+    if let Some(schema) = schema_path.as_deref() {
+        protected.push(schema);
+    }
+    ensure_output_not_protected(output, &protected)?;
     write_output(Some(&paths[1]), &output_bytes)?;
     println!("converted {} -> {}", paths[0].display(), paths[1].display());
     Ok(Outcome::Success)
@@ -557,8 +564,13 @@ fn run_graph(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         return Err(String::from("graph output must differ from the input configuration").into());
     }
 
-    let rendered = graph::render(&paths[0], include_base.as_deref(), graph_format)?;
-    write_output(output.as_deref(), rendered.as_bytes())?;
+    let rendered = graph::render_with_files(&paths[0], include_base.as_deref(), graph_format)?;
+    let mut protected: Vec<&Path> = vec![paths[0].as_path()];
+    protected.extend(rendered.files.iter().map(PathBuf::as_path));
+    if let Some(output) = output.as_deref() {
+        ensure_output_not_protected(output, &protected)?;
+    }
+    write_output(output.as_deref(), rendered.text.as_bytes())?;
     Ok(Outcome::Success)
 }
 
@@ -736,13 +748,20 @@ pub(crate) fn apply_writes(pending: &[PendingWrite]) -> Result<(), String> {
 
 /// Writes through a temporary file and an atomic rename for regular files.
 ///
-/// Symlinks are resolved first, so the link itself is preserved. Special files
+/// Symbolic links are rejected: following one would let a file in an untrusted
+/// checkout redirect the write outside the intended output path. Special files
 /// (for example `/dev/stdout`) are written directly.
 fn write_replacing(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
-    if let Ok(metadata) = fs::metadata(path)
-        && !metadata.is_file()
-    {
-        return fs::write(path, bytes).map_err(|error| format!("write `{display}`: {error}"));
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(format!(
+                "write `{display}`: refusing to write through a symbolic link"
+            ));
+        }
+        if !file_type.is_file() {
+            return fs::write(path, bytes).map_err(|error| format!("write `{display}`: {error}"));
+        }
     }
     write_atomic(path, display, bytes)
 }
@@ -770,7 +789,16 @@ fn write_atomic(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> 
         ));
         let temp = parent.join(temp_name);
 
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Create the temporary file with restrictive permissions on Unix so a
+        // private target is not briefly world-readable before the rename.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = Some(error);
@@ -815,6 +843,24 @@ fn same_existing_file(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+/// Rejects an output path that resolves to one of the command's inputs.
+///
+/// The comparison is canonical, so `./root.json`, symlinks, and paths that spell
+/// the same file differently are caught. Both sides must exist for a match; a
+/// new output path cannot overwrite an input by definition.
+fn ensure_output_not_protected(output: &Path, protected: &[&Path]) -> Result<(), String> {
+    for candidate in protected {
+        if same_existing_file(output, candidate) {
+            return Err(format!(
+                "output `{}` would overwrite input `{}`; choose a different path",
+                lint::display_path(output),
+                lint::display_path(candidate)
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -975,6 +1021,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     let mut json_output = false;
     let mut diff_output = false;
     let mut patch_output = false;
+    let mut write = false;
     let mut strict = false;
     let mut strict_files = false;
     let mut explain = false;
@@ -1028,6 +1075,10 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
                 }
                 Some("--patch") => {
                     patch_output = true;
+                    continue;
+                }
+                Some("--write") => {
+                    write = true;
                     continue;
                 }
                 Some("--strict") => {
@@ -1088,6 +1139,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             || json_output
             || diff_output
             || patch_output
+            || write
             || strict
             || strict_files
             || explain
@@ -1148,6 +1200,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             || check
             || diff_output
             || patch_output
+            || write
             || strict
             || strict_files
         {
@@ -1173,6 +1226,9 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     }
     if patch_output && json_output {
         return Err(String::from("--patch cannot be combined with --json").into());
+    }
+    if check && write {
+        return Err(String::from("--check cannot be combined with --write").into());
     }
     if output.is_some() && check {
         return Err(String::from("--output cannot be combined with --check").into());
@@ -1220,6 +1276,10 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         }
     }
 
+    // `--diff`/`--patch` preview without writing unless `--write` is given;
+    // a plain `migrate` still applies the migration in place.
+    let write_in_place = !check && (write || (!diff_output && !patch_output));
+
     if !has_issues {
         if let Some(output_dir) = output.as_deref() {
             staged = Some(migrate::stage_output(
@@ -1228,7 +1288,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
                 include_base.as_deref(),
                 &outcome.writes,
             )?);
-        } else if !check && !outcome.writes.is_empty() {
+        } else if write_in_place && !outcome.writes.is_empty() {
             apply_writes(&outcome.writes)?;
         }
     }
@@ -1264,7 +1324,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             if !migrated.is_empty() {
                 println!("migrated {} source file(s)", migrated.len());
             }
-        } else if check {
+        } else if !write_in_place {
             for file in &migrated {
                 eprintln!("would migrate {file}");
             }
@@ -1383,26 +1443,22 @@ fn print_field_changes(changes: &[&migrate::FieldChange]) {
         } else {
             change.path.clone()
         };
+        let file = sanitize_output(&change.file);
+        let path = sanitize_output(&path);
         match change.kind {
-            migrate::ChangeKind::Added => println!(
-                "+ {} {}{}",
-                change.file,
-                path,
-                change_value_suffix(change.to.as_ref())
-            ),
-            migrate::ChangeKind::Removed => println!(
-                "- {} {}{}",
-                change.file,
-                path,
-                change_value_suffix(change.from.as_ref())
-            ),
-            migrate::ChangeKind::Changed => println!(
-                "~ {} {}: {} -> {}",
-                change.file,
-                path,
-                compact_change_value(change.from.as_ref()),
-                compact_change_value(change.to.as_ref())
-            ),
+            migrate::ChangeKind::Added => {
+                let suffix = sanitize_output(&change_value_suffix(change.to.as_ref()));
+                println!("+ {file} {path}{suffix}");
+            }
+            migrate::ChangeKind::Removed => {
+                let suffix = sanitize_output(&change_value_suffix(change.from.as_ref()));
+                println!("- {file} {path}{suffix}");
+            }
+            migrate::ChangeKind::Changed => {
+                let from = sanitize_output(&compact_change_value(change.from.as_ref()));
+                let to = sanitize_output(&compact_change_value(change.to.as_ref()));
+                println!("~ {file} {path}: {from} -> {to}");
+            }
         }
     }
     if !changes.is_empty() {
@@ -1453,7 +1509,7 @@ fn print_patches(writes: &[PendingWrite]) {
             .context_radius(3)
             .header(&write.display, &write.display);
         let rendered = unified.to_string();
-        print!("{rendered}");
+        print!("{}", sanitize_output(&rendered));
         if !rendered.ends_with('\n') {
             println!();
         }
@@ -1526,10 +1582,25 @@ fn run_diff(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     })
 }
 
+/// Replaces control characters in untrusted text before printing it to a
+/// terminal. Newlines and tabs are kept so multi-line parser messages stay
+/// readable; escape sequences cannot reach the terminal.
+pub(crate) fn sanitize_output(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 fn print_human_reports(reports: &[LintReport]) {
     for report in reports {
         if report.valid {
-            println!("{}: valid", report.file);
+            println!("{}: valid", sanitize_output(&report.file));
         } else {
             print_report_issues(report);
         }
@@ -1542,17 +1613,22 @@ fn print_report_issues(report: &LintReport) {
 }
 
 fn print_labeled_issues(label: &str, issues: &[LintIssue]) {
-    eprintln!("{label}:");
+    eprintln!("{}:", sanitize_output(label));
     for issue in issues {
         if let Some(file) = &issue.file {
             eprintln!(
-                "  {} error in `{file}` at `{}`: {}",
-                issue.source, issue.path, issue.message
+                "  {} error in `{}` at `{}`: {}",
+                issue.source,
+                sanitize_output(file),
+                sanitize_output(&issue.path),
+                sanitize_output(&issue.message)
             );
         } else {
             eprintln!(
                 "  {} error at `{}`: {}",
-                issue.source, issue.path, issue.message
+                issue.source,
+                sanitize_output(&issue.path),
+                sanitize_output(&issue.message)
             );
         }
     }
@@ -1775,7 +1851,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_replacing_preserves_symlinks() {
+    fn write_replacing_rejects_symlinks() {
         use std::os::unix::fs::symlink;
 
         let root =
@@ -1787,15 +1863,17 @@ mod tests {
         fs::write(&target, b"old").expect("write target");
         symlink(&target, &link).expect("create symlink");
 
-        write_replacing(&link, "link.json", b"new").expect("atomic write through symlink");
+        let error = write_replacing(&link, "link.json", b"new")
+            .expect_err("a symbolic link output must be rejected");
+        assert!(error.contains("symbolic link"), "{error}");
         assert!(
             fs::symlink_metadata(&link)
                 .expect("link metadata")
                 .file_type()
                 .is_symlink(),
-            "the symlink must be preserved"
+            "the symlink must be left untouched"
         );
-        assert_eq!(fs::read(&target).expect("read target"), b"new");
+        assert_eq!(fs::read(&target).expect("read target"), b"old");
 
         fs::remove_dir_all(&root).expect("remove test directory");
     }

@@ -1,0 +1,39 @@
+[package]
+name = "playact-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+playact = { path = "../crates/playact", features = [
+    "config",
+    "yaml",
+    "toml",
+    "ron",
+    "snapshot-serde",
+] }
+
+[[bin]]
+name = "config_parsers"
+path = "fuzz_targets/config_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "yaml_aliases"
+path = "fuzz_targets/yaml_aliases.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_json"
+path = "fuzz_targets/snapshot_json.rs"
+test = false
+doc = false
+bench = false

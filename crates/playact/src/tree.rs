@@ -282,6 +282,10 @@ impl<W> BehaviorTree<W> {
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
+            } else {
+                // A terminal root can still contain nested trees whose own
+                // services are Running; release those engine-managed services.
+                abort_terminal_children(root, &mut ctx);
             }
 
             for (service, status) in services.iter_mut().zip(service_status.iter()) {
@@ -325,6 +329,10 @@ impl<W> BehaviorTree<W> {
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
+            } else {
+                // A terminal root can still contain nested trees whose own
+                // services are Running; release those engine-managed services.
+                abort_terminal_children(root, &mut ctx);
             }
 
             for (service, status) in services.iter_mut().zip(service_status.iter()) {
@@ -398,20 +406,55 @@ impl<W> BehaviorTree<W> {
 
     /// Restores node state from a snapshot.
     ///
-    /// The root and service nodes are `reset` first; then each node's state is
-    /// restored from the snapshot, and `last_status` plus the service status
-    /// records are cleared. Use the same tree structure the snapshot was taken
-    /// from; the number of services must match. Nodes that do not support state
-    /// snapshots are left in their post-reset state. On failure the tree may be
-    /// partially restored, so callers should `reset` again as needed.
+    /// A version or service-count mismatch is rejected before the tree is
+    /// touched. Otherwise the root and service nodes are `reset` first, state is
+    /// loaded, and on success `last_status` plus the service status records are
+    /// cleared. If a node rejects its state, the engine rolls the tree back to
+    /// the state captured just before the attempt; nodes that do not support
+    /// state snapshots cannot be rolled back and are left reset. The previous
+    /// status bookkeeping is kept so that a later `abort` still reaches a
+    /// subtree that was Running before the attempt.
     pub fn restore(
         &mut self,
         snapshot: &crate::snapshot::TreeSnapshot,
     ) -> Result<(), crate::snapshot::RestoreError> {
+        if snapshot.version != crate::snapshot::SNAPSHOT_VERSION
+            || snapshot.services.len() != self.services.len()
+        {
+            // `apply` reports the precise error without resetting the tree.
+            return crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
+        }
+
+        let backup = crate::snapshot::capture(&self.root, &self.services);
         let result = crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
+        if result.is_err() {
+            let _ = crate::snapshot::apply(&mut self.root, &mut self.services, &backup);
+            return result;
+        }
+
         self.last_status = None;
         self.service_status.fill(None);
-        result
+        Ok(())
+    }
+
+    /// Restores a snapshot and clamps absolute timestamps to `now`.
+    ///
+    /// Saves written under a different clock base (for example a previous
+    /// process with a larger uptime) would otherwise leave `Wait`, `Cooldown`,
+    /// `Timeout`, and `Throttle` disabled until the old timestamp is reached.
+    /// This calls [`Node::normalize_time`] on every node after a successful
+    /// restore.
+    pub fn restore_at(
+        &mut self,
+        snapshot: &crate::snapshot::TreeSnapshot,
+        now: Time,
+    ) -> Result<(), crate::snapshot::RestoreError> {
+        self.restore(snapshot)?;
+        normalize_time_tree(&mut self.root, now);
+        for service in &mut self.services {
+            normalize_time_tree(service, now);
+        }
+        Ok(())
     }
 
     /// Exports state keyed by stable [`NodeId`].
@@ -487,7 +530,8 @@ impl<W> BehaviorTree<W> {
 /// - its own tracer is inactive; the outer tracer sees the nested tree root and
 ///   its subtrees;
 /// - when preempted by the outer tree, `abort → reset` propagates to the nested
-///   tree root;
+///   tree root; if the nested root is terminal but one of its services is still
+///   Running, the outer tree's terminal-abort pass stops that service;
 /// - it shows up in `describe()` as `tree "<name>"`, with the original root
 ///   node as its only child.
 ///
@@ -508,6 +552,19 @@ impl<W> Node<W> for BehaviorTree<W> {
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
         ctx.abort_child(0, &mut self.root, AbortReason::Preempted);
 
+        for index in 0..self.services.len() {
+            let running = self.service_status.get(index) == Some(&Some(Status::Running));
+            let mut service_ctx = ctx.service_context();
+            if running {
+                self.services[index].abort(&mut service_ctx);
+            }
+            self.services[index].reset();
+        }
+        self.service_status.fill(None);
+        self.last_status = None;
+    }
+
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
         for index in 0..self.services.len() {
             let running = self.service_status.get(index) == Some(&Some(Status::Running));
             let mut service_ctx = ctx.service_context();
@@ -649,6 +706,22 @@ impl NodePath {
             rest = tail;
         }
         Some(node_path)
+    }
+}
+
+/// Walks a terminal subtree and lets every node release engine-managed work
+/// that is still running, such as services of a nested behavior tree.
+fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>) {
+    node.abort_terminal(ctx);
+    for child in node.children_mut() {
+        abort_terminal_children(child, ctx);
+    }
+}
+
+fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
+    node.normalize_time(now);
+    for child in node.children_mut() {
+        normalize_time_tree(child, now);
     }
 }
 
@@ -954,7 +1027,10 @@ mod tests {
     use crate::builder::BehaviorTreeBuilder;
     use crate::decorator::{Limiter, Repeat};
     use crate::leaf::{Action, Condition};
-    use crate::snapshot::{NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError};
+    use crate::snapshot::{
+        NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError, SNAPSHOT_VERSION,
+        TreeSnapshot,
+    };
     use crate::trace::TraceEvent;
 
     use super::*;
@@ -1012,6 +1088,153 @@ mod tests {
         assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
         let second = calls.load(Ordering::Relaxed) - first;
         assert!((1..=10).contains(&second), "{second}");
+    }
+
+    struct StatefulLeaf;
+
+    impl Node<()> for StatefulLeaf {
+        fn tick(&mut self, _ctx: &mut Context<'_, ()>) -> Status {
+            Status::Running
+        }
+
+        fn save_own_state(&self) -> Option<Vec<u8>> {
+            Some(Vec::new())
+        }
+
+        fn load_own_state(&mut self, _state: &[u8]) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn id_snapshot_skips_subtree_slot_dynamic_subtrees() {
+        static PHASE: Key<u32> = Key::new("test.tree.snapshot_phase");
+        let mut tree = BehaviorTree::new(Box::new(crate::subtree::SubtreeSlot::<(), u32>::new(
+            "slot",
+            &PHASE,
+            |_| {
+                Box::new(crate::node::IdentifiedNode::new(
+                    "inner",
+                    Box::new(StatefulLeaf),
+                ))
+            },
+        )));
+
+        tree.blackboard_mut().set(&PHASE, 1_u32);
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+
+        let snapshot = tree.snapshot_by_id().expect("snapshot");
+        assert!(
+            snapshot.nodes.keys().all(|id| id.as_str() != "inner"),
+            "dynamic subtree IDs must not be captured: {:?}",
+            snapshot.nodes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn aborting_a_terminal_tree_reaches_nested_running_services() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_service = Arc::clone(&aborts);
+        let mut inner = BehaviorTree::new(Box::new(Action::<()>::new("root", |_| Status::Success)));
+        inner.add_service(Box::new(
+            Action::<()>::new("service", |_| Status::Running).with_abort(move |_| {
+                aborts_in_service.fetch_add(1, Ordering::Relaxed);
+            }),
+        ));
+        let inner_root: BoxedNode<()> = Box::new(inner);
+        let mut outer = BehaviorTree::new(inner_root);
+
+        let mut world = ();
+        assert_eq!(outer.tick(&mut world, Time::ZERO), Status::Success);
+        outer.abort(&mut world, Time::ZERO);
+
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            1,
+            "a nested Running service must be aborted even when the nested root is terminal"
+        );
+    }
+
+    #[test]
+    fn restore_at_normalizes_absolute_timestamps() {
+        let mut source = BehaviorTreeBuilder::<()>::new("source")
+            .wait(core::time::Duration::from_secs(1))
+            .build()
+            .expect("source");
+        let mut world = ();
+        assert_eq!(
+            source.tick(&mut world, Time::from_millis(10_000, 0)),
+            Status::Running
+        );
+        let snapshot = source.snapshot();
+
+        let mut target = BehaviorTreeBuilder::<()>::new("target")
+            .wait(core::time::Duration::from_secs(1))
+            .build()
+            .expect("target");
+        target
+            .restore_at(&snapshot, Time::ZERO)
+            .expect("restore at zero");
+        assert_eq!(
+            target.tick(&mut world, Time::from_millis(500, 500)),
+            Status::Running
+        );
+        assert_eq!(
+            target.tick(&mut world, Time::from_millis(1_000, 500)),
+            Status::Success
+        );
+    }
+
+    #[test]
+    fn failed_restore_rolls_back_the_tree_state() {
+        let mut tree = BehaviorTreeBuilder::<()>::new("rollback")
+            .limiter(NonZeroUsize::new(2).expect("non-zero"), |b| {
+                b.action("work", |_| Status::Success)
+            })
+            .build()
+            .expect("tree");
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+
+        let corrupt = TreeSnapshot {
+            version: SNAPSHOT_VERSION,
+            root: Some(vec![0xFF; 8]),
+            services: Vec::new(),
+        };
+        assert!(tree.restore(&corrupt).is_err());
+
+        // The limiter had one use left; a failed restore must not reset it.
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
+    }
+
+    #[test]
+    fn failed_restore_keeps_running_state_for_abort() {
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_child = Arc::clone(&aborts);
+        let mut tree = BehaviorTree::new(Box::new(
+            Action::new("running", |_| Status::Running).with_abort(move |_| {
+                aborts_in_child.fetch_add(1, Ordering::Relaxed);
+            }),
+        ));
+
+        let mut world = ();
+        assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);
+
+        let snapshot = TreeSnapshot {
+            version: SNAPSHOT_VERSION + 1,
+            root: None,
+            services: Vec::new(),
+        };
+        assert!(tree.restore(&snapshot).is_err());
+
+        tree.abort(&mut world, Time::ZERO);
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            1,
+            "a failed restore must not hide a Running root from abort"
+        );
     }
 
     #[test]

@@ -41,7 +41,7 @@ commands, and configuration parameter types stay on your side of the boundary.
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.3"
 ```
 
 MSRV: **Rust 1.95** (edition 2024).
@@ -1064,7 +1064,7 @@ Disable default features to build the core with `alloc`:
 
 ```toml
 [dependencies]
-playact = { version = "0.2", default-features = false }
+playact = { version = "0.3", default-features = false }
 ```
 
 Available in the core: nodes, `BehaviorTree` (including services and snapshots),
@@ -1188,7 +1188,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
   `docs/` resolve, skipping external URLs and fenced code.
 - `benches/engine.rs` is a dependency-free microbenchmark suite for tick paths,
   blackboard access, construction, and describe output.
-- CI runs stable and MSRV 1.95 on Linux and Windows, an embedded no_std check,
+- CI runs stable and MSRV 1.95 on Linux, Windows, and macOS, an embedded no_std check,
   and warning-free builds for individual feature combinations.
 
 ## License

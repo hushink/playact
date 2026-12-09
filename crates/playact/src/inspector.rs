@@ -59,15 +59,17 @@
 //! restrictive Content-Security-Policy and related headers, and reads/writes
 //! have timeouts. The report exposes node names, IDs, and timings, and the
 //! server has no TLS; bind it to a loopback address and never expose it on an
-//! untrusted network.
+//! untrusted network. A non-loopback binding is rejected by [`InspectorServer::poll`]
+//! unless a bearer token was configured with [`InspectorServer::with_auth_token`],
+//! so the report is never served unauthenticated on the network by accident.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::diff::{DiffHistory, TreeDiff};
 use crate::node::Kind;
@@ -78,14 +80,21 @@ use crate::tree::{BehaviorTree, NodePath, TreeDescription};
 
 /// Maximum number of pending connections handled by one [`InspectorServer::poll`].
 const MAX_CONNECTIONS_PER_POLL: usize = 8;
-/// Maximum time spent waiting for one request line before dropping the connection.
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(25);
-/// Maximum time spent writing one response before dropping the connection.
+/// Total time allowed for reading one complete request head.
+///
+/// The head may arrive in several TCP segments; the server keeps reading until
+/// this deadline instead of rejecting the first partial read.
+const REQUEST_HEAD_DEADLINE: Duration = Duration::from_millis(250);
+/// Maximum time one [`InspectorServer::poll`] call spends on connections.
+const POLL_TIME_BUDGET: Duration = Duration::from_millis(250);
+/// Total time allowed for writing one response before dropping the connection.
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum request head accepted from a client.
 const MAX_REQUEST_BYTES: usize = 4096;
 /// Default browser refresh interval used by [`InspectorServer`].
 const DEFAULT_REFRESH_SECONDS: u64 = 1;
+/// Default requests accepted per peer per second.
+const DEFAULT_RATE_LIMIT: u32 = 120;
 
 /// Renders a self-contained HTML report for a behavior tree.
 ///
@@ -244,12 +253,48 @@ pub struct InspectorServer {
     refresh_seconds: u64,
     allowed_hosts: Vec<AllowedHost>,
     token: Option<String>,
+    rate_limit: RateLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AllowedHost {
     Name(String),
     Ip(IpAddr),
+}
+
+struct RateLimit {
+    per_second: u32,
+    window: Instant,
+    counts: HashMap<IpAddr, u32>,
+}
+
+impl RateLimit {
+    fn new(per_second: u32) -> Self {
+        Self {
+            per_second,
+            window: Instant::now(),
+            counts: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` when this request should be rejected.
+    fn check(&mut self, peer: IpAddr) -> bool {
+        if self.per_second == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.counts.clear();
+        }
+        // Bound the per-peer table even if many addresses connect.
+        if self.counts.len() > 1024 && !self.counts.contains_key(&peer) {
+            self.counts.clear();
+        }
+        let count = self.counts.entry(peer).or_insert(0);
+        *count = count.saturating_add(1);
+        *count > self.per_second
+    }
 }
 
 impl InspectorServer {
@@ -276,6 +321,7 @@ impl InspectorServer {
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
             allowed_hosts,
             token: None,
+            rate_limit: RateLimit::new(DEFAULT_RATE_LIMIT),
         })
     }
 
@@ -295,6 +341,16 @@ impl InspectorServer {
     #[must_use]
     pub fn with_refresh_seconds(mut self, seconds: u64) -> Self {
         self.refresh_seconds = seconds;
+        self
+    }
+
+    /// Sets the per-peer requests-per-second limit; `0` disables it.
+    ///
+    /// The default is 120 requests per second per peer. Requests above the
+    /// limit receive `429 Too Many Requests`.
+    #[must_use]
+    pub fn with_rate_limit(mut self, requests_per_second: u32) -> Self {
+        self.rate_limit = RateLimit::new(requests_per_second);
         self
     }
 
@@ -343,13 +399,34 @@ impl InspectorServer {
         self
     }
 
+    /// Like [`InspectorServer::with_auth_token`], but rejects an empty or
+    /// whitespace-only token instead of silently disabling authentication.
+    ///
+    /// Use this when the token comes from configuration or an environment
+    /// variable, where an empty value would otherwise turn authentication off
+    /// without an error.
+    pub fn try_with_auth_token(self, token: impl Into<String>) -> io::Result<Self> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "inspector bearer token must not be empty",
+            ));
+        }
+        Ok(self.with_auth_token(token))
+    }
+
     /// Serves all pending requests and returns how many connections were handled.
     ///
-    /// Call this from the driver loop, for example once per frame. Each
-    /// connection waits at most `REQUEST_READ_TIMEOUT` for its request line and
-    /// `RESPONSE_WRITE_TIMEOUT` for a response write, so a slow or non-reading
-    /// client can delay the loop only briefly. At most
+    /// Call this from the driver loop, for example once per frame. A request
+    /// head may arrive in several TCP segments; each connection gets a short
+    /// total deadline for its head and for writing the response, and one call
+    /// spends a bounded amount of time on connections overall, so a slow or
+    /// non-reading client cannot stall the loop. At most
     /// `MAX_CONNECTIONS_PER_POLL` connections are handled per call.
+    ///
+    /// A non-loopback binding without a configured token is rejected with
+    /// [`io::ErrorKind::PermissionDenied`].
     ///
     /// One malformed or disconnected client is ignored; listener errors are
     /// returned.
@@ -414,11 +491,40 @@ impl InspectorServer {
         history: Option<&DiffHistory>,
         report: Option<ReloadReport<'_>>,
     ) -> io::Result<usize> {
+        // The report contains node names, IDs, timings, and error messages. A
+        // non-loopback binding is reachable from the network, so require an
+        // explicit token instead of silently serving it unauthenticated.
+        if !self.listener.local_addr()?.ip().is_loopback() && self.token.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "inspector is bound to a non-loopback address; call with_auth_token before polling",
+            ));
+        }
+
+        let started = Instant::now();
         let mut served = 0;
         while served < MAX_CONNECTIONS_PER_POLL {
+            if started.elapsed() >= POLL_TIME_BUDGET {
+                break;
+            }
             match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = self.handle(stream, tree, stats, diff, history, report);
+                Ok((mut stream, peer)) => {
+                    if self.rate_limit.check(peer.ip()) {
+                        // Drain the request head before closing; closing with
+                        // unread data can send an RST that hides the 429.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = read_request_head(&mut stream);
+                        let _ = write_response(
+                            &mut stream,
+                            "429 Too Many Requests",
+                            "text/plain; charset=utf-8",
+                            "rate limit exceeded\n",
+                            false,
+                            false,
+                        );
+                    } else {
+                        let _ = self.handle(stream, tree, stats, diff, history, report);
+                    }
                     served += 1;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -438,24 +544,15 @@ impl InspectorServer {
         history: Option<&DiffHistory>,
         report: Option<ReloadReport<'_>>,
     ) -> io::Result<()> {
-        stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT))?;
+        // The listener is nonblocking; an accepted stream may inherit that
+        // state on some platforms, which would make a second read return
+        // WouldBlock immediately instead of waiting for the rest of the head.
+        stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))?;
-        let mut buffer = [0_u8; MAX_REQUEST_BYTES];
-        let read = match stream.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(read) => read,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
+        let Some(head) = read_request_head(&mut stream)? else {
+            return Ok(());
         };
-
-        let request = String::from_utf8_lossy(&buffer[..read]);
+        let request = String::from_utf8_lossy(&head);
         let line = request.lines().next().unwrap_or_default();
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or_default();
@@ -757,6 +854,76 @@ fn normalize_host(raw: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+/// Reads one request head, waiting up to [`REQUEST_HEAD_DEADLINE`] for all of
+/// it.
+///
+/// Returns `None` when the peer closed or sent nothing. A non-empty partial
+/// head is returned so the caller can answer 400 instead of silently dropping
+/// it.
+fn read_request_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + REQUEST_HEAD_DEADLINE;
+    let mut head = Vec::with_capacity(512);
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok((!head.is_empty()).then_some(head));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok((!head.is_empty()).then_some(head)),
+            Ok(read) => {
+                head.extend_from_slice(&chunk[..read]);
+                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    return Ok(Some(head));
+                }
+                if head.len() > MAX_REQUEST_BYTES {
+                    head.truncate(MAX_REQUEST_BYTES);
+                    return Ok(Some(head));
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok((!head.is_empty()).then_some(head));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Writes a complete response with one total deadline instead of a per-syscall
+/// timeout, so a non-reading peer cannot stretch a single write indefinitely.
+fn write_all_with_deadline(stream: &mut TcpStream, mut bytes: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + RESPONSE_WRITE_TIMEOUT;
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "response write timed out",
+            ));
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "response write made no progress",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn write_response(
     stream: &mut TcpStream,
     status: &str,
@@ -774,9 +941,9 @@ fn write_response(
     }
     head.push_str("\r\n");
 
-    stream.write_all(head.as_bytes())?;
+    write_all_with_deadline(stream, head.as_bytes())?;
     if !head_only {
-        stream.write_all(body.as_bytes())?;
+        write_all_with_deadline(stream, body.as_bytes())?;
     }
     stream.flush()
 }
@@ -2362,6 +2529,50 @@ mod tests {
     }
 
     #[test]
+    fn server_rate_limits_a_peer() {
+        let tree = tree("rate");
+        let mut server = InspectorServer::bind("127.0.0.1:0")
+            .expect("bind")
+            .with_rate_limit(2);
+        let addr = server.local_addr().expect("addr");
+
+        for _ in 0..2 {
+            let response = request(
+                &mut server,
+                &tree,
+                None,
+                addr,
+                "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn fallible_token_builder_rejects_empty_tokens() {
+        let server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let error = server
+            .try_with_auth_token("  ")
+            .err()
+            .expect("an empty token must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+
+        let server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        assert!(server.try_with_auth_token("s3cret").is_ok());
+    }
+
+    #[test]
     fn server_requires_the_configured_token() {
         let tree = tree("auth");
         let mut server = InspectorServer::bind("127.0.0.1:0")
@@ -2510,5 +2721,54 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).expect("read response");
         response
+    }
+
+    #[test]
+    fn server_accepts_a_request_head_split_across_writes() {
+        let tree = tree("split");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: loc")
+                .expect("write first segment");
+            ready_tx.send(()).expect("signal ready");
+            std::thread::sleep(Duration::from_millis(50));
+            stream
+                .write_all(b"alhost\r\n\r\n")
+                .expect("write second segment");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("read response");
+            response
+        });
+
+        ready_rx.recv().expect("first segment written");
+        assert_eq!(server.poll(&tree, None).expect("poll"), 1);
+        let response = client.join().expect("client");
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "a head split across writes must still be served: {response}"
+        );
+    }
+
+    #[test]
+    fn server_requires_a_token_for_non_loopback_bindings() {
+        let tree = tree("hosts");
+        let mut server = InspectorServer::bind("0.0.0.0:0").expect("bind");
+        let error = server
+            .poll(&tree, None)
+            .expect_err("a non-loopback binding without a token must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+
+        let mut server = InspectorServer::bind("0.0.0.0:0")
+            .expect("bind")
+            .with_auth_token("s3cret");
+        assert_eq!(server.poll(&tree, None).expect("poll"), 0);
     }
 }

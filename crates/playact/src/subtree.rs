@@ -81,6 +81,7 @@ pub struct SubtreeSlot<W, K: Send + 'static> {
     key: Key<K>,
     factory: SlotFactory<W, K>,
     active: Option<(K, BoxedNode<W>)>,
+    running: bool,
 }
 
 impl<W, K> SubtreeSlot<W, K>
@@ -98,6 +99,7 @@ where
             key: *key,
             factory: Box::new(factory),
             active: None,
+            running: false,
         }
     }
 
@@ -109,7 +111,11 @@ where
     }
 
     fn drop_active(&mut self, ctx: &mut Context<'_, W>) {
-        if let Some((_, mut child)) = self.active.take() {
+        let running = self.running;
+        self.running = false;
+        if let Some((_, mut child)) = self.active.take()
+            && running
+        {
             ctx.abort_child(0, &mut child, AbortReason::Preempted);
         }
     }
@@ -134,10 +140,15 @@ where
             self.drop_active(ctx);
             let child = (self.factory)(&desired);
             self.active = Some((desired, child));
+            self.running = false;
         }
 
         match self.active.as_mut() {
-            Some((_, child)) => ctx.tick_child(0, child),
+            Some((_, child)) => {
+                let status = ctx.tick_child(0, child);
+                self.running = status.is_running();
+                status
+            }
             None => Status::Failure,
         }
     }
@@ -147,6 +158,7 @@ where
     }
 
     fn reset(&mut self) {
+        self.running = false;
         if let Some((_, mut child)) = self.active.take() {
             child.reset();
         }
@@ -180,6 +192,35 @@ mod tests {
     use crate::time::Time;
 
     use super::*;
+
+    #[test]
+    fn switching_after_terminal_does_not_abort_the_finished_subtree() {
+        static PHASE: Key<u32> = Key::new("test.subtree.terminal_phase");
+        let aborts = Arc::new(AtomicU32::new(0));
+        let aborts_in_child = Arc::clone(&aborts);
+        let mut node = SubtreeSlot::<(), u32>::new("slot", &PHASE, move |_| {
+            let aborts = Arc::clone(&aborts_in_child);
+            Box::new(
+                Action::<()>::new("done", |_| Status::Success).with_abort(move |_| {
+                    aborts.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+        });
+
+        let mut world = ();
+        let mut board = Blackboard::new();
+        board.set(&PHASE, 1_u32);
+        let mut ctx = Context::new(&mut world, &mut board, Time::ZERO);
+
+        assert_eq!(node.tick(&mut ctx), Status::Success);
+        ctx.blackboard().set(&PHASE, 2_u32);
+        assert_eq!(node.tick(&mut ctx), Status::Success);
+        assert_eq!(
+            aborts.load(Ordering::Relaxed),
+            0,
+            "a subtree that already finished must not receive abort"
+        );
+    }
 
     #[test]
     fn instances_have_independent_state() {

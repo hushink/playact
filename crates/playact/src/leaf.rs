@@ -13,6 +13,7 @@ use crate::event::EventKey;
 use crate::node::{Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
+use crate::time::Time;
 
 type TickFn<W> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) -> Status + Send>;
 type TryTickFn<W, E> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) -> Result<Status, E> + Send>;
@@ -222,6 +223,12 @@ impl<W> Node<W> for Wait<W> {
         };
         self.start = start;
         true
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if self.start.is_some_and(|start| start > now.now) {
+            self.start = Some(now.now);
+        }
     }
 }
 

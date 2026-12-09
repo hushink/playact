@@ -11,7 +11,7 @@ Most applications enable the macros through `playact`:
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["macros"] }
+playact = { version = "0.3", features = ["macros"] }
 ```
 
 This crate is re-exported as `playact::bt` and `playact::BtNode`; add

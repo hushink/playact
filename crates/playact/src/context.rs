@@ -9,11 +9,12 @@ use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, TraceEvent, Tracer};
 
-/// Default number of loop steps a tree may consume in one tick.
+/// Default number of node work units a tree may consume in one tick.
 ///
 /// Shared by every [`Context`] created during a tick (including services and
-/// scoped subtrees). Loop-heavy nodes such as `Repeat` consume from this budget
-/// so nested loops cannot multiply into millions of child ticks in one frame.
+/// scoped subtrees). Loop-heavy nodes such as `Repeat` charge the node count of
+/// the subtree they expand on every iteration, so nested loops cannot multiply
+/// a wide subtree into millions of child ticks in one frame.
 pub const DEFAULT_STEP_BUDGET: usize = 65_536;
 
 /// Per-tick loop budget shared by the root context and its child contexts.
@@ -124,18 +125,29 @@ impl<'a, W> Context<'a, W> {
         }
     }
 
-    /// Consumes one loop step from the shared per-tick budget.
+    /// Consumes one step from the shared per-tick budget.
     ///
     /// Returns `false` when the budget is exhausted. Loop-heavy custom nodes
     /// should check this before each iteration and return `Running` when it is
     /// exhausted, so remaining work resumes on the next tick.
     #[must_use]
     pub fn consume_step(&mut self) -> bool {
+        self.consume_steps(1)
+    }
+
+    /// Consumes `steps` from the shared per-tick budget.
+    ///
+    /// Returns `false` without changing the budget when fewer than `steps`
+    /// remain. Loop nodes that expand a whole subtree per iteration should
+    /// charge the subtree's node count here, so a loop cannot multiply a wide
+    /// subtree into an unbounded number of node ticks in one frame.
+    #[must_use]
+    pub fn consume_steps(&mut self, steps: usize) -> bool {
         let remaining = self.step_budget.get();
-        if remaining == 0 {
+        if steps > remaining {
             false
         } else {
-            self.step_budget.set(remaining - 1);
+            self.step_budget.set(remaining - steps);
             true
         }
     }

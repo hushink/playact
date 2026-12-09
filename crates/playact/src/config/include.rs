@@ -15,7 +15,7 @@ pub const DEFAULT_INCLUDE_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// table; the engine only handles recursive building plus depth/cycle
 /// protection. The closure `Fn(&str) -> Result<TreeSpec, ConfigError>`
 /// implements this trait automatically.
-pub trait IncludeResolver {
+pub trait IncludeResolver: Send + Sync {
     /// Resolves one include path.
     fn resolve(&self, path: &str) -> Result<TreeSpec, ConfigError>;
 
@@ -48,7 +48,7 @@ pub trait IncludeResolver {
 
 impl<F> IncludeResolver for F
 where
-    F: Fn(&str) -> Result<TreeSpec, ConfigError>,
+    F: Fn(&str) -> Result<TreeSpec, ConfigError> + Send + Sync,
 {
     fn resolve(&self, path: &str) -> Result<TreeSpec, ConfigError> {
         self(path)

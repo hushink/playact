@@ -15,19 +15,45 @@ use crate::context::Context;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EventQueue<T> {
     events: VecDeque<T>,
+    capacity: Option<usize>,
 }
 
 impl<T> EventQueue<T> {
-    /// Creates an empty queue.
+    /// Creates an empty queue with no size limit.
     #[must_use]
     pub fn new() -> Self {
         Self {
             events: VecDeque::new(),
+            capacity: None,
         }
     }
 
-    /// Appends an event.
+    /// Creates an empty queue that keeps at most `capacity` events.
+    ///
+    /// When the queue is full, the oldest event is dropped to make room for the
+    /// new one. Use this for event types where a slow consumer must not grow
+    /// memory without bound.
+    #[must_use]
+    pub fn bounded(capacity: usize) -> Self {
+        Self {
+            events: VecDeque::new(),
+            capacity: Some(capacity.max(1)),
+        }
+    }
+
+    /// The configured maximum length, or `None` for an unbounded queue.
+    #[must_use]
+    pub fn capacity(&self) -> Option<usize> {
+        self.capacity
+    }
+
+    /// Appends an event, dropping the oldest one when a bounded queue is full.
     pub fn push(&mut self, event: T) {
+        if let Some(capacity) = self.capacity
+            && self.events.len() >= capacity
+        {
+            self.events.pop_front();
+        }
         self.events.push_back(event);
     }
 
@@ -88,6 +114,16 @@ impl<T: Send + 'static> EventKey<T> {
         ctx.blackboard()
             .get_or_insert_with(&self.key, EventQueue::new)
             .push(event);
+    }
+
+    /// Replaces the queue with a bounded one, dropping the oldest event when
+    /// full.
+    ///
+    /// Call this during setup when a producer may outpace its consumer; the
+    /// default queue is unbounded.
+    pub fn init_bounded<W>(&self, ctx: &mut Context<'_, W>, capacity: usize) {
+        ctx.blackboard()
+            .set(&self.key, EventQueue::bounded(capacity));
     }
 
     /// Removes the oldest event, if any.
@@ -176,5 +212,31 @@ mod tests {
         let copied = EVENTS;
         assert_eq!(copied.name(), EVENTS.name());
         assert!(EVENTS.name().ends_with("::events"));
+    }
+
+    #[test]
+    fn bounded_queue_drops_the_oldest_event() {
+        let mut queue = EventQueue::bounded(2);
+        queue.push(1);
+        queue.push(2);
+        queue.push(3);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop(), Some(2));
+        assert_eq!(queue.pop(), Some(3));
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn event_key_can_initialize_a_bounded_queue() {
+        static EVENTS: EventKey<u32> = event_key!("bounded_events");
+        let mut world = ();
+        let mut board = crate::blackboard::Blackboard::new();
+        let mut ctx = Context::new(&mut world, &mut board, crate::time::Time::ZERO);
+
+        EVENTS.init_bounded(&mut ctx, 1);
+        EVENTS.push(&mut ctx, 1);
+        EVENTS.push(&mut ctx, 2);
+        assert_eq!(EVENTS.len(&ctx), 1);
+        assert_eq!(EVENTS.pop(&mut ctx), Some(2));
     }
 }

@@ -5,6 +5,7 @@
 //! observable behavior, not the world state; replay the same world scenario and
 //! use node snapshots / typed blackboard data for stateful inputs.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -152,7 +153,13 @@ impl TraceRecord {
 /// A cloneable recorder that stores owned trace events.
 #[derive(Clone, Default)]
 pub struct TraceRecorder {
-    inner: Arc<Mutex<Vec<TraceRecord>>>,
+    inner: Arc<Mutex<RecorderState>>,
+}
+
+#[derive(Default)]
+struct RecorderState {
+    records: VecDeque<TraceRecord>,
+    max_records: Option<usize>,
 }
 
 impl TraceRecorder {
@@ -162,27 +169,44 @@ impl TraceRecorder {
         Self::default()
     }
 
+    /// Creates a recorder that keeps only the newest `max_records` events.
+    ///
+    /// Long-running trees should use a bounded recorder: the default keeps every
+    /// event until [`clear`](TraceRecorder::clear) is called.
+    #[must_use]
+    pub fn bounded(max_records: usize) -> Self {
+        Self::default().with_max_records(max_records)
+    }
+
+    /// Sets the maximum number of retained events, dropping the oldest when
+    /// full.
+    #[must_use]
+    pub fn with_max_records(self, max_records: usize) -> Self {
+        self.lock().max_records = Some(max_records.max(1));
+        self
+    }
+
     /// Returns a snapshot of recorded events.
     #[must_use]
     pub fn records(&self) -> Vec<TraceRecord> {
-        self.lock().clone()
+        self.lock().records.iter().cloned().collect()
     }
 
     /// Number of recorded events.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().records.len()
     }
 
     /// Whether no events have been recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().records.is_empty()
     }
 
     /// Clears all recorded events.
     pub fn clear(&self) {
-        self.lock().clear();
+        self.lock().records.clear();
     }
 
     /// Serializes recorded events as compact JSON.
@@ -191,7 +215,8 @@ impl TraceRecorder {
     #[cfg(feature = "trace-serde")]
     #[must_use]
     pub fn to_json(&self) -> String {
-        serde_json::to_string(&*self.lock()).expect("TraceRecorder serialization cannot fail")
+        let state = self.lock();
+        serde_json::to_string(&state.records).expect("TraceRecorder serialization cannot fail")
     }
 
     /// Creates a recorder from JSON produced by [`TraceRecorder::to_json`].
@@ -202,7 +227,7 @@ impl TraceRecorder {
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let records: Vec<TraceRecord> = serde_json::from_str(json)?;
         let recorder = Self::new();
-        recorder.lock().extend(records);
+        recorder.lock().records.extend(records);
         Ok(recorder)
     }
 
@@ -212,7 +237,8 @@ impl TraceRecorder {
     /// `None` when the traces are identical.
     #[must_use]
     pub fn diff(&self, expected: &[TraceRecord]) -> Option<TraceDiff> {
-        let actual = self.lock();
+        let state = self.lock();
+        let actual = &state.records;
         for (index, actual) in actual.iter().enumerate() {
             match expected.get(index) {
                 Some(expected) if expected == actual => {}
@@ -240,7 +266,7 @@ impl TraceRecorder {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<TraceRecord>> {
+    fn lock(&self) -> MutexGuard<'_, RecorderState> {
         self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -257,7 +283,13 @@ impl fmt::Debug for TraceRecorder {
 
 impl Tracer for TraceRecorder {
     fn event(&mut self, event: TraceEvent<'_>) {
-        self.lock().push(TraceRecord::from_event(event));
+        let mut state = self.lock();
+        if let Some(max) = state.max_records
+            && state.records.len() >= max
+        {
+            state.records.pop_front();
+        }
+        state.records.push_back(TraceRecord::from_event(event));
     }
 }
 
@@ -286,6 +318,31 @@ mod tests {
             .action(name, |_| Status::Success)
             .build()
             .expect("tree")
+    }
+
+    #[test]
+    fn bounded_recorder_keeps_the_newest_events() {
+        let mut recorder = TraceRecorder::bounded(2);
+        for name in ["a", "b", "c"] {
+            recorder.event(TraceEvent::Enter {
+                id: None,
+                name,
+                kind: crate::node::Kind::Action,
+                path: &[],
+                time: Time::ZERO,
+            });
+        }
+
+        assert_eq!(recorder.len(), 2);
+        let records = recorder.records();
+        match &records[0] {
+            TraceRecord::Enter { name, .. } => assert_eq!(name, "b"),
+            other => panic!("unexpected first record: {other:?}"),
+        }
+        match &records[1] {
+            TraceRecord::Enter { name, .. } => assert_eq!(name, "c"),
+            other => panic!("unexpected second record: {other:?}"),
+        }
     }
 
     #[test]

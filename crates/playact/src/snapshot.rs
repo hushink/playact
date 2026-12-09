@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::node::{BoxedNode, Node, NodeId};
+use crate::node::{BoxedNode, Kind, Node, NodeId};
 
 /// Current structural snapshot format version.
 pub const SNAPSHOT_VERSION: u32 = 1;
@@ -38,6 +38,89 @@ pub struct TreeSnapshot {
     pub services: Vec<Option<Vec<u8>>>,
 }
 
+/// Version of the signed snapshot wrapper format.
+#[cfg(feature = "snapshot-serde")]
+pub const SIGNED_SNAPSHOT_VERSION: u32 = 1;
+
+/// A JSON snapshot wrapped with an application-provided signature.
+///
+/// The signature covers the exact UTF-8 bytes in `payload`, so the payload
+/// must be verified before it is parsed. Implement [`SnapshotSigner`] with
+/// HMAC-SHA256, Ed25519, or another authenticity scheme; the engine does not
+/// bundle a cryptographic dependency.
+#[cfg(feature = "snapshot-serde")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SignedSnapshot {
+    /// Wrapper format version.
+    pub version: u32,
+    /// The exact snapshot JSON bytes, UTF-8.
+    pub payload: String,
+    /// Application-defined signature over `payload.as_bytes()`.
+    pub signature: Vec<u8>,
+}
+
+/// Signs and verifies the exact snapshot JSON bytes.
+#[cfg(feature = "snapshot-serde")]
+pub trait SnapshotSigner {
+    /// Returns a signature over `bytes`.
+    fn sign(&self, bytes: &[u8]) -> Vec<u8>;
+
+    /// Returns whether `signature` is valid for `bytes`.
+    fn verify(&self, bytes: &[u8], signature: &[u8]) -> bool;
+}
+
+/// Errors produced by signed snapshot encoding or decoding.
+#[cfg(feature = "snapshot-serde")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SignedSnapshotError {
+    /// The wrapper JSON is invalid.
+    Json(serde_json::Error),
+    /// The wrapper version is not supported.
+    UnsupportedVersion {
+        /// Version found in the wrapper.
+        found: u32,
+        /// Currently supported version.
+        supported: u32,
+    },
+    /// The signature did not verify.
+    Verification,
+    /// The verified payload is not a valid snapshot.
+    Payload(serde_json::Error),
+}
+
+#[cfg(feature = "snapshot-serde")]
+impl fmt::Display for SignedSnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "invalid signed snapshot JSON: {error}"),
+            Self::UnsupportedVersion { found, supported } => write!(
+                f,
+                "signed snapshot version {found} is not supported (expected {supported})"
+            ),
+            Self::Verification => f.write_str("signed snapshot verification failed"),
+            Self::Payload(error) => write!(f, "verified snapshot payload is invalid: {error}"),
+        }
+    }
+}
+
+#[cfg(feature = "snapshot-serde")]
+impl std::error::Error for SignedSnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(error) | Self::Payload(error) => Some(error),
+            Self::UnsupportedVersion { .. } | Self::Verification => None,
+        }
+    }
+}
+
+#[cfg(feature = "snapshot-serde")]
+impl From<serde_json::Error> for SignedSnapshotError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
 #[cfg(feature = "snapshot-serde")]
 impl TreeSnapshot {
     /// Serializes the snapshot as compact JSON.
@@ -49,6 +132,35 @@ impl TreeSnapshot {
     /// Parses a snapshot from JSON produced by [`TreeSnapshot::to_json`].
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    /// Serializes the snapshot and signs the exact JSON bytes.
+    pub fn to_signed_json(&self, signer: &dyn SnapshotSigner) -> Result<String, serde_json::Error> {
+        let payload = self.to_json();
+        let signature = signer.sign(payload.as_bytes());
+        serde_json::to_string(&SignedSnapshot {
+            version: SIGNED_SNAPSHOT_VERSION,
+            payload,
+            signature,
+        })
+    }
+
+    /// Verifies the signature, then parses the snapshot.
+    pub fn from_signed_json(
+        json: &str,
+        verifier: &dyn SnapshotSigner,
+    ) -> Result<Self, SignedSnapshotError> {
+        let wrapper: SignedSnapshot = serde_json::from_str(json)?;
+        if wrapper.version != SIGNED_SNAPSHOT_VERSION {
+            return Err(SignedSnapshotError::UnsupportedVersion {
+                found: wrapper.version,
+                supported: SIGNED_SNAPSHOT_VERSION,
+            });
+        }
+        if !verifier.verify(wrapper.payload.as_bytes(), &wrapper.signature) {
+            return Err(SignedSnapshotError::Verification);
+        }
+        Self::from_json(&wrapper.payload).map_err(SignedSnapshotError::Payload)
     }
 }
 
@@ -105,6 +217,15 @@ pub enum NodeIdSnapshotError {
         /// Node identity.
         id: String,
     },
+    /// The stored state was captured from a different node kind.
+    KindMismatch {
+        /// Node identity.
+        id: String,
+        /// Kind expected by the tree.
+        expected: String,
+        /// Kind recorded in the snapshot.
+        found: String,
+    },
 }
 
 impl fmt::Display for NodeIdSnapshotError {
@@ -117,6 +238,14 @@ impl fmt::Display for NodeIdSnapshotError {
             Self::DuplicateId(id) => write!(f, "duplicate node id `{id}`"),
             Self::UnknownId(id) => write!(f, "ID snapshot contains unknown node `{id}`"),
             Self::InvalidState { id } => write!(f, "node `{id}` rejected its own snapshot state"),
+            Self::KindMismatch {
+                id,
+                expected,
+                found,
+            } => write!(
+                f,
+                "node `{id}` state was captured from kind `{found}`, but the tree has `{expected}`"
+            ),
         }
     }
 }
@@ -147,6 +276,15 @@ pub enum RestoreError {
         /// Node name, or `service[i] name`.
         node: String,
     },
+    /// The stored state was captured from a different root or service kind.
+    KindMismatch {
+        /// Node name, or `service[i] name`.
+        node: String,
+        /// Kind expected by the tree.
+        expected: String,
+        /// Kind recorded in the snapshot.
+        found: String,
+    },
 }
 
 impl fmt::Display for RestoreError {
@@ -163,6 +301,14 @@ impl fmt::Display for RestoreError {
                 "snapshot has {snapshot} services but the tree has {tree}"
             ),
             Self::InvalidState { node } => write!(f, "node `{node}` rejected snapshot state"),
+            Self::KindMismatch {
+                node,
+                expected,
+                found,
+            } => write!(
+                f,
+                "node `{node}` state was captured from kind `{found}`, but the tree has `{expected}`"
+            ),
         }
     }
 }
@@ -172,10 +318,16 @@ impl core::error::Error for RestoreError {}
 pub(crate) fn capture<W>(root: &BoxedNode<W>, services: &[BoxedNode<W>]) -> TreeSnapshot {
     TreeSnapshot {
         version: SNAPSHOT_VERSION,
-        root: root.save_state(),
+        root: root
+            .save_state()
+            .map(|state| tag_own_state(root.kind(), &state)),
         services: services
             .iter()
-            .map(|service| service.save_state())
+            .map(|service| {
+                service
+                    .save_state()
+                    .map(|state| tag_own_state(service.kind(), &state))
+            })
             .collect(),
     }
 }
@@ -203,21 +355,50 @@ pub(crate) fn apply<W>(
         service.reset();
     }
 
-    if let Some(state) = &snapshot.root
-        && !root.load_state(state)
-    {
-        return Err(RestoreError::InvalidState {
-            node: String::from(root.name()),
-        });
+    if let Some(state) = &snapshot.root {
+        let kind = root.kind();
+        let state = match untag_own_state(kind, state) {
+            Ok(state) => state,
+            Err(StateTagError::KindMismatch(found)) => {
+                return Err(RestoreError::KindMismatch {
+                    node: String::from(root.name()),
+                    expected: String::from(kind.as_str()),
+                    found,
+                });
+            }
+            Err(StateTagError::Malformed) => {
+                return Err(RestoreError::InvalidState {
+                    node: String::from(root.name()),
+                });
+            }
+        };
+        if !root.load_state(state) {
+            return Err(RestoreError::InvalidState {
+                node: String::from(root.name()),
+            });
+        }
     }
 
     for (index, (service, state)) in services.iter_mut().zip(&snapshot.services).enumerate() {
-        if let Some(state) = state
-            && !service.load_state(state)
-        {
-            return Err(RestoreError::InvalidState {
-                node: alloc::format!("service[{index}] {}", service.name()),
-            });
+        if let Some(state) = state {
+            let kind = service.kind();
+            let node = alloc::format!("service[{index}] {}", service.name());
+            let state = match untag_own_state(kind, state) {
+                Ok(state) => state,
+                Err(StateTagError::KindMismatch(found)) => {
+                    return Err(RestoreError::KindMismatch {
+                        node,
+                        expected: String::from(kind.as_str()),
+                        found,
+                    });
+                }
+                Err(StateTagError::Malformed) => {
+                    return Err(RestoreError::InvalidState { node });
+                }
+            };
+            if !service.load_state(state) {
+                return Err(RestoreError::InvalidState { node });
+            }
         }
     }
 
@@ -242,6 +423,47 @@ pub(crate) fn load_children<W>(children: &mut [BoxedNode<W>], states: &[Option<V
     }
 
     true
+}
+
+/// Magic prefix for kind-tagged own-state values in ID-keyed snapshots.
+const STATE_TAG_MAGIC: &[u8; 4] = b"PLS1";
+
+fn tag_own_state(kind: Kind, state: &[u8]) -> Vec<u8> {
+    let name = kind.as_str();
+    let mut tagged = Vec::with_capacity(STATE_TAG_MAGIC.len() + 4 + name.len() + state.len());
+    tagged.extend_from_slice(STATE_TAG_MAGIC);
+    tagged.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    tagged.extend_from_slice(name.as_bytes());
+    tagged.extend_from_slice(state);
+    tagged
+}
+
+enum StateTagError {
+    KindMismatch(String),
+    Malformed,
+}
+
+fn untag_own_state(kind: Kind, bytes: &[u8]) -> Result<&[u8], StateTagError> {
+    if !bytes.starts_with(STATE_TAG_MAGIC) {
+        // Legacy snapshot written before kind tags; accept it unchanged.
+        return Ok(bytes);
+    }
+    let rest = &bytes[STATE_TAG_MAGIC.len()..];
+    if rest.len() < 4 {
+        return Err(StateTagError::Malformed);
+    }
+    let name_len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+    let rest = &rest[4..];
+    if rest.len() < name_len {
+        return Err(StateTagError::Malformed);
+    }
+    let (name, state) = rest.split_at(name_len);
+    if name != kind.as_str().as_bytes() {
+        return Err(StateTagError::KindMismatch(
+            String::from_utf8_lossy(name).into_owned(),
+        ));
+    }
+    Ok(state)
 }
 
 pub(crate) fn capture_by_id<W>(
@@ -272,8 +494,16 @@ fn capture_node_by_id<W>(
             return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
         }
         if let Some(state) = node.save_own_state() {
-            nodes.insert(id.clone(), state);
+            nodes.insert(id.clone(), tag_own_state(node.kind(), &state));
         }
+    }
+
+    // Dynamic subtrees are created at runtime and have no stable position in
+    // the snapshot; the module contract excludes them from ID-keyed snapshots.
+    // They also have no `children_mut`, so capturing them could never be
+    // restored and would surface as a spurious `UnknownId`.
+    if node.kind() == Kind::SubtreeSlot {
+        return Ok(());
     }
 
     for child in node.children() {
@@ -321,6 +551,9 @@ fn collect_ids<W>(
         && !seen.insert(id.clone())
     {
         return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
+    }
+    if node.kind() == Kind::SubtreeSlot {
+        return Ok(());
     }
     for child in node.children() {
         collect_ids(child.as_ref(), seen)?;
@@ -391,6 +624,22 @@ fn restore_node_by_id<W>(
             return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
         }
         if let Some(state) = snapshot.nodes.get(&id) {
+            let kind = node.kind();
+            let state = match untag_own_state(kind, state) {
+                Ok(state) => state,
+                Err(StateTagError::KindMismatch(found)) => {
+                    return Err(NodeIdSnapshotError::KindMismatch {
+                        id: String::from(id.as_str()),
+                        expected: String::from(kind.as_str()),
+                        found,
+                    });
+                }
+                Err(StateTagError::Malformed) => {
+                    return Err(NodeIdSnapshotError::InvalidState {
+                        id: String::from(id.as_str()),
+                    });
+                }
+            };
             if !node.load_own_state(state) {
                 return Err(NodeIdSnapshotError::InvalidState {
                     id: String::from(id.as_str()),
@@ -449,6 +698,11 @@ pub(crate) mod state {
             let bytes = self.bytes.get(self.pos..end)?;
             self.pos = end;
             Some(bytes)
+        }
+
+        /// Bytes left to decode.
+        fn remaining(&self) -> usize {
+            self.bytes.len().saturating_sub(self.pos)
         }
 
         fn u8(&mut self) -> Option<u8> {
@@ -567,7 +821,11 @@ pub(crate) mod state {
             if len > MAX_ITEMS {
                 return None;
             }
-            let mut values = Vec::with_capacity(len);
+            // Every encoded element occupies at least one byte, so the
+            // remaining input is a hard upper bound on the element count. Do
+            // not let a tiny malicious input trigger a large up-front
+            // allocation before decoding fails.
+            let mut values = Vec::with_capacity(len.min(reader.remaining()));
             for _ in 0..len {
                 values.push(T::decode(reader)?);
             }
@@ -635,10 +893,81 @@ pub(crate) mod state {
             ))
         }
     }
+
+    #[cfg(test)]
+    mod vector_tests {
+        use super::{Reader, decode, encode};
+
+        #[test]
+        fn vector_roundtrip_is_unchanged() {
+            let value = vec![1_u8, 2, 3];
+            let bytes = encode(&value);
+            assert_eq!(decode::<Vec<u8>>(&bytes), Some(value));
+        }
+
+        #[test]
+        fn declared_length_beyond_the_input_is_rejected() {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(1_u64 << 20).to_le_bytes());
+            assert!(decode::<Vec<u8>>(&bytes).is_none());
+        }
+
+        #[test]
+        fn reader_reports_remaining_bytes() {
+            let bytes = [1_u8, 2, 3];
+            let mut reader = Reader {
+                bytes: &bytes,
+                pos: 0,
+            };
+            assert_eq!(reader.remaining(), 3);
+            assert_eq!(reader.take(1), Some(&bytes[..1]));
+            assert_eq!(reader.remaining(), 2);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "snapshot-serde")]
+    #[test]
+    fn signed_snapshot_roundtrips_and_rejects_tampering() {
+        struct Fnv;
+
+        impl SnapshotSigner for Fnv {
+            fn sign(&self, bytes: &[u8]) -> Vec<u8> {
+                let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+                for byte in bytes {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x100_0000_01b3);
+                }
+                hash.to_le_bytes().to_vec()
+            }
+
+            fn verify(&self, bytes: &[u8], signature: &[u8]) -> bool {
+                self.sign(bytes) == signature
+            }
+        }
+
+        let snapshot = TreeSnapshot {
+            version: SNAPSHOT_VERSION,
+            root: Some(vec![1, 2, 3]),
+            services: vec![None],
+        };
+        let json = snapshot.to_signed_json(&Fnv).expect("signed snapshot");
+        assert_eq!(
+            TreeSnapshot::from_signed_json(&json, &Fnv).expect("verified snapshot"),
+            snapshot
+        );
+
+        let mut wrapper: SignedSnapshot = serde_json::from_str(&json).expect("wrapper");
+        wrapper.payload = wrapper.payload.replace("[1,2,3]", "[9,9,9]");
+        let tampered = serde_json::to_string(&wrapper).expect("tampered snapshot");
+        assert!(matches!(
+            TreeSnapshot::from_signed_json(&tampered, &Fnv),
+            Err(SignedSnapshotError::Verification)
+        ));
+    }
+
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -702,6 +1031,36 @@ mod tests {
         assert_eq!(
             restored.tick(&mut world, Time::from_millis(100, 100)),
             Status::Success
+        );
+    }
+
+    #[test]
+    fn restore_by_id_rejects_state_from_a_different_kind() {
+        let source = BehaviorTreeBuilder::<()>::new("source")
+            .limiter(NonZeroUsize::new(2).expect("non-zero"), |b| {
+                b.action("work", |_| Status::Success)
+            })
+            .id("step")
+            .build()
+            .expect("source");
+        let snapshot = source.snapshot_by_id().expect("snapshot");
+        assert!(
+            snapshot
+                .nodes
+                .get(&crate::NodeId::new("step"))
+                .is_some_and(|state| state.starts_with(b"PLS1")),
+            "captured state must carry a kind tag"
+        );
+
+        let mut target = BehaviorTreeBuilder::<()>::new("target")
+            .action("work", |_| Status::Success)
+            .id("step")
+            .build()
+            .expect("target");
+        let error = target.restore_by_id(&snapshot).expect_err("kind mismatch");
+        assert!(
+            matches!(error, NodeIdSnapshotError::KindMismatch { .. }),
+            "{error}"
         );
     }
 
@@ -999,6 +1358,32 @@ mod tests {
             right.restore(&snapshot),
             Err(RestoreError::InvalidState { .. })
         ));
+    }
+
+    #[test]
+    fn tree_snapshot_rejects_a_different_root_kind() {
+        let source = BehaviorTreeBuilder::<()>::new("source")
+            .sequence(|b| b.action("work", |_| Status::Success))
+            .build()
+            .expect("source");
+        let snapshot = source.snapshot();
+        assert!(
+            snapshot
+                .root
+                .as_ref()
+                .is_some_and(|state| state.starts_with(b"PLS1")),
+            "tree snapshot root must carry a kind tag"
+        );
+
+        let mut target = BehaviorTreeBuilder::<()>::new("target")
+            .selector(|b| b.action("work", |_| Status::Success))
+            .build()
+            .expect("target");
+        let error = target.restore(&snapshot).expect_err("root kind mismatch");
+        assert!(
+            matches!(error, RestoreError::KindMismatch { .. }),
+            "{error}"
+        );
     }
 
     #[cfg(feature = "snapshot-serde")]

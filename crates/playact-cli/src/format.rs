@@ -86,10 +86,17 @@ impl Format {
     pub fn parse_document(self, text: &str) -> Result<Value, String> {
         match self {
             Self::Json => serde_json::from_str(text).map_err(|error| error.to_string()),
-            Self::Toml => toml::from_str(text).map_err(|error| error.to_string()),
+            Self::Toml => {
+                let value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
+                reject_non_finite_toml(&value)?;
+                serde_json::to_value(value).map_err(|error| error.to_string())
+            }
             Self::Yaml => {
                 playact::config::check_yaml_aliases(text).map_err(|error| error.to_string())?;
-                serde_yaml_ng::from_str(text).map_err(|error| error.to_string())
+                let value: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(text).map_err(|error| error.to_string())?;
+                reject_non_finite_yaml(&value)?;
+                serde_json::to_value(value).map_err(|error| error.to_string())
             }
             Self::Ron => ron::from_str(text).map_err(|error| error.to_string()),
         }
@@ -206,6 +213,52 @@ fn strip_nulls(value: Value) -> Result<Value, String> {
             .map(Value::Array),
         Value::Null => Err(String::from("TOML cannot represent null values")),
         other => Ok(other),
+    }
+}
+
+fn non_finite_message() -> String {
+    String::from("non-finite floating point values (NaN or infinity) are not supported")
+}
+
+fn reject_non_finite_toml(value: &toml::Value) -> Result<(), String> {
+    match value {
+        toml::Value::Float(number) if !number.is_finite() => Err(non_finite_message()),
+        toml::Value::Array(items) => {
+            for item in items {
+                reject_non_finite_toml(item)?;
+            }
+            Ok(())
+        }
+        toml::Value::Table(table) => {
+            for value in table.values() {
+                reject_non_finite_toml(value)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn reject_non_finite_yaml(value: &serde_yaml_ng::Value) -> Result<(), String> {
+    match value {
+        serde_yaml_ng::Value::Number(number)
+            if number.as_f64().is_some_and(|value| !value.is_finite()) =>
+        {
+            Err(non_finite_message())
+        }
+        serde_yaml_ng::Value::Sequence(items) => {
+            for item in items {
+                reject_non_finite_yaml(item)?;
+            }
+            Ok(())
+        }
+        serde_yaml_ng::Value::Mapping(mapping) => {
+            for (_, value) in mapping {
+                reject_non_finite_yaml(value)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 

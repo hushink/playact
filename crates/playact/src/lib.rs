@@ -188,6 +188,8 @@ pub use snapshot::{
     NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError, RestoreError, SNAPSHOT_VERSION,
     TreeSnapshot,
 };
+#[cfg(feature = "snapshot-serde")]
+pub use snapshot::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
 #[cfg(feature = "std")]
 pub use stats::{NodeStats, StatsTracer};
 pub use status::Status;
@@ -244,6 +246,8 @@ pub mod prelude {
     };
     #[cfg(feature = "hot-reload")]
     pub use crate::{HotReloadError, TreeWatcher};
+    #[cfg(feature = "snapshot-serde")]
+    pub use crate::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
     #[cfg(feature = "trace-record")]
     pub use crate::{TraceDiff, TraceRecord, TraceRecorder};
 }

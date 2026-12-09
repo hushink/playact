@@ -25,7 +25,7 @@ Add the crate:
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.3"
 ```
 
 Build a tree, tick it, and print the result:
@@ -62,7 +62,7 @@ Enable optional integrations only when needed:
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.3", features = ["config", "hot-reload", "macros"] }
 ```
 
 Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
@@ -236,7 +236,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 
 See the [crate guide](crates/playact/README.md#testing-and-benchmarks) for the
 test and benchmark layout. CI runs these checks on stable and MSRV 1.95 across
-Linux and Windows, plus the embedded `no_std` target and individual feature
+Linux, Windows, and macOS, plus the embedded `no_std` target and individual feature
 combinations.
 
 ## License

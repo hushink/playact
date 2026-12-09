@@ -13,6 +13,11 @@ use crate::format::Format;
 
 const MAX_NODE_DEPTH: usize = 128;
 
+/// Maximum configuration file size accepted by lint, matching the library's
+/// include limit. Reading and parsing a larger file is the first step of a
+/// resource-exhaustion attack against CI.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// One lint finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LintIssue {
@@ -92,6 +97,24 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             };
         }
     };
+    if let Ok(metadata) = fs::metadata(path)
+        && metadata.is_file()
+        && metadata.len() > MAX_FILE_BYTES
+    {
+        return LintReport {
+            file,
+            valid: false,
+            issues: vec![LintIssue::new(
+                "limits",
+                "",
+                format!(
+                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
+                    metadata.len()
+                ),
+            )],
+            included: Vec::new(),
+        };
+    }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -103,6 +126,23 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             };
         }
     };
+    // Re-check after reading: the metadata check races with writers, and
+    // `read_to_string` has already allocated the full file by this point.
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return LintReport {
+            file,
+            valid: false,
+            issues: vec![LintIssue::new(
+                "limits",
+                "",
+                format!(
+                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
+                    text.len()
+                ),
+            )],
+            included: Vec::new(),
+        };
+    }
     let document = match format.parse_document(&text) {
         Ok(document) => document,
         Err(error) => {
@@ -119,11 +159,25 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             };
         }
     };
-    issues.extend(schema_issues(schema, &document));
+    let limits = ValidationLimits::default();
+    let node_count = spec_node_count(&document);
+    let over_limit = node_count > limits.max_nodes;
+    if over_limit {
+        issues.push(LintIssue::new(
+            "limits",
+            "",
+            format!(
+                "configuration has {node_count} nodes; lint limit is {} (stopped before schema checking)",
+                limits.max_nodes
+            ),
+        ));
+    } else {
+        issues.extend(schema_issues(schema, &document));
+    }
 
     match format.parse_spec(&text) {
         Ok(spec) => {
-            if let Err(error) = spec.validate(&ValidationLimits::default()) {
+            if let Err(error) = spec.validate(&limits) {
                 issues.push(LintIssue::new(
                     "limits",
                     error.path().unwrap_or(""),
@@ -139,15 +193,17 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
     }
 
     let mut included = Vec::new();
-    lint_includes(
-        schema,
-        &document,
-        path,
-        format,
-        include_base,
-        &mut issues,
-        &mut included,
-    );
+    if !over_limit {
+        lint_includes(
+            schema,
+            &document,
+            path,
+            format,
+            include_base,
+            &mut issues,
+            &mut included,
+        );
+    }
 
     LintReport {
         file,
@@ -155,6 +211,29 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
         issues,
         included,
     }
+}
+
+/// Counts configuration nodes (objects carrying a string `type` field).
+///
+/// Used as a cheap pre-check before per-node schema validation, which is the
+/// expensive part of linting: an oversized document must be rejected instead
+/// of compiling one schema per node first.
+fn spec_node_count(document: &Value) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![document];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => {
+                if map.get("type").is_some_and(Value::is_string) {
+                    count = count.saturating_add(1);
+                }
+                stack.extend(map.values());
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 fn lint_includes(
