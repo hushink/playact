@@ -63,7 +63,7 @@
 //! unless a bearer token was configured with [`InspectorServer::with_auth_token`],
 //! so the report is never served unauthenticated on the network by accident.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -93,6 +93,8 @@ const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_REQUEST_BYTES: usize = 4096;
 /// Default browser refresh interval used by [`InspectorServer`].
 const DEFAULT_REFRESH_SECONDS: u64 = 1;
+/// Default requests accepted per peer per second.
+const DEFAULT_RATE_LIMIT: u32 = 120;
 
 /// Renders a self-contained HTML report for a behavior tree.
 ///
@@ -251,12 +253,48 @@ pub struct InspectorServer {
     refresh_seconds: u64,
     allowed_hosts: Vec<AllowedHost>,
     token: Option<String>,
+    rate_limit: RateLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AllowedHost {
     Name(String),
     Ip(IpAddr),
+}
+
+struct RateLimit {
+    per_second: u32,
+    window: Instant,
+    counts: HashMap<IpAddr, u32>,
+}
+
+impl RateLimit {
+    fn new(per_second: u32) -> Self {
+        Self {
+            per_second,
+            window: Instant::now(),
+            counts: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` when this request should be rejected.
+    fn check(&mut self, peer: IpAddr) -> bool {
+        if self.per_second == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.counts.clear();
+        }
+        // Bound the per-peer table even if many addresses connect.
+        if self.counts.len() > 1024 && !self.counts.contains_key(&peer) {
+            self.counts.clear();
+        }
+        let count = self.counts.entry(peer).or_insert(0);
+        *count = count.saturating_add(1);
+        *count > self.per_second
+    }
 }
 
 impl InspectorServer {
@@ -283,6 +321,7 @@ impl InspectorServer {
             refresh_seconds: DEFAULT_REFRESH_SECONDS,
             allowed_hosts,
             token: None,
+            rate_limit: RateLimit::new(DEFAULT_RATE_LIMIT),
         })
     }
 
@@ -302,6 +341,16 @@ impl InspectorServer {
     #[must_use]
     pub fn with_refresh_seconds(mut self, seconds: u64) -> Self {
         self.refresh_seconds = seconds;
+        self
+    }
+
+    /// Sets the per-peer requests-per-second limit; `0` disables it.
+    ///
+    /// The default is 120 requests per second per peer. Requests above the
+    /// limit receive `429 Too Many Requests`.
+    #[must_use]
+    pub fn with_rate_limit(mut self, requests_per_second: u32) -> Self {
+        self.rate_limit = RateLimit::new(requests_per_second);
         self
     }
 
@@ -459,8 +508,23 @@ impl InspectorServer {
                 break;
             }
             match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = self.handle(stream, tree, stats, diff, history, report);
+                Ok((mut stream, peer)) => {
+                    if self.rate_limit.check(peer.ip()) {
+                        // Drain the request head before closing; closing with
+                        // unread data can send an RST that hides the 429.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = read_request_head(&mut stream);
+                        let _ = write_response(
+                            &mut stream,
+                            "429 Too Many Requests",
+                            "text/plain; charset=utf-8",
+                            "rate limit exceeded\n",
+                            false,
+                            false,
+                        );
+                    } else {
+                        let _ = self.handle(stream, tree, stats, diff, history, report);
+                    }
                     served += 1;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -2462,6 +2526,37 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+    }
+
+    #[test]
+    fn server_rate_limits_a_peer() {
+        let tree = tree("rate");
+        let mut server = InspectorServer::bind("127.0.0.1:0")
+            .expect("bind")
+            .with_rate_limit(2);
+        let addr = server.local_addr().expect("addr");
+
+        for _ in 0..2 {
+            let response = request(
+                &mut server,
+                &tree,
+                None,
+                addr,
+                "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
+        let response = request(
+            &mut server,
+            &tree,
+            None,
+            addr,
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "{response}"
+        );
     }
 
     #[test]
