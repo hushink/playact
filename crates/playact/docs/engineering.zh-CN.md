@@ -81,15 +81,17 @@ C ABI 需要为泛型于 `W` 的引擎设计不透明 world/命令协议、错�
 ## 基准对比与性能门禁
 
 `benches/engine.rs` 提供零依赖微基准，覆盖 tick、组合节点、黑板、构建与 describe
-路径。与主流引擎（BehaviorTree.CPP、py_trees、Behavior3）对比需要独立工作区，
-避免给核心引入依赖；计划固定各引擎版本，运行相同负载（平坦 sequence、响应式
-抢占、parallel、加权选择、黑板读写），报告 ns/tick 与分配次数并记录硬件信息。
+路径。`bench-compare/` 是独立工作区（从主 workspace 排除，保持核心零依赖），用
+相同的 reactive sequence/selector 负载对比 `bonsai-bt 0.14.0`，输出 ns/tick 与
+Playact/bonsai-bt 比值，并支持 `--quick` 供 CI 冒烟运行。与 BehaviorTree.CPP、
+py_trees 或 Behavior3 的对比需要各自工具链的独立 harness；当前 harness 是 Rust
+到 Rust 的可复现参考，不是跨语言结论。
 
 CI 目前执行确定性结构性能门禁：
 
 - `tests/blackboard_alloc.rs` 断言覆盖已有槽位不分配且 `with_capacity` 预分配。
 - `tests/tick_alloc.rs` 断言未安装 tracer 时树 tick 零分配。
-- CI 构建并运行微基准套件，保证基准自身回归会导致构建失败。
+- CI 构建并运行微基准套件与跨引擎对比冒烟，保证 harness 自身回归会导致构建失败。
 
 由于共享托管 runner 的硬件差异，不在其上强制绝对延迟阈值；数值回归预算建议
 放在带基线文件的自托管 runner 上。

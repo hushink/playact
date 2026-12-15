@@ -92,24 +92,26 @@ Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
 | Area | Included |
 |---|---|
 | Core | `Status`, `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind` |
-| Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `UtilitySelector`, `Parallel`, `MemParallel`, `Race`, `IfThenElse`, `Switch` |
-| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `Guard` |
-| Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `SetValue`, `TryAction`, `AsyncAction` |
-| Composition | Typestate builder, `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree`, nested `BehaviorTree`, services |
-| Observability | `Tracer`, `MultiTracer`, `StatsTracer`, Prometheus text export, live status tree, error events, `last_status`, ASCII/DOT/Mermaid `describe`, structural `TreeDiff`, HTML inspector |
-| Persistence | Versioned structural and ID-keyed node snapshots plus opt-in typed blackboard serialization |
-| Shared state | `SharedBlackboard` across trees and threads |
-| Configuration | `TreeSpec` + `NodeRegistry`, JSON/TOML/YAML/RON, typed params, includes, application-supplied and declarative version migrations, registry-aware JSON Schema with descriptions, params, and key values, Markdown node catalogs, validation, hot reload, remote loading |
-| Async | Runtime-agnostic `AsyncTask`, `ThreadTask`, optional `TokioTask` |
+| Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `UtilitySelector`, `Parallel`, `MemParallel`, `Race`, `IfThenElse`, `Switch`, `Compare` |
+| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange` |
+| Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForBroadcastEvent`, `SetValue`, `TryAction`, `AsyncAction` |
+| Composition | Typestate builder, `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` with port remapping, nested `BehaviorTree`, scheduled services |
+| Events & state | Blackboard change listeners/versions, broadcast event channels, `OnChange` abort, inline expression engine, checkpoints, scenarios |
+| Observability | `Tracer`, `MultiTracer`, `StatsTracer` (path and `NodeId`), `SampledTracer`, `AsyncStatsTracer`, Prometheus text export, live status tree, error events, `last_status`, ASCII/DOT/Mermaid `describe`, structural `TreeDiff`, HTML inspector |
+| Persistence | Versioned structural and ID-keyed node snapshots, closure/task state hooks, atomic checkpoints, opt-in typed blackboard serialization |
+| Runtime control | `WakeHint`/`WakeSignal`/`WakeDriver` event-driven ticking, deterministic reseeding, `TickSchedule`/`TickScheduler` LOD scheduling, `ParallelRunner` parallel independent trees |
+| Shared state | `SharedBlackboard` across trees and threads; `ParallelRunner` for independent trees |
+| Configuration | `TreeSpec` + `NodeRegistry`, JSON/TOML/YAML/RON, typed params, includes, key aliases, declarative comparisons/expressions, subtree ports, application-supplied and declarative version migrations, registry-aware JSON Schema with descriptions, params, and key values, Markdown node catalogs, validation, hot reload, remote loading |
+| Async | Runtime-agnostic `AsyncTask`, `ThreadTask`, optional `TokioTask`, in-flight task state snapshots |
 | Portability | `no_std + alloc` core; optional integrations gated by features |
-| Developer experience | `bt!` DSL, `BtNode` derive, runnable onboarding and combat examples, CLI tooling, benchmarks, deterministic stress tests |
+| Developer experience | `bt!` DSL covering all built-in nodes, `BtNode` derive with compile-time checks, runnable examples, CLI `run`/`replay` tooling, benchmarks, deterministic performance gates and stress tests |
 
 ## Workspace layout
 
 | Path | Purpose |
 |---|---|
 | [`crates/playact`](crates/playact) | The engine library: nodes, builder, blackboard, config, reload, async adapters, snapshots. See the [crate guide](crates/playact/README.md) |
-| [`crates/playact-cli`](crates/playact-cli) | Configuration CLI: lint, format, convert, bundle, graph, diff, migrate. See the [CLI README](crates/playact-cli/README.md) |
+| [`crates/playact-cli`](crates/playact-cli) | Configuration CLI: lint, format, convert, bundle, graph, diff, migrate, run, replay. See the [CLI README](crates/playact-cli/README.md) |
 | [`crates/playact-macros`](crates/playact-macros) | `bt!` proc-macro DSL and `BtNode` derive. See the [macros README](crates/playact-macros/README.md) |
 | [`crates/playact/examples`](crates/playact/examples) | Runnable onboarding, combat, config, reload, inspector, and save/load examples |
 | [`crates/playact/tests`](crates/playact/tests) | Public-API, parser-boundary, and deterministic stress tests |

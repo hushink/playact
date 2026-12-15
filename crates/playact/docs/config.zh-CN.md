@@ -28,6 +28,7 @@
 | `name` | 否 | `"BehaviorTree"` | 树显示名称 |
 | `root` | 是 | - | 根节点 |
 | `services` | 否 | `[]` | 每帧先于根节点运行的节点 |
+| `service_timings` | 否 | `[]` | 可选的逐 service 调度（`interval_ms`、`initial_delay_ms`）；非空时长度必须与 `services` 相同 |
 
 Services 共享 world、黑板、时间与 tracer；其返回状态会被 trace 记录，但不替代根状态。
 
@@ -279,6 +280,8 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `switch` | `key` | `name`、`values`（`[]`）、`children`（`[]`）、`default`（`null`） | 按注册的 typed key 选择分支 |
 | `utility_selector` | - | `name`、`hysteresis`（`0.0`）、`branches`（`[]`） | 每帧评分选择 |
 | `if_then_else` | `condition`、`then`、`else` | `name`、`params`（`null`） | 谓词选择分支 |
+| `compare` | `key`、`op`、`value` | `name` | 将注册 key 与固定值比较（`eq`、`ne`、`lt`、`le`、`gt`、`ge`） |
+| `expr_if_then_else` | `expr`、`then`、`else` | `name` | 由内联布尔表达式选择分支 |
 
 阈值写法：
 
@@ -326,6 +329,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `probability` | `chance`（`0..=1`）、`seed`、`child` | `name` | 确定性概率门 |
 | `while` | `condition`、`child` | `name`、`params`（`null`） | 条件为真时重复 |
 | `guard` | `condition`、`child` | `name`、`params`（`null`） | 条件为假时阻断/abort |
+| `expr_while` | `expr`、`child` | `name` | 内联表达式为真时重复子节点 |
+| `expr_guard` | `expr`、`child` | `name` | 内联表达式为假时阻断/abort |
+| `on_change` | `key`、`child` | `name` | 监视的注册 key 变化时 abort 运行中的子节点 |
 | `cooldown` | `duration_ms`、`child` | `name` | 成功后的冷却 |
 | `timeout` | `duration_ms`、`child` | `name` | 虚拟时间超时 |
 | `limiter` | `max`（`> 0`）、`child` | `name` | 终态次数配额 |
@@ -364,6 +370,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `wait` | `duration_ms` | `name` | 虚拟时间等待 |
 | `wait_until` | `condition` | `name`、`params`（`null`） | 等待谓词成立 |
 | `wait_for_event` | `event` | `name` | FIFO 消费注册事件队列 |
+| `wait_for_broadcast_event` | `event` | `name` | 等待注册广播 key 上的广播事件 |
+| `expr_condition` | `expr` | `name` | 由内联布尔表达式驱动的 condition 叶子 |
+| `expr_wait_until` | `expr` | `name` | 等待内联布尔表达式为真 |
 | `set_value` | `key`、`value` | `name` | 每帧写入 typed 黑板值 |
 
 ```json
@@ -383,9 +392,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 |---|---|---|---|
 | `identified` | `id`、`child` | - | 附加稳定 `NodeId` |
 | `include` | `path` | `name` | 引入其他配置；需要 resolver |
-| `subtree` | `template` | `name`、`params`（`null`） | 实例化注册的 `SubtreeFactory` |
+| `subtree` | `template` | `name`、`params`（`null`）、`inputs`/`outputs`（`[]`）、`input_mappings`/`output_mappings`（`[]`） | 实例化注册的 `SubtreeFactory`；可选端口会包一层作用域边界 |
 | `custom` | `kind` | `name`、`params`（`null`）、`children`（`[]`） | 注册的自定义工厂 |
-| `scoped` | `child` | `name`、`inputs`（`[]`）、`outputs`（`[]`） | 私有黑板，输入/输出按名称拷贝 |
+| `scoped` | `child` | `name`、`inputs`（`[]`）、`outputs`（`[]`）、`input_mappings`（`[]`）、`output_mappings`（`[]`） | 私有黑板，输入/输出按名称拷贝或重映射 |
 | `contract` | `child` | `name`、`required`（`[]`）、`provided`（`[]`） | 必需/提供 key 边界 |
 
 ```json
@@ -398,8 +407,15 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 ```
 
 `scoped` 在激活时把 `inputs` 拷入私有黑板，终态时把 `outputs` 拷回父黑板。
+`input_mappings` / `output_mappings` 会在同类型 key 之间重映射
+（输入为 `{"from": "parent.key", "to": "child.key"}`，输出方向相反）。
 `contract` 在子节点运行前检查 `required`，并在激活与 abort 时清空 `provided`。
-两者都要求 key 通过 `NodeRegistry::scoped_key` / `NodeRegistry::contract_key` 注册。
+两者都要求 key 通过 `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`
+注册（被重映射的 key 也需要 `scoped_key` 注册）。
+
+内联表达式支持 `true`/`false`、整数、浮点、带引号字符串、已注册 key 标识符、
+一元 `!`/`-`、算术 `+ - * / %`、比较 `== != < <= > >=`、短路 `&&`/`||` 与括号。
+表达式在构建期完成类型检查；缺失 key 或运行时算术错误会让条件求值为 `false`。
 
 ## 注册表映射
 
@@ -414,10 +430,19 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
 | `wait_for_event` | `registry.event_key::<T>(key)` |
+| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `compare` | `registry.compare_key::<T>(key)` |
+| `on_change` | `registry.watch_key::<T>(key)` |
+| `expr_*` 标识符 | `registry.expr_key::<T>(key)` |
+| key 别名 | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)`（值类型需 `Clone`） |
 | `contract` | `registry.contract_key(&KEY)` |
 | `subtree` | `registry.subtree(name, factory)` 或 `registry.subtree_with_params::<P>` |
 | `custom` | `registry.custom::<P>(kind, factory)` |
+
+key 别名会在构建期解析到所有接受 key 名称的位置（`switch`、`set_value`、
+`compare`、`wait_for_event`、广播/定时事件、`scoped`、`contract` 与表达式标识符）。
+别名不能覆盖已有 key 或其他别名。
 
 Factory 每个节点接收一次类型化参数，并返回该节点独立的 tick/condition/score 闭包。
 `condition` 名称同时注册为谓词；不需要 condition 叶子时使用 `predicate`。

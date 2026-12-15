@@ -1254,22 +1254,85 @@ shared.tick(&mut goblin_b, &mut world, time);
 节点状态、`decode()` 恢复黑板，再继续 tick。世界状态由应用自行保存。参考
 [`examples/save_game.rs`](../examples/save_game.rs)。
 
-## 16. 模块索引
+## 16. 运行时扩展
+
+前面章节覆盖稳定核心；以下 API 在不改变同步 `Node::tick` 契约的前提下扩展引擎。
+
+### 比较与表达式
+
+- `Compare` / `CompareOp` 将类型化黑板 key 与固定值比较。
+- `playact::expr` 针对已注册的类型化 key 编译内联表达式（如
+  `hp < 30 && target_visible`），构建期完成类型检查并在需要时求值。
+  配置层提供 `compare` 与 `expr_*` 节点。
+- `NodeRegistry::compare_key`、`expr_key`、`key_alias` 注册比较/表达式 key
+  与配置短别名。
+
+### 黑板观察者与广播事件
+
+- `Blackboard::on_change` 注册变更监听并返回 `BlackboardListenerId`；
+  `remove_listener` 注销。`revision()` 与 `key_version(&key)` 提供廉价变更检测；
+  `entries()` 与 `register_debug::<T>()` 供 Inspector 展示。
+- `BroadcastEventKey` 是多订阅者事件通道：`publish` 追加事件，`subscribe`
+  返回独立的 `EventSubscription`，`init_bounded` 限制保留数量。
+  `WaitForBroadcastEvent` 基于订阅等待。`EventKey::push` 与
+  `BroadcastEventKey::publish` 都会通知黑板上安装的 wake notifier。
+- `OnChange` 在监视 key 的版本变化时 abort 运行中的子节点。
+
+### 调度、确定性与唤醒
+
+- `TickSchedule` / `TickScheduler` 表达 LOD 与错峰 tick；`ParallelRunner` 与
+  `tick_many` 在 scoped 工作线程上并行 tick 相互独立的 `(tree, world)`。
+  共享 `SharedBlackboard` 的树仍由该黑板锁串行化。
+- `BehaviorTree::reseed` / `with_seed` 与 `random::derive_seed` 提供确定性的
+  按实例随机种子；`Node::reseed` 供自定义节点向下传播。
+- `BehaviorTree::wake_hint()` 返回 `WakeHint`，描述需要轮询、定时还是事件唤醒。
+  `WakeSignal` 可安装到黑板上让事件通知驱动器；`WakeDriver` 把 hint 与
+  `WakeSignal::wait_for_change` 结合，避免 tick 间丢失通知。
+  `Wait`、`WaitForEvent`、`WaitForBroadcastEvent` 会登记各自等待类型；
+  返回 `Running` 的自定义节点默认需要立即轮询，除非调用
+  `Context::wake_at` 或 `Context::wake_on_event`。
+
+### 快照、检查点与场景
+
+- 通过 `BehaviorTree::save_checkpoint` 与 `BlackboardCodec` 生成的 `Checkpoint`
+  同时包含节点状态与黑板字节；`restore_checkpoint` 先校验再应用，
+  `restore_checkpoint_at` 同时钳制绝对时间戳。
+- `Action::with_state`、`TryAction::with_state`、`AsyncAction::with_state` 以及
+  builder 的 `*_with_state` 方法可挂接闭包状态保存/加载钩子。
+  `AsyncTask::save_state` / `load_state` 还能在 `AsyncAction` 快照中保留
+  运行中任务的进度。
+- `Scenario` 记录每帧输入与状态，随后用 `replay`、`replay_checked` 或
+  `replay_with_trace` 验证；启用 `trace-serde` 后可 JSON 往返。
+
+### 可观测性与工具
+
+- `StatsTracer::nodes_by_id` 按稳定 `NodeId` 聚合；`SampledTracer` 采样事件；
+  `AsyncStatsTracer` 通过有界队列把事件交给后台线程聚合
+  （`AsyncStatsHandle::stats`、`flush`、`dropped_events`）。
+  Service 与 scoped 子树的 tick 也会产生 trace 事件。
+- Builder 提供 `.switch`、`.switch_with_default`、`.contract`、`.identified`、
+  `.compare`、`.on_change`、`.wait_for_broadcast_event` 与 `*_with_state`；
+  `bt!` 覆盖全部内置节点；`#[derive(BtNode)]` 在缺少固有节点方法时产生编译期错误。
+- CLI 新增 `playact run`（无界面虚拟时钟执行）与 `playact replay`（trace 对比）。
+
+## 17. 模块索引
 
 | 模块 | 主要类型 |
 |---|---|
-| `playact` 根 | `Status`、`Node`、`BoxedNode`、`Context`、`Time` |
-| `blackboard` | `Blackboard`、`Key` |
+| `playact` 根 | `Status`、`Node`、`BoxedNode`、`Context`、`Time`、`WakeHint` |
+| `blackboard` | `Blackboard`、`Key`、`BlackboardChange` |
 | `tree` | `BehaviorTree`、`TreeDescription`、`NodePath` |
 | `builder` | `BehaviorTreeBuilder`、`BranchBuilder` |
 | `composite` | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`UtilitySelector`、`Parallel`、`MemParallel`、`Race`、`IfThenElse`、`Switch`、`Threshold` |
-| `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`Timeout`、`Limiter`、`Throttle` |
-| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`TryAction`、`SetValue` |
-| `event` / `command` | `EventKey`、`EventQueue`、`CommandBuffer` |
-| `async_action` / `shared` | `AsyncAction`、`ThreadTask`、`TokioTask`、`SharedBlackboard` |
+| `compare` / `expr` | `Compare`、`CompareOp`、`CompiledExpr`、`ExprValue`、`ExprType` |
+| `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`OnChange` |
+| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`TryAction`、`SetValue` |
+| `event` / `command` | `EventKey`、`BroadcastEventKey`、`EventSubscription`、`EventQueue`、`CommandBuffer` |
+| `async_action` / `shared` | `AsyncAction`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
-| `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`NodeIdSnapshot`、`BlackboardCodec`、`TraceRecorder` |
-| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`StatsTracer`、`TreeDiff`、`DiffHistory` |
+| `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
+| `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`NodeIdSnapshot`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |
+| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`、`InspectorServer` |
 | `config` | `TreeSpec`、`NodeRegistry`、`FsIncludeResolver`、`ConfigMigrator`、`ValidationLimits` |

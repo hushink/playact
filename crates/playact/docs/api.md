@@ -1317,22 +1317,94 @@ and `BlackboardCodec::encode()` to files. On startup, rebuild the same tree,
 state is application-specific and must be saved separately. See
 [`examples/save_game.rs`](../examples/save_game.rs).
 
-## 16. Module map
+## 16. Runtime extensions
+
+The sections above cover the stable core. The following APIs extend it without
+changing the synchronous `Node::tick` contract.
+
+### Comparison and expressions
+
+- `Compare` / `CompareOp` compare a typed blackboard key with a fixed value.
+- `playact::expr` compiles inline expressions (`hp < 30 && target_visible`)
+  against registered typed keys, type-checks them once, and evaluates them on
+  demand. Configuration exposes `compare` and the `expr_*` node variants.
+- `NodeRegistry::compare_key`, `expr_key`, `key_alias` register expression/comparison
+  keys and short configuration aliases.
+
+### Blackboard observers and broadcast events
+
+- `Blackboard::on_change` registers a mutation listener returning a
+  `BlackboardListenerId`; `remove_listener` detaches it. `revision()` and
+  `key_version(&key)` support cheap change detection. `entries()` and
+  `register_debug::<T>()` expose inspector-friendly snapshots.
+- `BroadcastEventKey` is a multi-subscriber event channel: `publish` appends an
+  event, `subscribe` returns an independent `EventSubscription`, and
+  `init_bounded` caps retained events. `WaitForBroadcastEvent` waits on one
+  subscription. Both `EventKey::push` and `BroadcastEventKey::publish` notify
+  any installed blackboard wake notifier.
+- `OnChange` aborts a running child when a watched key's version changes.
+
+### Scheduling, determinism, and wakeups
+
+- `TickSchedule` / `TickScheduler` model LOD and staggered tick intervals;
+  `ParallelRunner` and `tick_many` tick independent `(tree, world)` pairs on
+  scoped worker threads. Trees sharing a `SharedBlackboard` remain serialized
+  by that board's lock.
+- `BehaviorTree::reseed` / `with_seed` and `random::derive_seed` provide
+  deterministic per-instance randomness; `Node::reseed` lets custom nodes
+  propagate it.
+- `BehaviorTree::wake_hint()` returns a `WakeHint` describing polling, timer,
+  or event-driven wakeups. `WakeSignal` can be installed on a blackboard so
+  events notify a driver; `WakeDriver` combines the hint with
+  `WakeSignal::wait_for_change` to avoid lost notifications between ticks.
+  `Wait`, `WaitForEvent`, and `WaitForBroadcastEvent` register their hints;
+  custom `Running` nodes default to immediate polling unless they call
+  `Context::wake_at` or `Context::wake_on_event`.
+
+### Snapshots, checkpoints, and scenarios
+
+- `Checkpoint` (from `BehaviorTree::save_checkpoint` with a `BlackboardCodec`)
+  bundles node state and blackboard bytes; `restore_checkpoint` validates before
+  applying and `restore_checkpoint_at` clamps absolute timestamps.
+- `Action::with_state`, `TryAction::with_state`, `AsyncAction::with_state` and
+  builder `*_with_state` helpers attach closure state save/load hooks.
+  `AsyncTask::save_state` / `load_state` additionally preserve in-flight task
+  progress inside `AsyncAction` snapshots.
+- `Scenario` records per-tick inputs and statuses, then `replay`,
+  `replay_checked`, or `replay_with_trace` verifies them; optional
+  `trace-serde` gives JSON round-trips.
+
+### Observability and tooling
+
+- `StatsTracer::nodes_by_id` aggregates by stable `NodeId`;
+  `SampledTracer` samples events; `AsyncStatsTracer` sends owned events to a
+  bounded background queue (`AsyncStatsHandle::stats`, `flush`,
+  `dropped_events`). Service and scoped-subtree ticks emit trace events.
+- Builder includes `.switch`, `.switch_with_default`, `.contract`,
+  `.identified`, `.compare`, `.on_change`, `.wait_for_broadcast_event`, and
+  `*_with_state`; `bt!` covers all built-in nodes; `#[derive(BtNode)]` rejects
+  structs lacking inherent node methods at compile time.
+- CLI adds `playact run` (headless virtual-clock execution) and
+  `playact replay` (trace comparison).
+
+## 17. Module map
 
 | Module | Main types |
 |---|---|
-| `playact` root | `Status`, `Node`, `BoxedNode`, `Context`, `Time` |
-| `blackboard` | `Blackboard`, `Key` |
+| `playact` root | `Status`, `Node`, `BoxedNode`, `Context`, `Time`, `WakeHint` |
+| `blackboard` | `Blackboard`, `Key`, `BlackboardChange` |
 | `tree` | `BehaviorTree`, `TreeDescription`, `NodePath` |
 | `builder` | `BehaviorTreeBuilder`, `BranchBuilder` |
 | `composite` | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `UtilitySelector`, `Parallel`, `MemParallel`, `Race`, `IfThenElse`, `Switch`, `Threshold` |
-| `decorator` | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`, `UntilFailure`, `Probability`, `While`, `Guard`, `Cooldown`, `Timeout`, `Limiter`, `Throttle` |
-| `leaf` | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `TryAction`, `SetValue` |
-| `event` / `command` | `EventKey`, `EventQueue`, `CommandBuffer` |
-| `async_action` / `shared` | `AsyncAction`, `ThreadTask`, `TokioTask`, `SharedBlackboard` |
+| `compare` / `expr` | `Compare`, `CompareOp`, `CompiledExpr`, `ExprValue`, `ExprType` |
+| `decorator` | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`, `UntilFailure`, `Probability`, `While`, `Guard`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `OnChange` |
+| `leaf` | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForBroadcastEvent`, `TryAction`, `SetValue` |
+| `event` / `command` | `EventKey`, `BroadcastEventKey`, `EventSubscription`, `EventQueue`, `CommandBuffer` |
+| `async_action` / `shared` | `AsyncAction`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |
-| `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `NodeIdSnapshot`, `BlackboardCodec`, `TraceRecorder` |
-| `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `StatsTracer`, `TreeDiff`, `DiffHistory` |
+| `schedule` / `parallel` / `wake` / `random` | `TickSchedule`, `TickScheduler`, `ParallelRunner`, `WakeSignal`, `WakeDriver`, `WakeHint`, `derive_seed` |
+| `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `NodeIdSnapshot`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |
+| `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `StatsTracer`, `AsyncStatsTracer`, `AsyncStatsHandle`, `SampledTracer`, `TreeDiff`, `DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`, `InspectorServer` |
 | `config` | `TreeSpec`, `NodeRegistry`, `FsIncludeResolver`, `ConfigMigrator`, `ValidationLimits` |

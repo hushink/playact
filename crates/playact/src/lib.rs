@@ -306,11 +306,15 @@ pub mod prelude {
     };
     #[cfg(feature = "std")]
     pub use crate::{
-        AsyncAction, AsyncTask, CancellationToken, NodeStats, SharedBlackboard, StatsTracer,
-        ThreadTask,
+        AsyncAction, AsyncStatsHandle, AsyncStatsTracer, AsyncTask, CancellationToken, NodeStats,
+        ParallelRunner, SharedBlackboard, StatsTracer, ThreadTask, WakeDriver, WakeOutcome,
+        WakeSignal, tick_many,
     };
     #[cfg(feature = "blackboard-serde")]
-    pub use crate::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError};
+    pub use crate::{
+        BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint,
+        CheckpointError,
+    };
     #[cfg(feature = "macros")]
     pub use crate::{BtNode, bt};
     #[cfg(feature = "config")]
@@ -322,8 +326,10 @@ pub mod prelude {
     };
     #[cfg(feature = "hot-reload")]
     pub use crate::{HotReloadError, TreeWatcher};
+    #[cfg(feature = "trace-record")]
+    pub use crate::{
+        ReplayMismatch, Scenario, ScenarioFrame, TraceDiff, TraceRecord, TraceRecorder,
+    };
     #[cfg(feature = "snapshot-serde")]
     pub use crate::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
-    #[cfg(feature = "trace-record")]
-    pub use crate::{TraceDiff, TraceRecord, TraceRecorder};
 }

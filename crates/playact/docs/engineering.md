@@ -51,6 +51,17 @@ Removing the coarse lock would require a context-level board handle API
 (guards instead of `&mut Blackboard`), planned as a breaking change for a
 future minor release.
 
+## Engine / ECS integration assessment
+
+The engine is already shaped for ECS integration: trees are plain values generic
+over `W`, `tick` is synchronous, `CommandBuffer` separates decisions from world
+mutation, `TickSchedule`/`TickScheduler` provide LOD and staggered updates, and
+`ParallelRunner` ticks independent `(tree, world)` pairs. A full Bevy/Godot/
+Unity plugin crate would couple the release cadence to an engine version and
+encode one storage convention; the recommended path is to keep the generic
+integration seam and add a thin dedicated integration crate only when a concrete
+engine target is chosen.
+
 ## Asynchronous and wake-driven driving
 
 `BehaviorTree::wake_hint()` reports whether the last tick needs immediate
@@ -97,12 +108,13 @@ callbacks rather than exposing the full generic Rust API.
 ## Benchmark comparison and performance gates
 
 `benches/engine.rs` provides zero-dependency microbenchmarks for tick,
-composite, blackboard, build, and describe paths. Comparing against other
-engines (BehaviorTree.CPP, py_trees, Behavior3) requires a separate workspace
-to avoid adding dependencies to the core; the plan is to pin each engine,
-run the same workloads (flat sequence, reactive preemption, parallel, weighted
-selection, blackboard read/write), report ns/tick and allocations, and record
-hardware details.
+composite, blackboard, build, and describe paths. `bench-compare/` is a
+standalone workspace (excluded from the main workspace so the core keeps zero
+dependencies) that runs identical reactive sequence/selector workloads against
+`bonsai-bt 0.14.0`, prints ns/tick and the Playact/bonsai-bt ratio, and supports
+`--quick` for CI smoke runs. Comparing against BehaviorTree.CPP, py_trees, or
+Behavior3 would require separate toolchain-specific harnesses; the current
+harness is a reproducible Rust-to-Rust reference, not a cross-language claim.
 
 CI enforces deterministic structural performance gates today:
 
@@ -110,8 +122,8 @@ CI enforces deterministic structural performance gates today:
   allocation and `with_capacity` preallocates.
 - `tests/tick_alloc.rs` asserts a tree tick without a tracer performs zero
   allocations.
-- CI builds and runs the microbenchmark suite so harness regressions fail the
-  build.
+- CI builds and runs the microbenchmark suite and the cross-engine comparison
+  smoke so harness regressions fail the build.
 
 Absolute latency thresholds are intentionally not enforced on shared hosted
 runners because of hardware variance; a self-hosted runner with a stored

@@ -74,6 +74,14 @@ release branches.
   - `bt!` macro covers the remaining built-in nodes.
   - `#[derive(BtNode)]` reports missing inherent methods at compile time.
   - CLI `run` (headless virtual-clock ticking) and `replay` (trace comparison).
+  - Prelude re-exports `ParallelRunner`, `tick_many`, `AsyncStatsTracer`,
+    `AsyncStatsHandle`, `WakeSignal`/`WakeDriver`/`WakeOutcome`, `Checkpoint`,
+    `Scenario`, and related types.
+  - Standalone `bench-compare/` harness compares Playact with `bonsai-bt` on
+    matching reactive sequence/selector workloads; CI runs a `--quick` smoke.
+  - Configuration and API guides document comparison/expression nodes,
+    key aliases, subtree ports, observers, broadcast events, scheduling/wake,
+    checkpoints, and scenario replay.
 
 ### Changed
 

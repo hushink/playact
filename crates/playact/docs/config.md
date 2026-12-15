@@ -30,6 +30,7 @@ walkthrough see the [guide](guide.md); for method-level usage see the
 | `name` | no | `"BehaviorTree"` | Tree display name |
 | `root` | yes | - | Root node |
 | `services` | no | `[]` | Nodes that run before the root on every tick |
+| `service_timings` | no | `[]` | Optional per-service schedule (`interval_ms`, `initial_delay_ms`); when non-empty its length must equal `services` |
 
 Services share the world, blackboard, time, and tracer. Their returned status is
 recorded for tracing but does not replace the root status.
@@ -318,6 +319,8 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `switch` | `key` | `name`, `values` (`[]`), `children` (`[]`), `default` (`null`) | branch by a registered typed key |
 | `utility_selector` | - | `name`, `hysteresis` (`0.0`), `branches` (`[]`) | scores branches every tick |
 | `if_then_else` | `condition`, `then`, `else` | `name`, `params` (`null`) | predicate-selected branch |
+| `compare` | `key`, `op`, `value` | `name` | compares a registered key with a fixed value (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) |
+| `expr_if_then_else` | `expr`, `then`, `else` | `name` | branch selected by an inline boolean expression |
 
 Thresholds:
 
@@ -366,6 +369,9 @@ Compact examples:
 | `probability` | `chance` (`0..=1`), `seed`, `child` | `name` | deterministic gate |
 | `while` | `condition`, `child` | `name`, `params` (`null`) | repeats while predicate holds |
 | `guard` | `condition`, `child` | `name`, `params` (`null`) | blocks/aborts child when false |
+| `expr_while` | `expr`, `child` | `name` | repeats child while an inline expression holds |
+| `expr_guard` | `expr`, `child` | `name` | blocks/aborts child when an inline expression is false |
+| `on_change` | `key`, `child` | `name` | aborts a running child when a registered watched key changes |
 | `cooldown` | `duration_ms`, `child` | `name` | cooldown after Success |
 | `timeout` | `duration_ms`, `child` | `name` | virtual-time timeout |
 | `limiter` | `max` (`> 0`), `child` | `name` | terminal-result quota |
@@ -404,6 +410,9 @@ Compact examples:
 | `wait` | `duration_ms` | `name` | virtual-time wait |
 | `wait_until` | `condition` | `name`, `params` (`null`) | waits for a predicate |
 | `wait_for_event` | `event` | `name` | consumes the registered event queue FIFO |
+| `wait_for_broadcast_event` | `event` | `name` | waits for a broadcast event on a registered broadcast key |
+| `expr_condition` | `expr` | `name` | condition leaf driven by an inline boolean expression |
+| `expr_wait_until` | `expr` | `name` | waits until an inline boolean expression is true |
 | `set_value` | `key`, `value` | `name` | writes a typed blackboard value every tick |
 
 ```json
@@ -423,9 +432,9 @@ Compact examples:
 |---|---|---|---|
 | `identified` | `id`, `child` | - | attaches a stable `NodeId` |
 | `include` | `path` | `name` | included spec; resolver required |
-| `subtree` | `template` | `name`, `params` (`null`) | instantiates a registered `SubtreeFactory` |
+| `subtree` | `template` | `name`, `params` (`null`), `inputs`/`outputs` (`[]`), `input_mappings`/`output_mappings` (`[]`) | instantiates a registered `SubtreeFactory`; optional ports wrap it in a scoped boundary |
 | `custom` | `kind` | `name`, `params` (`null`), `children` (`[]`) | registered custom factory |
-| `scoped` | `child` | `name`, `inputs` (`[]`), `outputs` (`[]`) | private blackboard with copied inputs/outputs |
+| `scoped` | `child` | `name`, `inputs` (`[]`), `outputs` (`[]`), `input_mappings` (`[]`), `output_mappings` (`[]`) | private blackboard with copied or remapped inputs/outputs |
 | `contract` | `child` | `name`, `required` (`[]`), `provided` (`[]`) | required/provided key boundary |
 
 ```json
@@ -438,9 +447,18 @@ Compact examples:
 ```
 
 `scoped` copies `inputs` into a private blackboard on activation and copies
-`outputs` back on terminal status. `contract` checks `required` keys before the
+`outputs` back on terminal status. `input_mappings` / `output_mappings` remap
+keys of the same value type (`{"from": "parent.key", "to": "child.key"}` for
+inputs, reversed for outputs). `contract` checks `required` keys before the
 child runs and clears `provided` keys on activation and abort. Both require key
-names registered with `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`.
+names registered with `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`
+(remapped keys also need `scoped_key` registration).
+
+Inline expressions support `true`/`false`, integers, floats, quoted strings,
+registered key identifiers, unary `!`/`-`, arithmetic `+ - * / %`, comparisons
+`== != < <= > >=`, short-circuit `&&`/`||`, and parentheses. Expressions are
+type-checked at build time; missing keys and runtime arithmetic errors make the
+condition evaluate to `false`.
 
 ## Registry mapping
 
@@ -455,10 +473,20 @@ names registered with `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`.
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
 | `wait_for_event` | `registry.event_key::<T>(key)` |
+| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `compare` | `registry.compare_key::<T>(key)` |
+| `on_change` | `registry.watch_key::<T>(key)` |
+| `expr_*` identifiers | `registry.expr_key::<T>(key)` |
+| key aliases | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)` (value must be `Clone`) |
 | `contract` | `registry.contract_key(&KEY)` |
 | `subtree` | `registry.subtree(name, factory)` or `registry.subtree_with_params::<P>` |
 | `custom` | `registry.custom::<P>(kind, factory)` |
+
+Key aliases are resolved at build time anywhere a key name is accepted (`switch`,
+`set_value`, `compare`, `wait_for_event`, broadcast/scheduled events, `scoped`,
+`contract`, and expression identifiers). An alias cannot shadow another key or
+alias name.
 
 Factories receive typed params once per node and return that node's independent
 tick/condition/score closure. `condition` names are also predicates; use
