@@ -88,9 +88,10 @@ pub enum Status {
 `Status` is the only control-flow protocol between nodes. Business errors are
 mapped to `Failure` by the action; diagnostics belong in a `Tracer`.
 
-- `Skipped` means a node was deliberately not executed (for example a failed
-  precondition). It is neither success nor failure: `is_completed()` is true only
-  for `Success`/`Failure`, while `is_terminal()` is true for success, failure, and
+- `Skipped` means a node produced neither `Success` nor `Failure`, for example
+  when a precondition skipped it or `while_true` aborted a `Running` child. It is
+  neither success nor failure: `is_completed()` is true only for
+  `Success`/`Failure`, while `is_terminal()` is true for success, failure, and
   skipped.
 - `Idle` is a lifecycle state (not started or halted), represented by
   `Option<Status>` / node state; `tick()` never returns `Idle`.
@@ -125,13 +126,17 @@ preconditions before a node ticks:
 | `failure_if` | return `Failure` immediately when true |
 | `success_if` | return `Success` immediately when true |
 | `skip_if` | return `Skipped` when true |
-| `while_true` | `Skipped` when false before start; aborts a Running child with `AbortReason::Precondition` and returns `Skipped` when it turns false while running |
+| `while_true` | `Skipped` when false before start; aborts a Running child (or retrying `on_start` hook) with `AbortReason::Precondition` and returns `Skipped` when it turns false |
 | `only_if` | return `Skipped` when false |
 | `on_start` | run a hook before the first child tick of each activation (`Success` proceeds, `Running` retries, `Failure`/`Skipped` stop) |
 
 Preconditions are evaluated in that order. Except for `while_true`, they are only
-evaluated when the node is idle/skipped. The wrapper is transparent to
-`describe()`, trace paths, children, ids, and snapshots.
+evaluated when the node is idle/skipped; `while_true` is also re-evaluated while
+an `on_start` hook is retrying. The wrapper is transparent to `describe()`, trace
+paths, children, and ids. Snapshots also store the wrapper's activation state, so
+restoring requires the same preconditioned structure; wrapped and unwrapped
+snapshots are not interchangeable. Configured `on_start` node hooks are traced
+under `trace::PRECONDITION_HOOK_PATH_INDEX`.
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("attack")
@@ -346,8 +351,8 @@ Key details:
 
 - `Cooldown` starts after the child succeeds by default; `CooldownTrigger::Failure` /
   `Any` (builder `.cooldown_on_failure` / `.cooldown_on_any` or config `trigger`)
-  selects other terminal triggers. `Any` matches only `Success`/`Failure`; `Skipped`
-  does not trigger cooldown.
+  selects other completed triggers. `Any` matches only `Success`/`Failure`;
+  `Skipped` does not trigger cooldown.
 - `Inverter` passes `Skipped` through unchanged; `AlwaysSucceed`/`AlwaysFail` map
   `Skipped` to `Success`/`Failure` respectively.
 - `Repeat`, `Retry`, and `RetryBackoff` propagate `Skipped` immediately without
@@ -361,7 +366,8 @@ Key details:
 - `EntryAction` runs a hook before the child's first tick per activation (`Running`
   retries the hook, `Failure`/`Skipped` skips the child); `ExitAction` runs its hook when the child
   terminates or is aborted (its status is ignored). Hooks built from real nodes are traced
-  with `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`.
+  with `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`; configured
+  `PreconditionedNode` `on_start` hooks use `trace::PRECONDITION_HOOK_PATH_INDEX`.
 - `StatusMap` remaps Success/Failure/Running/Skipped to configured statuses; mapping a
   Running child to a terminal status (including `Skipped`) aborts and resets the child
   first. Use `.status_map_with_skipped(...)` / `.map_skipped(...)` or config `"skipped"`.

@@ -394,7 +394,8 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 `condition`/`predicate`；表达式结果必须为布尔类型。`on_start` 可写内联表达式
 脚本字符串，或 `{"action": "name", "params": {...}}` 引用已注册 action。
 `on_start` 返回 `Running` 时下一帧重试钩子，`Failure`/`Skipped` 时结束激活且不
-tick 子节点。构建错误会带字段路径（如 `root.only_if`）；表达式求值错误会通过
+tick 子节点；`on_start` 钩子重试期间也会重新求值 `while_true`，为假时 abort 钩子
+并返回 `Skipped`。构建错误会带字段路径（如 `root.only_if`）；表达式求值错误会通过
 context 错误通道上报并按 `Failure` fail-closed，绝不会静默变成 `Skipped`。
 
 ```json

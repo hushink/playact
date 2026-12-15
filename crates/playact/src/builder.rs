@@ -150,6 +150,22 @@ impl<W: 'static> BehaviorTreeBuilder<W, Empty> {
     }
 }
 
+macro_rules! precondition_shorthand {
+    ($(#[$meta:meta])* $method:ident, $setter:ident) => {
+        $(#[$meta])*
+        pub fn $method<F>(
+            self,
+            condition: F,
+            f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+        ) -> BehaviorTreeBuilder<W, S::Next>
+        where
+            F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
+        {
+            self.precondition(Preconditions::new().$setter(condition), f)
+        }
+    };
+}
+
 impl<W: 'static, S> BehaviorTreeBuilder<W, S>
 where
     S: BuilderState,
@@ -1110,66 +1126,36 @@ where
         })
     }
 
-    /// Returns `Failure` before ticking the child when the condition holds.
-    pub fn failure_if<F>(
-        self,
-        condition: F,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next>
-    where
-        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
-    {
-        self.precondition(Preconditions::new().failure_if(condition), f)
-    }
+    precondition_shorthand!(
+        /// Returns `Failure` before ticking the child when the condition holds.
+        failure_if,
+        failure_if
+    );
 
-    /// Returns `Success` before ticking the child when the condition holds.
-    pub fn success_if<F>(
-        self,
-        condition: F,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next>
-    where
-        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
-    {
-        self.precondition(Preconditions::new().success_if(condition), f)
-    }
+    precondition_shorthand!(
+        /// Returns `Success` before ticking the child when the condition holds.
+        success_if,
+        success_if
+    );
 
-    /// Returns `Skipped` before ticking the child when the condition holds.
-    pub fn skip_if<F>(
-        self,
-        condition: F,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next>
-    where
-        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
-    {
-        self.precondition(Preconditions::new().skip_if(condition), f)
-    }
+    precondition_shorthand!(
+        /// Returns `Skipped` before ticking the child when the condition holds.
+        skip_if,
+        skip_if
+    );
 
-    /// Skips while the condition is false, aborting a running child if it turns
-    /// false mid-activation.
-    pub fn while_true<F>(
-        self,
-        condition: F,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next>
-    where
-        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
-    {
-        self.precondition(Preconditions::new().while_true(condition), f)
-    }
+    precondition_shorthand!(
+        /// Skips while the condition is false, aborting a running child or
+        /// retrying `on_start` hook if it turns false mid-activation.
+        while_true,
+        while_true
+    );
 
-    /// Returns `Skipped` before ticking the child when the condition is false.
-    pub fn only_if<F>(
-        self,
-        condition: F,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next>
-    where
-        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
-    {
-        self.precondition(Preconditions::new().only_if(condition), f)
-    }
+    precondition_shorthand!(
+        /// Returns `Skipped` before ticking the child when the condition is false.
+        only_if,
+        only_if
+    );
 
     /// Runs an `on_start` hook before the first child tick of each activation.
     pub fn on_start<F>(
@@ -1227,7 +1213,7 @@ where
         })
     }
 
-    /// Cooldown after any terminal status, whether success or failure.
+    /// Cooldown after either completed status (`Success` or `Failure`), not `Skipped`.
     pub fn cooldown_on_any(
         self,
         duration: Duration,

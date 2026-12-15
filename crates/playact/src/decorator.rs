@@ -334,6 +334,7 @@ impl<W> Node<W> for Repeat<W> {
                 }
                 Status::Skipped => {
                     self.child_running = false;
+                    self.done = 0;
                     self.child.reset();
                     return Status::Skipped;
                 }
@@ -473,6 +474,7 @@ impl<W> Node<W> for Retry<W> {
             }
             Status::Skipped => {
                 self.child_running = false;
+                self.attempts = 0;
                 self.child.reset();
                 Status::Skipped
             }
@@ -1084,7 +1086,8 @@ pub enum CooldownTrigger {
     Success,
     /// Start cooldown after `Failure`.
     Failure,
-    /// Start cooldown after any terminal status.
+    /// Start cooldown after either completed status (`Success` or `Failure`).
+    /// `Skipped` does not trigger a cooldown.
     Any,
 }
 
@@ -1112,7 +1115,8 @@ impl CooldownTrigger {
 /// Failure without ticking the child.
 ///
 /// By default the cooldown starts after the child succeeds. Use
-/// [`Cooldown::with_trigger`] to start it after failure or any terminal status.
+/// [`Cooldown::with_trigger`] to start it after failure or either completed
+/// status (`Success`/`Failure`); skipped results do not trigger a cooldown.
 /// The cooldown is per activation: when the engine abandons a Running subtree it
 /// calls `abort → reset`, which clears the timer, matching [`Limiter`]. Store
 /// the timestamp in a blackboard slot if it must survive preemption.
@@ -2599,6 +2603,8 @@ impl<W> Node<W> for RetryBackoff<W> {
             }
             Status::Skipped => {
                 self.child_running = false;
+                self.attempts = 0;
+                self.next_ready = None;
                 self.child.reset();
                 Status::Skipped
             }
@@ -3286,10 +3292,11 @@ impl<W> Node<W> for ExitAction<W> {
 
 /// Remaps each child status through a configurable table.
 ///
-/// By default all three statuses map to themselves. `map_success`,
-/// `map_failure`, and `map_running` change the returned status. When a running
-/// child is mapped to a terminal status, the child is aborted and reset before
-/// the mapped status is returned so it starts fresh on the next activation.
+/// By default all four statuses map to themselves. `map_success`,
+/// `map_failure`, `map_running`, and `map_skipped` change the returned status.
+/// When a running child is mapped to a terminal status, the child is aborted
+/// and reset before the mapped status is returned so it starts fresh on the
+/// next activation.
 pub struct StatusMap<W> {
     name: String,
     child: BoxedNode<W>,

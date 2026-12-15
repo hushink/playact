@@ -13,10 +13,10 @@ use core::fmt;
 use crate::node::{BoxedNode, Kind, Node, NodeId};
 
 /// Current structural snapshot format version.
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Current ID-keyed snapshot format version.
-pub const NODE_ID_SNAPSHOT_VERSION: u32 = 1;
+pub const NODE_ID_SNAPSHOT_VERSION: u32 = 2;
 
 /// A state snapshot of a behavior tree.
 ///

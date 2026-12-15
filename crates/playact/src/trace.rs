@@ -63,6 +63,9 @@ pub const ENTRY_HOOK_PATH_INDEX: usize = usize::MAX - 1;
 /// Path segment used for an `ExitAction` hook node in trace events.
 pub const EXIT_HOOK_PATH_INDEX: usize = usize::MAX - 2;
 
+/// Path segment used for a `PreconditionedNode` `on_start` hook node in trace events.
+pub const PRECONDITION_HOOK_PATH_INDEX: usize = usize::MAX - 3;
+
 /// A node-level trace event.
 ///
 /// `path` is the child-index path from the root to the current node: the root is

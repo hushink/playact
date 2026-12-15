@@ -81,7 +81,7 @@ Every node communicates only through four values (`Status` is
 | `Success` | Work completed successfully | `is_success()` |
 | `Failure` | Work failed and should not be resumed | `is_failure()` |
 | `Running` | Not finished; tick again | `is_running()` |
-| `Skipped` | Did not run in this activation; neutral to composites | `is_skipped()` |
+| `Skipped` | Skipped without `Success`/`Failure`; neutral to composites | `is_skipped()` |
 
 ```rust
 let world = World::default();
@@ -92,9 +92,10 @@ assert!(Status::Skipped.is_terminal());
 
 `Status::is_completed()` is true for `Success` and `Failure` only.
 `Status::is_terminal()` is true for every non-`Running` status (`Success`,
-`Failure`, `Skipped`). `Status::Idle` is intentionally not part of `Status`:
-idle/halted is tree lifecycle state, and `tick` always returns one of the four
-statuses above.
+`Failure`, `Skipped`). `Skipped` may be returned before ticking the child or
+after aborting a `Running` child (for example by `while_true`). `Status::Idle`
+is intentionally not part of `Status`: idle/halted is tree lifecycle state, and
+`tick` always returns one of the four statuses above.
 
 ### `Node<W>`
 
@@ -473,7 +474,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 | `EntryAction` | runs an action before the child's first tick in each activation; `Running` retries, `Failure` skips the child | lazy setup, one-time initialization |
 | `ExitAction` | runs an action when the child terminates or is aborted (its status is ignored) | cleanup, release locks/aim state |
 | `StatusMap` | remaps child Success/Failure/Running/Skipped to configured statuses; a Running child mapped to a terminal status is aborted first | adapt status conventions, treat Running as Success/Failure |
-| `PreconditionedNode` | evaluates preconditions in order `failure_if → success_if → skip_if → while_true → only_if → on_start`; transparent wrapper | skip/fail/succeed guards, behavior-tree-style preconditions |
+| `PreconditionedNode` | evaluates preconditions in order `failure_if → success_if → skip_if → while_true → only_if → on_start`; transparent for describe/trace/children/ids, snapshots require the same wrapper structure | skip/fail/succeed guards, behavior-tree-style preconditions |
 | `OnAnyBroadcastEvent(keys)` | aborts a running child when any of several broadcast channels receives an event | interrupt on multiple signals |
 
 `CooldownTrigger` is `Success` (default), `Failure`, or `Any`; builder helpers
@@ -657,6 +658,8 @@ when the work completes. Tasks returning `false` (the default) keep polling.
 Entry/exit hook nodes built from real nodes are traced like ordinary children;
 their trace paths end with `trace::ENTRY_HOOK_PATH_INDEX` or
 `trace::EXIT_HOOK_PATH_INDEX` so they stay distinct from the wrapped child.
+Configured `PreconditionedNode` `on_start` hooks use
+`trace::PRECONDITION_HOOK_PATH_INDEX` for the same reason.
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("remote")
@@ -1689,7 +1692,7 @@ if !snapshot_diff.is_empty() || !id_diff.is_empty() {
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`, `TickScheduler`, `ParallelRunner`, `WakeSignal`, `WakeDriver`, `WakeHint`, `derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `TreeSnapshotDiff`, `NodeIdSnapshot`, `NodeIdSnapshotDiff`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |
-| `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `SERVICE_PATH_PREFIX`, `ENTRY_HOOK_PATH_INDEX`, `EXIT_HOOK_PATH_INDEX`, `StatsTracer`, `AsyncStatsTracer`, `AsyncStatsHandle`, `SampledTracer`, `TreeDiff`, `DiffHistory` |
+| `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `SERVICE_PATH_PREFIX`, `ENTRY_HOOK_PATH_INDEX`, `EXIT_HOOK_PATH_INDEX`, `PRECONDITION_HOOK_PATH_INDEX`, `StatsTracer`, `AsyncStatsTracer`, `AsyncStatsHandle`, `SampledTracer`, `TreeDiff`, `DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`, `InspectorServer` |
 | `config` | `TreeSpec`, `NodeRegistry`, `FsIncludeResolver`, `ConfigMigrator`, `ValidationLimits` |

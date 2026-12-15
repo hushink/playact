@@ -527,43 +527,46 @@ fn build_node<W: 'static>(
             child,
         } => {
             let mut preconditions = Preconditions::new();
-            if let Some(spec) = failure_if {
-                preconditions = apply_precondition(
-                    preconditions,
-                    PreconditionSlot::FailureIf,
-                    spec,
-                    ctx.registry,
-                )
-                .map_err(|error| error.at(format!("{path}.failure_if")))?;
-            }
-            if let Some(spec) = success_if {
-                preconditions = apply_precondition(
-                    preconditions,
-                    PreconditionSlot::SuccessIf,
-                    spec,
-                    ctx.registry,
-                )
-                .map_err(|error| error.at(format!("{path}.success_if")))?;
-            }
-            if let Some(spec) = skip_if {
-                preconditions =
-                    apply_precondition(preconditions, PreconditionSlot::SkipIf, spec, ctx.registry)
-                        .map_err(|error| error.at(format!("{path}.skip_if")))?;
-            }
-            if let Some(spec) = while_true {
-                preconditions = apply_precondition(
-                    preconditions,
-                    PreconditionSlot::WhileTrue,
-                    spec,
-                    ctx.registry,
-                )
-                .map_err(|error| error.at(format!("{path}.while_true")))?;
-            }
-            if let Some(spec) = only_if {
-                preconditions =
-                    apply_precondition(preconditions, PreconditionSlot::OnlyIf, spec, ctx.registry)
-                        .map_err(|error| error.at(format!("{path}.only_if")))?;
-            }
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::FailureIf,
+                failure_if.as_deref(),
+                "failure_if",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::SuccessIf,
+                success_if.as_deref(),
+                "success_if",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::SkipIf,
+                skip_if.as_deref(),
+                "skip_if",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::WhileTrue,
+                while_true.as_deref(),
+                "while_true",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::OnlyIf,
+                only_if.as_deref(),
+                "only_if",
+                path,
+                ctx.registry,
+            )?;
             if let Some(spec) = on_start {
                 let hook = match spec.as_ref() {
                     PreconditionActionSpec::Script(script) => ctx
@@ -1171,6 +1174,21 @@ enum PreconditionSlot {
     SkipIf,
     WhileTrue,
     OnlyIf,
+}
+
+fn apply_precondition_field<W: 'static>(
+    preconditions: Preconditions<W>,
+    slot: PreconditionSlot,
+    spec: Option<&PreconditionExprSpec>,
+    field: &str,
+    path: &str,
+    registry: &NodeRegistry<W>,
+) -> Result<Preconditions<W>, ConfigBuildError> {
+    let Some(spec) = spec else {
+        return Ok(preconditions);
+    };
+    apply_precondition(preconditions, slot, spec, registry)
+        .map_err(|error| error.at(format!("{path}.{field}")))
 }
 
 fn apply_precondition<W: 'static>(

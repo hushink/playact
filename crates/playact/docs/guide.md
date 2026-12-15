@@ -56,12 +56,14 @@ not sleep, block, or start a hidden thread:
 `Running` also means "this subtree can be interrupted". The engine may call
 `abort` and then `reset` on it when a higher-priority branch preempts it.
 
-`Skipped` means "this node did not run in this activation". It is distinct from
-`Failure`: composites treat a skipped child as neutral and move on rather than
-failing the branch. `Status::is_completed()` is true only for `Success` and
-`Failure`; `Status::is_terminal()` is true for every non-`Running` status.
-Preconditions and other skip-aware nodes produce `Skipped`, while
-`Guard`, `While`, and `Condition` keep their original `Failure` semantics.
+`Skipped` means "neither success nor failure": a precondition or skip-aware
+node may return it without ticking the node, and `while_true` returns it after
+aborting a `Running` child. It is distinct from `Failure`: composites treat a
+skipped child as neutral and move on rather than failing the branch.
+`Status::is_completed()` is true only for `Success` and `Failure`;
+`Status::is_terminal()` is true for every non-`Running` status. Preconditions
+and other skip-aware nodes produce `Skipped`, while `Guard`, `While`, and
+`Condition` keep their original `Failure` semantics.
 
 ## 3. Your first tree
 
@@ -290,7 +292,8 @@ Useful stateful decorators:
 
 - `Cooldown`: after a success by default, blocks the child for a duration; use
   `CooldownTrigger::Failure` / `Any` (builder `cooldown_on_failure` /
-  `cooldown_on_any`) to trigger on other terminal statuses.
+  `cooldown_on_any`) to trigger on other completed statuses (`Success`/`Failure`;
+  `Skipped` does not trigger).
 - `Throttle`: limits terminal results to a quota per time window.
 - `Limiter`: caps terminal results per activation.
 - `Repeat`: runs the child a fixed number of successful times.
@@ -316,9 +319,9 @@ use playact::prelude::*;
 let mut tree = BehaviorTreeBuilder::<World>::new("attack")
     .precondition(
         Preconditions::new()
-            .failure_if(|ctx| ctx.world().stunned)
-            .only_if(|ctx| ctx.world().has_target)
-            .while_true(|ctx| ctx.world().target_alive)
+            .failure_if(|ctx| ctx.world_ref().stunned)
+            .only_if(|ctx| ctx.world_ref().has_target)
+            .while_true(|ctx| ctx.world_ref().target_alive)
             .on_start(|ctx| {
                 ctx.world().attacks += 1;
                 Status::Success
@@ -330,14 +333,16 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 
 - `failure_if(true)` returns `Failure`; `success_if(true)` returns `Success`.
 - `skip_if(true)` / `only_if(false)` / `while_true(false)` return `Skipped`.
-- `while_true` is also re-evaluated while the child is `Running`; if it turns
-  false, the child is aborted (`AbortReason::Precondition`) and the wrapper
-  returns `Skipped`.
+- `while_true` is also re-evaluated while the child is `Running` or an `on_start`
+  hook is retrying; if it turns false, the running child or hook is aborted
+  (`AbortReason::Precondition`) and the wrapper returns `Skipped`.
 - `on_start` runs once before the first child tick of each activation. `Success`
   continues to the child, `Running` retries the hook next tick, and
   `Failure`/`Skipped` end the activation.
-- Precondition wrappers are transparent: `name`, `kind`, `id`, `children`,
-  `describe`, traces, and snapshots behave as if the child were unwrapped.
+- Precondition wrappers are transparent to `name`, `kind`, `id`, `children`,
+  `describe`, and traces. Snapshots also include the wrapper's activation state,
+  so a snapshot can only be restored into a tree with the same preconditioned
+  wrapper structure; wrapped and unwrapped snapshots are not interchangeable.
 
 The `bt!` macro provides `precondition <expr>` and the shorthand decorators
 `failure_if`, `success_if`, `skip_if`, `while_true`, `only_if`, and `on_start`,

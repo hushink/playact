@@ -8,10 +8,12 @@ use core::fmt;
 /// nodes and execution nodes: composites orchestrate control flow solely from
 /// it and do not care about the concrete business logic.
 ///
-/// `Skipped` means the node was deliberately not executed, for example because
-/// a precondition failed. It is neither a success nor a failure; composites
-/// decide how it propagates. `Idle` is a lifecycle state (a node has not been
-/// started or has been halted), not a tick return value.
+/// `Skipped` means the node produced neither `Success` nor `Failure`, for
+/// example because a precondition skipped it. It is neither a success nor a
+/// failure; composites decide how it propagates. A `while_true` precondition can
+/// also abort a `Running` child and return `Skipped`. `Idle` is a lifecycle
+/// state (a node has not been started or has been halted), not a tick return
+/// value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 #[cfg_attr(

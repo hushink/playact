@@ -6,9 +6,10 @@
 //! `failure_if` → `success_if` → `skip_if` → `while_true` → `only_if` →
 //! `on_start`.
 //!
-//! `while_true` is also evaluated while the wrapped child is `Running`; when it
-//! becomes false the child is aborted and the node returns [`Status::Skipped`].
-//! All other preconditions are evaluated only when the node is idle or skipped.
+//! `while_true` is also evaluated while the wrapped child is `Running` or an
+//! `on_start` hook is retrying; when it becomes false the running child or hook
+//! is aborted and the node returns [`Status::Skipped`]. All other preconditions
+//! are evaluated only when the node is idle or skipped.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -21,6 +22,8 @@ use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
 use crate::trace::AbortReason;
+#[cfg(feature = "config")]
+use crate::trace::PRECONDITION_HOOK_PATH_INDEX;
 
 type PredicateFn<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static>;
 type OnStartFn<W> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static>;
@@ -42,17 +45,17 @@ impl<W> OnStart<W> {
         match self {
             Self::Closure(hook) => hook(ctx),
             #[cfg(feature = "config")]
-            Self::Node(node) => node.tick(ctx),
+            Self::Node(node) => ctx.tick_hook(PRECONDITION_HOOK_PATH_INDEX, node),
         }
     }
 
-    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+    fn abort(&mut self, ctx: &mut Context<'_, W>, reason: AbortReason) {
         #[cfg(feature = "config")]
         if let Self::Node(node) = self {
-            node.abort(ctx);
+            ctx.abort_hook(PRECONDITION_HOOK_PATH_INDEX, node, reason);
         }
         #[cfg(not(feature = "config"))]
-        let _ = ctx;
+        let _ = (ctx, reason);
     }
 
     fn reset(&mut self) {
@@ -235,9 +238,11 @@ impl<W: 'static> Preconditions<W> {
 fn evaluate<W>(
     predicate: &mut Predicate<W>,
     ctx: &mut Context<'_, W>,
-    _name: &str,
-    _kind: Kind,
+    name: &str,
+    kind: Kind,
 ) -> Result<bool, Status> {
+    #[cfg(not(feature = "config"))]
+    let _ = (name, kind);
     match predicate {
         Predicate::Closure(predicate) => Ok(predicate(ctx)),
         #[cfg(feature = "config")]
@@ -245,7 +250,7 @@ fn evaluate<W>(
             match ctx.with_blackboard(|board| expr.eval_condition(board)) {
                 Ok(value) => Ok(value),
                 Err(error) => {
-                    ctx.report_error(_name, _kind, error);
+                    ctx.report_error(name, kind, error);
                     Err(Status::Failure)
                 }
             }
@@ -253,11 +258,30 @@ fn evaluate<W>(
     }
 }
 
+fn gate<W>(
+    predicate: &mut Option<Predicate<W>>,
+    ctx: &mut Context<'_, W>,
+    name: &str,
+    kind: Kind,
+    triggers_on: bool,
+    result: Status,
+) -> Option<Status> {
+    let predicate = predicate.as_mut()?;
+    match evaluate(predicate, ctx, name, kind) {
+        Ok(value) if value == triggers_on => Some(result),
+        Ok(_) => None,
+        Err(status) => Some(status),
+    }
+}
+
 /// Wraps a node with BehaviorTree.CPP-style preconditions.
 ///
 /// The wrapper is transparent to `describe()`, tracing paths, children, and
-/// snapshots: it delegates the inner node's name, kind, identity, children, and
-/// state while evaluating preconditions before delegating `tick()`.
+/// identity: it delegates the inner node's name, kind, identity, and children
+/// while evaluating preconditions before delegating `tick()`. Snapshots also
+/// include the wrapper's activation flags, so restoring requires the same
+/// preconditioned wrapper structure; wrapped and unwrapped snapshots are not
+/// interchangeable.
 pub struct PreconditionedNode<W> {
     name: Option<String>,
     preconditions: Preconditions<W>,
@@ -297,6 +321,57 @@ impl<W: 'static> PreconditionedNode<W> {
         ctx.abort_current(&mut self.child, AbortReason::Precondition);
         self.running = false;
     }
+
+    fn abort_hook_active(&mut self, ctx: &mut Context<'_, W>, reason: AbortReason) {
+        if let Some(hook) = self.preconditions.on_start.as_mut() {
+            hook.abort(ctx, reason);
+            hook.reset();
+        }
+        self.hook_active = false;
+    }
+
+    fn encode_state(&self, child_state: Option<Vec<u8>>) -> Vec<u8> {
+        let hook_state = self
+            .preconditions
+            .on_start
+            .as_ref()
+            .and_then(OnStart::save_own_state);
+        state::encode(&(self.running, self.hook_active, child_state, hook_state))
+    }
+
+    fn load_state_with(
+        &mut self,
+        bytes: &[u8],
+        load_child: impl FnOnce(&mut BoxedNode<W>, &[u8]) -> bool,
+    ) -> bool {
+        let Some((running, hook_active, child_state, hook_state)) =
+            state::decode::<(bool, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if running && hook_active {
+            return false;
+        }
+        if self.preconditions.on_start.is_none() && (hook_active || hook_state.is_some()) {
+            return false;
+        }
+        if let Some(child_state) = child_state
+            && !load_child(&mut self.child, &child_state)
+        {
+            return false;
+        }
+        if let Some(hook_state) = hook_state {
+            let Some(hook) = self.preconditions.on_start.as_mut() else {
+                return false;
+            };
+            if !hook.load_own_state(&hook_state) {
+                return false;
+            }
+        }
+        self.running = running;
+        self.hook_active = hook_active;
+        true
+    }
 }
 
 impl<W: 'static> Node<W> for PreconditionedNode<W> {
@@ -305,54 +380,79 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
         let kind = self.child.kind();
 
         if self.running {
-            if let Some(predicate) = self.preconditions.while_true.as_mut() {
-                match evaluate(predicate, ctx, &name, kind) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.abort_running_child(ctx);
-                        return Status::Skipped;
-                    }
-                    Err(status) => {
-                        self.abort_running_child(ctx);
-                        return status;
-                    }
-                }
+            if let Some(status) = gate(
+                &mut self.preconditions.while_true,
+                ctx,
+                &name,
+                kind,
+                false,
+                Status::Skipped,
+            ) {
+                self.abort_running_child(ctx);
+                return status;
             }
-        } else if !self.hook_active {
-            if let Some(predicate) = self.preconditions.failure_if.as_mut() {
-                match evaluate(predicate, ctx, &name, kind) {
-                    Ok(true) => return Status::Failure,
-                    Ok(false) => {}
-                    Err(status) => return status,
-                }
+        } else if self.hook_active {
+            if let Some(status) = gate(
+                &mut self.preconditions.while_true,
+                ctx,
+                &name,
+                kind,
+                false,
+                Status::Skipped,
+            ) {
+                self.abort_hook_active(ctx, AbortReason::Precondition);
+                return status;
             }
-            if let Some(predicate) = self.preconditions.success_if.as_mut() {
-                match evaluate(predicate, ctx, &name, kind) {
-                    Ok(true) => return Status::Success,
-                    Ok(false) => {}
-                    Err(status) => return status,
-                }
+        } else {
+            if let Some(status) = gate(
+                &mut self.preconditions.failure_if,
+                ctx,
+                &name,
+                kind,
+                true,
+                Status::Failure,
+            ) {
+                return status;
             }
-            if let Some(predicate) = self.preconditions.skip_if.as_mut() {
-                match evaluate(predicate, ctx, &name, kind) {
-                    Ok(true) => return Status::Skipped,
-                    Ok(false) => {}
-                    Err(status) => return status,
-                }
+            if let Some(status) = gate(
+                &mut self.preconditions.success_if,
+                ctx,
+                &name,
+                kind,
+                true,
+                Status::Success,
+            ) {
+                return status;
             }
-            if let Some(predicate) = self.preconditions.while_true.as_mut() {
-                match evaluate(predicate, ctx, &name, kind) {
-                    Ok(true) => {}
-                    Ok(false) => return Status::Skipped,
-                    Err(status) => return status,
-                }
+            if let Some(status) = gate(
+                &mut self.preconditions.skip_if,
+                ctx,
+                &name,
+                kind,
+                true,
+                Status::Skipped,
+            ) {
+                return status;
             }
-            if let Some(predicate) = self.preconditions.only_if.as_mut() {
-                match evaluate(predicate, ctx, &name, kind) {
-                    Ok(true) => {}
-                    Ok(false) => return Status::Skipped,
-                    Err(status) => return status,
-                }
+            if let Some(status) = gate(
+                &mut self.preconditions.while_true,
+                ctx,
+                &name,
+                kind,
+                false,
+                Status::Skipped,
+            ) {
+                return status;
+            }
+            if let Some(status) = gate(
+                &mut self.preconditions.only_if,
+                ctx,
+                &name,
+                kind,
+                false,
+                Status::Skipped,
+            ) {
+                return status;
             }
         }
 
@@ -388,11 +488,7 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
             self.running = false;
         }
         if self.hook_active {
-            if let Some(hook) = self.preconditions.on_start.as_mut() {
-                hook.abort(ctx);
-                hook.reset();
-            }
-            self.hook_active = false;
+            self.abort_hook_active(ctx, AbortReason::Preempted);
         }
     }
 
@@ -454,90 +550,18 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        let hook_state = self
-            .preconditions
-            .on_start
-            .as_ref()
-            .and_then(OnStart::save_own_state);
-        Some(state::encode(&(
-            self.running,
-            self.hook_active,
-            self.child.save_own_state(),
-            hook_state,
-        )))
+        Some(self.encode_state(self.child.save_own_state()))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((running, hook_active, child_state, hook_state)) =
-            state::decode::<(bool, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(bytes)
-        else {
-            return false;
-        };
-        if running && hook_active {
-            return false;
-        }
-        if hook_active && self.preconditions.on_start.is_none() {
-            return false;
-        }
-        if let Some(child_state) = child_state
-            && !self.child.load_own_state(&child_state)
-        {
-            return false;
-        }
-        if let Some(hook_state) = hook_state {
-            let Some(hook) = self.preconditions.on_start.as_mut() else {
-                return false;
-            };
-            if !hook.load_own_state(&hook_state) {
-                return false;
-            }
-        }
-        self.running = running;
-        self.hook_active = hook_active;
-        true
+        self.load_state_with(bytes, |child, state| child.load_own_state(state))
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        let hook_state = self
-            .preconditions
-            .on_start
-            .as_ref()
-            .and_then(OnStart::save_own_state);
-        Some(state::encode(&(
-            self.running,
-            self.hook_active,
-            self.child.save_state(),
-            hook_state,
-        )))
+        Some(self.encode_state(self.child.save_state()))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((running, hook_active, child_state, hook_state)) =
-            state::decode::<(bool, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(bytes)
-        else {
-            return false;
-        };
-        if running && hook_active {
-            return false;
-        }
-        if hook_active && self.preconditions.on_start.is_none() {
-            return false;
-        }
-        if let Some(child_state) = child_state
-            && !self.child.load_state(&child_state)
-        {
-            return false;
-        }
-        if let Some(hook_state) = hook_state {
-            let Some(hook) = self.preconditions.on_start.as_mut() else {
-                return false;
-            };
-            if !hook.load_own_state(&hook_state) {
-                return false;
-            }
-        }
-        self.running = running;
-        self.hook_active = hook_active;
-        true
+        self.load_state_with(bytes, |child, state| child.load_state(state))
     }
 }

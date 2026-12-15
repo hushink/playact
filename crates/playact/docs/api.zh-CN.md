@@ -74,7 +74,7 @@ impl Default for World {
 | `Success` | 完成且成功 | `is_success()` |
 | `Failure` | 失败且不应继续 | `is_failure()` |
 | `Running` | 未完成，下次继续 | `is_running()` |
-| `Skipped` | 本次激活未执行；对组合节点是中性结果 | `is_skipped()` |
+| `Skipped` | 未产生 `Success`/`Failure` 的跳过结果；对组合节点是中性结果 | `is_skipped()` |
 
 ```rust
 let world = World::default();
@@ -84,8 +84,10 @@ assert!(Status::Skipped.is_terminal());
 ```
 
 `Status::is_completed()` 仅对 `Success` / `Failure` 为 true；`Status::is_terminal()`
-对所有非 `Running` 状态（`Success`、`Failure`、`Skipped`）都为 true。`Status`
-刻意不包含 `Idle`：空闲/停止是树的生命周期状态，`tick` 只返回上述四种状态之一。
+对所有非 `Running` 状态（`Success`、`Failure`、`Skipped`）都为 true。`Skipped`
+既可能在 tick 子节点前返回，也可能在 abort 一个 `Running` 子节点后返回（例如
+`while_true`）。`Status` 刻意不包含 `Idle`：空闲/停止是树的生命周期状态，`tick`
+只返回上述四种状态之一。
 
 ### `Node<W>`
 
@@ -448,7 +450,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 | `EntryAction` | 每次激活首次 tick 子节点前运行 action；`Running` 会重试，`Failure` 跳过子节点 | 延迟初始化、一次性设置 |
 | `ExitAction` | 子节点终态或被 abort 时运行 action（忽略其返回状态） | 清理、释放锁/瞄准状态 |
 | `StatusMap` | 将子节点 Success/Failure/Running/Skipped 映射为指定状态；Running 映射到终态时会先 abort 子节点 | 适配状态约定、把 Running 当作 Success/Failure |
-| `PreconditionedNode` | 按 `failure_if → success_if → skip_if → while_true → only_if → on_start` 顺序求值；透明包装层 | 跳过/失败/成功门控，BehaviorTree.CPP 风格前置条件 |
+| `PreconditionedNode` | 按 `failure_if → success_if → skip_if → while_true → only_if → on_start` 顺序求值；对 describe/trace/children/id 透明，快照要求相同包装层结构 | 跳过/失败/成功门控，BehaviorTree.CPP 风格前置条件 |
 | `OnAnyBroadcastEvent(keys)` | 任一广播通道收到事件时 abort 运行中的子节点 | 多路信号中断 |
 
 `CooldownTrigger` 支持 `Success`（默认）、`Failure` 与 `Any`；可用 builder
@@ -622,7 +624,7 @@ Builder 方法 `.async_sequence`、`.async_fallback`、`.async_parallel`、
 `Context::wake_notifier()`；返回 `false`（默认）的任务保持轮询语义。
 
 由真实节点构建的 entry/exit 钩子节点也会像普通子节点一样产生追踪事件，其路径以
-`trace::ENTRY_HOOK_PATH_INDEX` 或 `trace::EXIT_HOOK_PATH_INDEX` 结尾，与包装的子节点区分。
+`trace::ENTRY_HOOK_PATH_INDEX` 或 `trace::EXIT_HOOK_PATH_INDEX` 结尾，与包装的子节点区分。配置生成的 `PreconditionedNode` 的 `on_start` 钩子使用 `trace::PRECONDITION_HOOK_PATH_INDEX`。
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("remote")
@@ -1602,7 +1604,7 @@ if !snapshot_diff.is_empty() || !id_diff.is_empty() {
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`TreeSnapshotDiff`、`NodeIdSnapshot`、`NodeIdSnapshotDiff`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |
-| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`SERVICE_PATH_PREFIX`、`ENTRY_HOOK_PATH_INDEX`、`EXIT_HOOK_PATH_INDEX`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
+| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`SERVICE_PATH_PREFIX`、`ENTRY_HOOK_PATH_INDEX`、`EXIT_HOOK_PATH_INDEX`、`PRECONDITION_HOOK_PATH_INDEX`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`、`InspectorServer` |
 | `config` | `TreeSpec`、`NodeRegistry`、`FsIncludeResolver`、`ConfigMigrator`、`ValidationLimits` |

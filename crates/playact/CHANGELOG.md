@@ -12,13 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(status)* add `Status::Skipped`, `is_skipped()`, `is_completed()`, and mark `Status` non-exhaustive
 - *(precondition)* add BehaviorTree.CPP 4.x `Preconditions` / `PreconditionedNode`, builder and `bt!` macros, config `preconditioned` node, and `AbortReason::Precondition`
 - *(nodes)* propagate `Skipped` through composites, decorators, async nodes, `StatusMap`, and config `status_map`
-- *(observability)* track skipped counts in `StatsTracer` and inspector
+- *(observability)* track skipped counts in `StatsTracer`, `NodeStats::skipped`, and inspector; trace configured `on_start` hooks with `PRECONDITION_HOOK_PATH_INDEX`
 
 ### Changed
 
-- *(snapshot)* update state encodings for skip-aware composites and async nodes (incompatible with 0.5 snapshots)
+- *(snapshot)* update state encodings for skip-aware composites and async nodes; bump `SNAPSHOT_VERSION` and `NODE_ID_SNAPSHOT_VERSION` to 2 (0.5 snapshots rejected); `PreconditionedNode` snapshots require the same wrapper structure
 - *(status)* `is_terminal()` now includes `Skipped`; use `is_completed()` for `Success`/`Failure` only
 - *(nodes)* `Guard`, `While`, and `Condition` retain their existing `Failure` semantics
+
+### Fixed
+
+- *(nodes)* reset `Repeat`, `Retry`, and `RetryBackoff` progress counters when `Skipped` ends a partial activation
+- *(precondition)* re-evaluate `while_true` while `on_start` is `Running` and abort the hook with `Skipped` when it turns false
 
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 

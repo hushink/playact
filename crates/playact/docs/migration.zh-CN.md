@@ -191,8 +191,15 @@ let id = board.on_change_key(&HP, move |_change| {
   `status_map_with_skipped` 与配置字段 `skipped`。原四参数
   `status_map(success, failure, running, ..)` 保持 `Skipped` 原样透传。
 - **部分节点快照状态格式变更**：`Sequence`、`Selector`、`After`、
-  `RandomSequence`、`WeightedRandomSequence` 以及异步组合/竞速节点。0.5 写入的这些
-  节点快照与 0.6 状态编码不兼容，请重新创建或保持版本匹配。
+  `RandomSequence`、`WeightedRandomSequence` 以及异步组合/竞速节点。
+  `SNAPSHOT_VERSION` 与 `NODE_ID_SNAPSHOT_VERSION` 已提升为 `2`，0.5 写入的快照会
+  在恢复时以 `UnsupportedVersion` 被拒绝；请重新创建或保持版本匹配。
+  `PreconditionedNode` 也会在快照中保存自身激活状态，因此恢复时要求相同的
+  precondition 包装层结构（带包装与不带包装的快照不能互换）。
+- **`NodeStats` 新增公开字段 `skipped`**，会破坏结构体字面量构造与穷尽解构；请通过
+  方法访问 `NodeStats` 字段或补上新字段。
+- **`StatusSpec` 新增 `Skipped`** 用于配置状态映射；应用代码中的穷尽 `match` 需要
+  补上分支或通配符。
 - **`Skipped` 在组合节点中是中性结果，不是失败。** `Sequence` /
   `ReactiveSequence` 跳过该子节点并继续，全部子节点都跳过时返回 `Skipped`；
   `Selector` / `ReactiveSelector` 尝试下一个子节点，仅全部跳过时返回 `Skipped`。
@@ -245,10 +252,11 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 ```
 
 求值顺序为 `failure_if → success_if → skip_if → while_true → only_if →
-on_start`。`while_true` 在子节点 `Running` 期间会重新求值；变为 false 时以
-`AbortReason::Precondition` abort 子节点并返回 `Skipped`。`on_start` 返回
-`Success` 继续，返回 `Running` 下一帧重试钩子，返回 `Failure`/`Skipped` 结束本次
-激活。包装层对名称、kind、ID、子节点、描述、trace 与快照透明。
+on_start`。`while_true` 在子节点 `Running` 或 `on_start` 钩子重试期间会重新求值；
+变为 false 时以 `AbortReason::Precondition` abort 子节点或钩子并返回 `Skipped`。
+`on_start` 返回 `Success` 继续，返回 `Running` 下一帧重试钩子，返回
+`Failure`/`Skipped` 结束本次激活。包装层对名称、kind、ID、子节点、描述与 trace
+透明；快照会保存包装层的激活状态，恢复时要求相同的包装层结构。
 
 配置 `preconditioned` 节点支持内联表达式字符串或已注册的谓词/action；构建错误带
 字段路径，表达式求值错误会先上报再按 `Failure` fail-closed，绝不会变成 `Skipped`。
@@ -261,8 +269,11 @@ on_start`。`while_true` 在子节点 `Running` 期间会重新求值；变为 f
 3. 穷尽的 `AbortReason` match 补上 `AbortReason::Precondition`。
 4. 检查 `StatusMap` / 配置 `status_map`；需要拦截跳过结果时配置 `map_skipped` 或
    `skipped` 字段。
-5. 检查 0.5 生成、涉及状态编码变更节点的快照与 checkpoint。
-6. 需要跳过/失败/成功门控时优先使用 precondition，不要复用语义未变的
+5. 重新生成 0.5 生成的快照与 checkpoint：`SNAPSHOT_VERSION` 与
+   `NODE_ID_SNAPSHOT_VERSION` 现为 `2`，恢复会拒绝版本 `1`。
+6. 快照恢复与热重载状态保留期间保持 `PreconditionedNode` 包装层结构一致；带包装
+   与不带包装的快照不能互换。
+7. 需要跳过/失败/成功门控时优先使用 precondition，不要复用语义未变的
    `Guard`/`While`。
 
 ## 4. 快速迁移示例：共享战斗状态

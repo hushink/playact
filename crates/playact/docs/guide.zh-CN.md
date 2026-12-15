@@ -52,11 +52,12 @@ playact = { version = "0.5", default-features = false }
 `Running` 同时意味着“这棵子树可以被中断”。更高优先级分支抢占时，引擎可能对它
 调用 `abort`，随后调用 `reset`。
 
-`Skipped` 表示“本次激活该节点没有执行”。它与 `Failure` 不同：组合节点把被跳过的
-子节点视为中性结果并继续，而不是让分支失败。`Status::is_completed()` 仅在
-`Success`/`Failure` 时为真，`Status::is_terminal()` 对所有非 `Running` 状态为真。
-Precondition 等感知跳过的节点产生 `Skipped`，而 `Guard`、`While`、`Condition`
-保持原有的 `Failure` 语义。
+`Skipped` 表示“既不是成功也不是失败”：precondition 或感知跳过的节点可以不 tick
+该节点直接返回它，`while_true` 也会在 abort 运行中的子节点后返回它。它与
+`Failure` 不同：组合节点把被跳过的子节点视为中性结果并继续，而不是让分支失败。
+`Status::is_completed()` 仅在 `Success`/`Failure` 时为真，
+`Status::is_terminal()` 对所有非 `Running` 状态为真。Precondition 等感知跳过的
+节点产生 `Skipped`，而 `Guard`、`While`、`Condition` 保持原有的 `Failure` 语义。
 
 ## 3. 第一棵树
 
@@ -270,7 +271,8 @@ tree.tick(&mut world, Time::from_millis(1_000, 16));
 常用有状态装饰器：
 
 - `Cooldown`：默认子节点成功后阻止再次执行；可用 `CooldownTrigger::Failure` / `Any`
-  （builder `cooldown_on_failure` / `cooldown_on_any`）在其他终态触发。
+  （builder `cooldown_on_failure` / `cooldown_on_any`）在其他完成状态（`Success`/
+  `Failure`；`Skipped` 不触发）触发。
 - `Throttle`：按时间窗口限制终态次数。
 - `Limiter`：每次激活限制终态次数。
 - `Repeat`：要求子节点成功固定次数。
@@ -293,9 +295,9 @@ use playact::prelude::*;
 let mut tree = BehaviorTreeBuilder::<World>::new("attack")
     .precondition(
         Preconditions::new()
-            .failure_if(|ctx| ctx.world().stunned)
-            .only_if(|ctx| ctx.world().has_target)
-            .while_true(|ctx| ctx.world().target_alive)
+            .failure_if(|ctx| ctx.world_ref().stunned)
+            .only_if(|ctx| ctx.world_ref().has_target)
+            .while_true(|ctx| ctx.world_ref().target_alive)
             .on_start(|ctx| {
                 ctx.world().attacks += 1;
                 Status::Success
@@ -307,12 +309,14 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 
 - `failure_if(true)` 返回 `Failure`；`success_if(true)` 返回 `Success`。
 - `skip_if(true)` / `only_if(false)` / `while_true(false)` 返回 `Skipped`。
-- `while_true` 在子节点 `Running` 期间也会重新求值；变为 false 时 abort 子节点
-  （`AbortReason::Precondition`）并返回 `Skipped`。
+- `while_true` 在子节点 `Running` 或 `on_start` 钩子重试期间也会重新求值；变为
+  false 时 abort 运行中的子节点或钩子（`AbortReason::Precondition`）并返回
+  `Skipped`。
 - `on_start` 每次激活中、子节点首次 tick 前执行一次。`Success` 继续执行子节点，
   `Running` 下一帧重试钩子，`Failure`/`Skipped` 结束本次激活。
-- precondition 包装层是透明的：`name`、`kind`、`id`、`children`、`describe`、
-  trace 和快照都表现得像直接包装子节点。
+- precondition 包装层对 `name`、`kind`、`id`、`children`、`describe` 与 trace
+  透明。快照还会保存包装层的激活状态，因此快照只能恢复到具有相同 precondition
+  包装层结构的树中；带包装与不带包装的快照不能互换。
 
 `bt!` 宏提供 `precondition <expr>` 以及 `failure_if`、`success_if`、`skip_if`、
 `while_true`、`only_if`、`on_start` 简写装饰器，例如

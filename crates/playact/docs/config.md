@@ -436,7 +436,9 @@ original semantics (a false guard/while condition fails rather than skips).
 accepts an inline expression-script string or
 `{"action": "name", "params": {...}}` referencing a registered action. `Running`
 from `on_start` retries the hook on the next tick; `Failure`/`Skipped` ends the
-activation without ticking the child. Build errors are reported with the field
+activation without ticking the child. `while_true` is also re-evaluated while an
+`on_start` hook retries; a false result aborts the hook and returns `Skipped`.
+Build errors are reported with the field
 path (for example `root.only_if`), and expression evaluation errors are
 reported through the context error channel and fail closed as `Failure`, never
 as `Skipped`.

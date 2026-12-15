@@ -84,9 +84,10 @@ pub enum Status {
 `Status` 是节点之间唯一的控制流协议。业务错误由动作映射成 `Failure`；诊断信息
 交给 `Tracer`。
 
-- `Skipped` 表示节点被有意跳过（例如 precondition 不满足）。它既不是成功也不是
-  失败：`is_completed()` 仅对 `Success`/`Failure` 为真，而 `is_terminal()` 对成功、
-  失败与跳过都为真。
+- `Skipped` 表示节点既没有产生 `Success` 也没有产生 `Failure`，例如被 precondition
+  跳过，或 `while_true` 在 abort 运行中的子节点后返回它。它既不是成功也不是失败：
+  `is_completed()` 仅对 `Success`/`Failure` 为真，而 `is_terminal()` 对成功、失败
+  与跳过都为真。
 - `Idle` 是生命周期状态（尚未启动或已 halt），由 `Option<Status>` / 节点内部状态
   表示，`tick()` 永远不会返回 `Idle`。
 - `Skipped` 在组合节点中的语义：
@@ -115,12 +116,15 @@ pub enum Status {
 | `failure_if` | 为真时立即返回 `Failure` |
 | `success_if` | 为真时立即返回 `Success` |
 | `skip_if` | 为真时返回 `Skipped` |
-| `while_true` | 启动前为假返回 `Skipped`；运行中变为假时以 `AbortReason::Precondition` abort 子节点并返回 `Skipped` |
+| `while_true` | 启动前为假返回 `Skipped`；运行中（或 `on_start` 钩子重试中）变为假时以 `AbortReason::Precondition` abort 子节点或钩子并返回 `Skipped` |
 | `only_if` | 为假时返回 `Skipped` |
 | `on_start` | 每次激活首次 tick 子节点前运行钩子（`Success` 继续，`Running` 重试，`Failure`/`Skipped` 终止） |
 
-求值顺序如上。除 `while_true` 外，其他前置条件只在节点处于 idle/skipped 时求值。
-包装层对 `describe()`、trace 路径、children、id 与快照保持透明。
+求值顺序如上。除 `while_true` 外，其他前置条件只在节点处于 idle/skipped 时求值；
+`while_true` 在 `on_start` 钩子重试期间也会重新求值。包装层对 `describe()`、
+trace 路径、children 与 id 保持透明。快照还会保存包装层的激活状态，因此恢复时
+要求相同的 precondition 包装层结构；带包装与不带包装的快照不能互换。配置生成的
+`on_start` 节点钩子使用 `trace::PRECONDITION_HOOK_PATH_INDEX` 生成追踪事件。
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("attack")
@@ -330,7 +334,7 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 
 - `Cooldown` 默认在子节点成功后开始计时；`CooldownTrigger::Failure` / `Any`
   （builder `.cooldown_on_failure` / `.cooldown_on_any` 或配置 `trigger`）可选择
-  其他终态触发。`Any` 只匹配 `Success`/`Failure`，`Skipped` 不触发冷却。
+  其他完成状态触发。`Any` 只匹配 `Success`/`Failure`，`Skipped` 不触发冷却。
 - `Inverter` 原样传播 `Skipped`；`AlwaysSucceed`/`AlwaysFail` 分别把 `Skipped`
   映射为 `Success`/`Failure`。
 - `Repeat`、`Retry` 与 `RetryBackoff` 立即传播 `Skipped` 且不计尝试次数，并 reset
@@ -341,7 +345,8 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 - `EntryAction` 每次激活首次 tick 子节点前运行钩子（`Running` 重试钩子，
   `Failure`/`Skipped` 跳过子节点）；`ExitAction` 在子节点终态或 abort 时运行钩子
   （忽略其返回状态）。由真实节点构建的钩子会以 `trace::ENTRY_HOOK_PATH_INDEX` /
-  `trace::EXIT_HOOK_PATH_INDEX` 产生追踪事件。
+  `trace::EXIT_HOOK_PATH_INDEX` 产生追踪事件；配置生成的 `PreconditionedNode` 的
+  `on_start` 钩子使用 `trace::PRECONDITION_HOOK_PATH_INDEX`。
 - `StatusMap` 将 Success/Failure/Running/Skipped 映射为指定状态；Running 映射到
   终态（含 `Skipped`）时会先 abort 并 reset 子节点。可选用
   `.status_map_with_skipped(...)` / `.map_skipped(...)` 或配置 `"skipped"`。

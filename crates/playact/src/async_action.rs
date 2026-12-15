@@ -692,7 +692,7 @@ pub struct AsyncSequence<W> {
     current: usize,
     task: Option<Box<dyn AsyncTask>>,
     pending_task_state: Option<Vec<u8>>,
-    saw_non_skipped: bool,
+    saw_success: bool,
 }
 
 impl<W> AsyncSequence<W> {
@@ -705,7 +705,7 @@ impl<W> AsyncSequence<W> {
             current: 0,
             task: None,
             pending_task_state: None,
-            saw_non_skipped: false,
+            saw_success: false,
         }
     }
 
@@ -725,13 +725,13 @@ impl<W> AsyncSequence<W> {
         Some(state::encode(&(
             ASYNC_COMPOSITE_STATE_VERSION,
             self.current,
-            self.saw_non_skipped,
+            self.saw_success,
             task_state,
         )))
     }
 
     fn decode_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((version, current, saw_non_skipped, task_state)) =
+        let Some((version, current, saw_success, task_state)) =
             state::decode::<(u8, usize, bool, Option<Vec<u8>>)>(bytes)
         else {
             return false;
@@ -749,7 +749,7 @@ impl<W> AsyncSequence<W> {
         }
         self.current = current;
         self.pending_task_state = task_state;
-        self.saw_non_skipped = saw_non_skipped;
+        self.saw_success = saw_success;
         true
     }
 }
@@ -792,12 +792,12 @@ impl<W> Node<W> for AsyncSequence<W> {
                     return Status::Running;
                 }
                 Status::Success => {
-                    self.saw_non_skipped = true;
+                    self.saw_success = true;
                     self.task = None;
                     self.current += 1;
                     if self.current >= self.steps.len() {
                         self.current = 0;
-                        self.saw_non_skipped = false;
+                        self.saw_success = false;
                         return Status::Success;
                     }
                 }
@@ -805,13 +805,13 @@ impl<W> Node<W> for AsyncSequence<W> {
                     self.task = None;
                     self.current += 1;
                     if self.current >= self.steps.len() {
-                        let result = if self.saw_non_skipped {
+                        let result = if self.saw_success {
                             Status::Success
                         } else {
                             Status::Skipped
                         };
                         self.current = 0;
-                        self.saw_non_skipped = false;
+                        self.saw_success = false;
                         self.pending_task_state = None;
                         return result;
                     }
@@ -820,7 +820,7 @@ impl<W> Node<W> for AsyncSequence<W> {
                     self.task = None;
                     self.current = 0;
                     self.pending_task_state = None;
-                    self.saw_non_skipped = false;
+                    self.saw_success = false;
                     return Status::Failure;
                 }
             }
@@ -829,7 +829,7 @@ impl<W> Node<W> for AsyncSequence<W> {
 
     fn abort(&mut self, _ctx: &mut Context<'_, W>) {
         self.current = 0;
-        self.saw_non_skipped = false;
+        self.saw_success = false;
         self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
@@ -868,7 +868,7 @@ impl<W> Node<W> for AsyncSequence<W> {
 impl<W> AsyncSequence<W> {
     fn abort_state(&mut self) {
         self.current = 0;
-        self.saw_non_skipped = false;
+        self.saw_success = false;
         self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
@@ -888,7 +888,7 @@ pub struct AsyncFallback<W> {
     current: usize,
     task: Option<Box<dyn AsyncTask>>,
     pending_task_state: Option<Vec<u8>>,
-    saw_non_skipped: bool,
+    saw_failure: bool,
 }
 
 impl<W> AsyncFallback<W> {
@@ -901,7 +901,7 @@ impl<W> AsyncFallback<W> {
             current: 0,
             task: None,
             pending_task_state: None,
-            saw_non_skipped: false,
+            saw_failure: false,
         }
     }
 
@@ -921,13 +921,13 @@ impl<W> AsyncFallback<W> {
         Some(state::encode(&(
             ASYNC_COMPOSITE_STATE_VERSION,
             self.current,
-            self.saw_non_skipped,
+            self.saw_failure,
             task_state,
         )))
     }
 
     fn decode_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((version, current, saw_non_skipped, task_state)) =
+        let Some((version, current, saw_failure, task_state)) =
             state::decode::<(u8, usize, bool, Option<Vec<u8>>)>(bytes)
         else {
             return false;
@@ -942,14 +942,14 @@ impl<W> AsyncFallback<W> {
         }
         self.clear_runtime();
         self.current = current;
-        self.saw_non_skipped = saw_non_skipped;
+        self.saw_failure = saw_failure;
         self.pending_task_state = task_state;
         true
     }
 
     fn clear_runtime(&mut self) {
         self.current = 0;
-        self.saw_non_skipped = false;
+        self.saw_failure = false;
         self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
@@ -997,7 +997,7 @@ impl<W> Node<W> for AsyncFallback<W> {
                 Status::Success => {
                     self.task = None;
                     self.current = 0;
-                    self.saw_non_skipped = false;
+                    self.saw_failure = false;
                     self.pending_task_state = None;
                     return Status::Success;
                 }
@@ -1005,24 +1005,24 @@ impl<W> Node<W> for AsyncFallback<W> {
                     self.task = None;
                     self.current += 1;
                     if self.current >= self.steps.len() {
-                        let result = if self.saw_non_skipped {
+                        let result = if self.saw_failure {
                             Status::Failure
                         } else {
                             Status::Skipped
                         };
                         self.current = 0;
-                        self.saw_non_skipped = false;
+                        self.saw_failure = false;
                         self.pending_task_state = None;
                         return result;
                     }
                 }
                 Status::Failure => {
                     self.task = None;
-                    self.saw_non_skipped = true;
+                    self.saw_failure = true;
                     self.current += 1;
                     if self.current >= self.steps.len() {
                         self.current = 0;
-                        self.saw_non_skipped = false;
+                        self.saw_failure = false;
                         self.pending_task_state = None;
                         return Status::Failure;
                     }
@@ -1237,11 +1237,10 @@ impl<W> Node<W> for AsyncParallel<W> {
             self.clear_runtime();
             return Status::Skipped;
         }
-        let effective_successes = match self.success {
-            Threshold::All => successes + skipped,
-            Threshold::Any | Threshold::AtLeast(_) => successes,
-        };
-        if self.success.is_satisfied(effective_successes, total) {
+        if self
+            .success
+            .is_satisfied_with_skipped(successes, skipped, total)
+        {
             self.clear_runtime();
             return Status::Success;
         }

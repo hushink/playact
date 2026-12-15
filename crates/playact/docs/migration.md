@@ -203,8 +203,16 @@ These are additive or behavior clarifications worth checking during an upgrade:
   ..)` keeps `Skipped` unchanged.
 - **Snapshot state format changed** for `Sequence`, `Selector`, `After`,
   `RandomSequence`, `WeightedRandomSequence`, and the async composite/race
-  nodes. Snapshots written by 0.5 for those nodes are not compatible with the
-  0.6 state encoding; re-create them or keep to a matching version.
+  nodes. `SNAPSHOT_VERSION` and `NODE_ID_SNAPSHOT_VERSION` were bumped to `2`,
+  so snapshots written by 0.5 are rejected at restore with `UnsupportedVersion`;
+  re-create them or keep to a matching version. `PreconditionedNode` also stores
+  its activation state in snapshots, so restore requires the same preconditioned
+  wrapper structure (wrapped and unwrapped snapshots are not interchangeable).
+- **`NodeStats` gained a public `skipped` field**, breaking struct literals and
+  exhaustive destructuring; use `NodeStats` fields through methods or add the
+  new field.
+- **`StatusSpec` gained `Skipped`** for configuration status mappings; add a
+  wildcard arm to exhaustive matches in application code.
 - **Skipped is neutral in composites, not a failure.** `Sequence` and
   `ReactiveSequence` skip the child and continue; if every child is skipped the
   composite returns `Skipped`. `Selector` / `ReactiveSelector` try the next
@@ -262,12 +270,13 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 ```
 
 Evaluation order is `failure_if → success_if → skip_if → while_true → only_if →
-on_start`. `while_true` is re-evaluated for a running child: when it becomes
-false the child is aborted with `AbortReason::Precondition` and the wrapper
-returns `Skipped`. `on_start` returns `Success` to proceed, `Running` to retry
-the hook next tick, and `Failure`/`Skipped` to end the activation. The wrapper
-is transparent for names, kinds, IDs, children, descriptions, traces, and
-snapshots.
+on_start`. `while_true` is re-evaluated for a running child or a retrying
+`on_start` hook: when it becomes false the child or hook is aborted with
+`AbortReason::Precondition` and the wrapper returns `Skipped`. `on_start`
+returns `Success` to proceed, `Running` to retry the hook next tick, and
+`Failure`/`Skipped` to end the activation. The wrapper is transparent for
+names, kinds, IDs, children, descriptions, and traces; snapshots include the
+wrapper's activation state and require the same wrapper structure on restore.
 
 Config `preconditioned` nodes accept inline expression strings or registered
 predicates/actions; build errors carry the field path and expression evaluation
@@ -281,9 +290,12 @@ errors are reported and fail closed as `Failure` (never `Skipped`).
 3. Add `AbortReason::Precondition` to exhaustive `AbortReason` matches.
 4. Review `StatusMap`/config `status_map` users; opt into `map_skipped` or the
    `skipped` field if skipped children should not pass through unchanged.
-5. Re-check snapshots and checkpoints created by 0.5 for the changed node state
-   encodings.
-6. Prefer preconditions for skip/fail/succeed guards instead of overloading
+5. Re-create 0.5 snapshots and checkpoints: `SNAPSHOT_VERSION` and
+   `NODE_ID_SNAPSHOT_VERSION` are now `2` and restore rejects version `1`.
+6. Keep `PreconditionedNode` wrapper structure stable across snapshot restore
+   and hot reload state preservation; wrapped and unwrapped snapshots are not
+   interchangeable.
+7. Prefer preconditions for skip/fail/succeed guards instead of overloading
    `Guard`/`While`, whose failure semantics did not change.
 
 ## 4. Quick migration example: shared combat state
