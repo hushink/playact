@@ -97,9 +97,9 @@ shared-blackboard upgrades) · [engineering notes](crates/playact/docs/engineeri
 
 | Area | Included |
 |---|---|
-| Core | `Status`, `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind` |
+| Core | `Status` (`Success`/`Failure`/`Running`/`Skipped`), `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind`, `Preconditions` |
 | Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector` (curves/weights), `Parallel`, `MemParallel`, `Race`, `After`, `SimpleParallel`, `IfThenElse`, `Switch`, `Compare`, `CompareKeys` |
-| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown` (`Success`/`Failure`/`Any` trigger), `EntryAction`, `ExitAction`, `StatusMap`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `OnAnyBroadcastEvent`, `Delay`, `RunOnce` |
+| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown` (`Success`/`Failure`/`Any` trigger), `EntryAction`, `ExitAction`, `StatusMap`, `PreconditionedNode` (BehaviorTree.CPP 4.x preconditions), `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `OnAnyBroadcastEvent`, `Delay`, `RunOnce` |
 | Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`, `WaitForAnyBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `EmitCommand`, `EmitCommandWith`, `PublishBroadcastEvent`, `SetValue`, `ExprSetValue`, `ExprScript`, `TryAction`, `AsyncAction`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
 | Composition | Typestate builder, `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` with port remapping, nested `BehaviorTree`, scheduled services |
 | Events & state | Blackboard change listeners (with key/predicate filtering) and versions, broadcast event channels, typed event/command leaves, `OnChange`/`OnConditionChange`/`OnAnyBroadcastEvent`, inline expression engine with writes and scripts, checkpoints, snapshot diffs, scenarios |

@@ -756,6 +756,38 @@ impl<'a, W> Context<'a, W> {
             self.trace.current_id = previous_id;
         }
     }
+
+    /// Aborts the currently traced node (a transparent wrapper delegating to its
+    /// inner node) without adding an extra path segment.
+    pub(crate) fn abort_current(&mut self, child: &mut BoxedNode<W>, reason: AbortReason) {
+        let time = self.time;
+        let tracing = self.trace.tracer.is_some();
+        let previous_id = if tracing {
+            core::mem::replace(&mut self.trace.current_id, child.id().cloned())
+        } else {
+            None
+        };
+
+        if self.trace.tracer.is_some() {
+            let kind = child.kind();
+            if let Some(tracer) = self.trace.tracer.as_mut() {
+                tracer.event(TraceEvent::Abort {
+                    id: self.trace.current_id.as_ref(),
+                    name: child.name(),
+                    kind,
+                    path: &self.trace.path,
+                    reason,
+                    time,
+                });
+            }
+        }
+
+        child.abort(self);
+        child.reset();
+        if tracing {
+            self.trace.current_id = previous_id;
+        }
+    }
 }
 
 #[cfg(test)]

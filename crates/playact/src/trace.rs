@@ -30,6 +30,8 @@ pub enum AbortReason {
     Changed,
     /// A status-mapping decorator turned a running child into a terminal result.
     Mapped,
+    /// A running node's `while_true` precondition became false.
+    Precondition,
 }
 
 impl fmt::Display for AbortReason {
@@ -42,6 +44,7 @@ impl fmt::Display for AbortReason {
             Self::TreeAbort => "tree_abort",
             Self::Changed => "changed",
             Self::Mapped => "mapped",
+            Self::Precondition => "precondition",
         })
     }
 }

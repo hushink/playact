@@ -8,6 +8,38 @@ release branches.
 
 ## [Unreleased]
 
+### Added
+
+- **`Status::Skipped` and BehaviorTree.CPP 4.x preconditions**
+  - `Status` gains `Skipped` and is now `#[non_exhaustive]`; `is_skipped()` and
+    `is_completed()` added, `is_terminal()` now covers every non-`Running`
+    status, and `Status::Idle` is intentionally absent.
+  - Skip-neutral semantics across composites (`Sequence`, `ReactiveSequence`,
+    `Selector`, `ReactiveSelector`, random/weighted selectors and sequences,
+    `Parallel`, `MemParallel`, `After`, `Race`), decorators (`Inverter`,
+    `AlwaysSucceed`/`AlwaysFail`, repeat/retry/until/while/backoff, `RunOnce`,
+    `Limiter`, `Throttle`, `CooldownTrigger`, `EntryAction`, `StatusMap`), and
+    async nodes (`AsyncAction`, `AsyncSequence`, `AsyncFallback`,
+    `AsyncParallel`, `AsyncRace`, `AsyncTimeout`).
+  - `Preconditions`, `PreconditionedNode`, builder methods `precondition`,
+    `failure_if`, `success_if`, `skip_if`, `while_true`, `only_if`, `on_start`;
+    order is `failure_if → success_if → skip_if → while_true → only_if → on_start`,
+    with `while_true` aborting running children via `AbortReason::Precondition`.
+  - Config `preconditioned` node (inline expressions or registered predicates /
+    `on_start` actions), `status_map.skipped` and `StatusSpec::Skipped`,
+    `Builder::status_map_with_skipped`.
+  - `bt!` keywords `precondition`, `failure_if`, `success_if`, `skip_if`,
+    `while_true`, `only_if`, `on_start`.
+  - `StatsTracer` records skipped counts and exports
+    `playact_node_skipped_total`; inspector shows skipped nodes and counts.
+  - `Guard`, `While`, and `Condition` keep their existing `Failure` semantics.
+
+### Changed
+
+- Snapshot state encodings for `Sequence`, `Selector`, `After`,
+  `RandomSequence`, `WeightedRandomSequence`, and async composites/race changed
+  to track skipped children; old 0.5 snapshots for those nodes are incompatible.
+
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 
 ### Added

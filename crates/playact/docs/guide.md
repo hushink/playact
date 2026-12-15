@@ -41,7 +41,7 @@ Five concepts cover almost everything:
 
 | Concept | Role |
 |---|---|
-| `Status` | `Success`, `Failure`, or `Running`: the only control-flow protocol |
+| `Status` | `Success`, `Failure`, `Running`, or `Skipped`: the only control-flow protocol |
 | `Node<W>` | One behavior; implements `tick(&mut Context<W>) -> Status` |
 | `Context<W>` | The current world, blackboard, time, tracer, and step budget |
 | `World` (`W`) | Your application state, supplied by you and never owned by the tree |
@@ -55,6 +55,13 @@ not sleep, block, or start a hidden thread:
 
 `Running` also means "this subtree can be interrupted". The engine may call
 `abort` and then `reset` on it when a higher-priority branch preempts it.
+
+`Skipped` means "this node did not run in this activation". It is distinct from
+`Failure`: composites treat a skipped child as neutral and move on rather than
+failing the branch. `Status::is_completed()` is true only for `Success` and
+`Failure`; `Status::is_terminal()` is true for every non-`Running` status.
+Preconditions and other skip-aware nodes produce `Skipped`, while
+`Guard`, `While`, and `Condition` keep their original `Failure` semantics.
 
 ## 3. Your first tree
 
@@ -296,6 +303,45 @@ Useful stateful decorators:
 `abort → reset` clears it. Store the timestamp or quota in a blackboard slot if
 it must survive a branch switch. All of these nodes implement `Node::save_state`,
 so their progress is included in snapshots.
+
+### Preconditions (BehaviorTree.CPP 4.x semantics)
+
+Wrap any child with preconditions. They are evaluated in this order before the
+child starts: `failure_if → success_if → skip_if → while_true → only_if →
+on_start`.
+
+```rust
+use playact::prelude::*;
+
+let mut tree = BehaviorTreeBuilder::<World>::new("attack")
+    .precondition(
+        Preconditions::new()
+            .failure_if(|ctx| ctx.world().stunned)
+            .only_if(|ctx| ctx.world().has_target)
+            .while_true(|ctx| ctx.world().target_alive)
+            .on_start(|ctx| {
+                ctx.world().attacks += 1;
+                Status::Success
+            }),
+        |b| b.action("swing", |_| Status::Success),
+    )
+    .build()?;
+```
+
+- `failure_if(true)` returns `Failure`; `success_if(true)` returns `Success`.
+- `skip_if(true)` / `only_if(false)` / `while_true(false)` return `Skipped`.
+- `while_true` is also re-evaluated while the child is `Running`; if it turns
+  false, the child is aborted (`AbortReason::Precondition`) and the wrapper
+  returns `Skipped`.
+- `on_start` runs once before the first child tick of each activation. `Success`
+  continues to the child, `Running` retries the hook next tick, and
+  `Failure`/`Skipped` end the activation.
+- Precondition wrappers are transparent: `name`, `kind`, `id`, `children`,
+  `describe`, traces, and snapshots behave as if the child were unwrapped.
+
+The `bt!` macro provides `precondition <expr>` and the shorthand decorators
+`failure_if`, `success_if`, `skip_if`, `while_true`, `only_if`, and `on_start`,
+for example `skip_if(cond) { action("child", |_| Status::Success) }`.
 
 ### New node recipes
 

@@ -183,7 +183,110 @@ These are additive or behavior clarifications worth checking during an upgrade:
 - **Expression scripts** now accept `if` / `else if` / `else` and `while` with
   step-budget enforcement. Existing assignment-only scripts remain valid.
 
-## 3. Quick migration example: shared combat state
+## 3. 0.6: `Status::Skipped` and preconditions
+
+### What changed
+
+- **`Status` gained `Skipped` and is now `#[non_exhaustive]`.** Update every
+  exhaustive `match` over `Status` (with `Status::Skipped` and/or `_`).
+- **`Status::is_terminal()` now means "not `Running`"**, so it is true for
+  `Success`, `Failure`, and `Skipped`. Use the new `Status::is_completed()` for
+  "terminal outcome" (`Success` or `Failure` only). `Status::is_skipped()` was
+  added.
+- **`Status::Idle` was intentionally not added.** Idle/halted stays tree
+  lifecycle state; `tick` never returns `Idle`.
+- **`AbortReason` gained `Precondition`**, used when `while_true` turns false
+  while the wrapped child is `Running`.
+- **`StatusMap` gained a `skipped` mapping** with
+  `StatusMap::map_skipped` / `Builder::status_map_with_skipped` and config field
+  `skipped`. The existing four-argument `status_map(success, failure, running,
+  ..)` keeps `Skipped` unchanged.
+- **Snapshot state format changed** for `Sequence`, `Selector`, `After`,
+  `RandomSequence`, `WeightedRandomSequence`, and the async composite/race
+  nodes. Snapshots written by 0.5 for those nodes are not compatible with the
+  0.6 state encoding; re-create them or keep to a matching version.
+- **Skipped is neutral in composites, not a failure.** `Sequence` and
+  `ReactiveSequence` skip the child and continue; if every child is skipped the
+  composite returns `Skipped`. `Selector` / `ReactiveSelector` try the next
+  child and return `Skipped` only when all children skip. Parallel nodes do not
+  count skipped children as failures, and `Threshold::All` counts skipped
+  children toward completion. Random/weighted selectors propagate a skipped
+  chosen branch; random/weighted sequences continue past skipped children.
+  `After` lets skipped children not block later ordered successes. In decorators,
+  `Inverter` propagates `Skipped`, `AlwaysSucceed`/`AlwaysFail` map it to
+  `Success`/`Failure`, repetition/retry/until/while/backoff loops propagate it
+  without consuming attempts, `RunOnce` does not cache it, `Limiter`/`Throttle`
+  do not spend quota on it, and `CooldownTrigger::Any` matches only completed
+  statuses. Async composites follow the same conventions.
+- **Existing `Guard`, `While`, and `Condition` semantics are unchanged.** Their
+  false result still fails (or leaves the loop) rather than silently becoming
+  `Skipped`. Use the new precondition API or skip-aware preconditions when you
+  want `Skipped`.
+
+### Before / after: exhaustive status handling
+
+```rust
+// Before: exhaustive match on three variants.
+match status {
+    Status::Success => {}
+    Status::Failure => {}
+    Status::Running => {}
+}
+
+// After: Status is non_exhaustive and has Skipped.
+match status {
+    Status::Success => {}
+    Status::Failure => {}
+    Status::Running => {}
+    Status::Skipped => {}
+    _ => {}
+}
+```
+
+### Using preconditions
+
+Builder API:
+
+```rust
+use playact::prelude::*;
+
+let pre = Preconditions::<World>::new()
+    .failure_if(|ctx| ctx.world_ref().stunned)
+    .only_if(|ctx| ctx.world_ref().has_target)
+    .while_true(|ctx| ctx.world_ref().target_alive)
+    .on_start(|_| Status::Success);
+
+let mut tree = BehaviorTreeBuilder::<World>::new("attack")
+    .precondition(pre, |b| b.action("swing", |_| Status::Success))
+    .build()?;
+```
+
+Evaluation order is `failure_if → success_if → skip_if → while_true → only_if →
+on_start`. `while_true` is re-evaluated for a running child: when it becomes
+false the child is aborted with `AbortReason::Precondition` and the wrapper
+returns `Skipped`. `on_start` returns `Success` to proceed, `Running` to retry
+the hook next tick, and `Failure`/`Skipped` to end the activation. The wrapper
+is transparent for names, kinds, IDs, children, descriptions, traces, and
+snapshots.
+
+Config `preconditioned` nodes accept inline expression strings or registered
+predicates/actions; build errors carry the field path and expression evaluation
+errors are reported and fail closed as `Failure` (never `Skipped`).
+
+### Migration checklist
+
+1. Add `Status::Skipped` or `_` to every exhaustive `Status` match.
+2. Replace `is_terminal()` checks that meant "Success or Failure" with
+   `is_completed()`; keep `is_terminal()` only where `Skipped` counts as done.
+3. Add `AbortReason::Precondition` to exhaustive `AbortReason` matches.
+4. Review `StatusMap`/config `status_map` users; opt into `map_skipped` or the
+   `skipped` field if skipped children should not pass through unchanged.
+5. Re-check snapshots and checkpoints created by 0.5 for the changed node state
+   encodings.
+6. Prefer preconditions for skip/fail/succeed guards instead of overloading
+   `Guard`/`While`, whose failure semantics did not change.
+
+## 4. Quick migration example: shared combat state
 
 ```rust
 use playact::prelude::*;

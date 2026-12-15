@@ -22,12 +22,16 @@ use crate::decorator::{
 };
 use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
+use crate::precondition::{PreconditionedNode, Preconditions, Predicate};
 use crate::scope::ScopedSubtree;
 use crate::tree::{BehaviorTree, Named};
 
 use super::error::{ConfigBuildError, ConfigBuildErrorKind};
 use super::registry::NodeRegistry;
-use super::{BuildLimits, CURRENT_VERSION, IncludeResolver, SpecNode, TreeSpec};
+use super::{
+    BuildLimits, CURRENT_VERSION, IncludeResolver, PreconditionActionSpec, PreconditionExprSpec,
+    SpecNode, TreeSpec,
+};
 
 impl TreeSpec {
     /// Builds a behavior tree and its configured services using the registry;
@@ -512,6 +516,74 @@ fn build_node<W: 'static>(
             let child = build_node(child, ctx, &child_path(path))?;
             Ok(Box::new(with_name(Guard::new(predicate, child), name)))
         }
+        SpecNode::Preconditioned {
+            name,
+            failure_if,
+            success_if,
+            skip_if,
+            while_true,
+            only_if,
+            on_start,
+            child,
+        } => {
+            let mut preconditions = Preconditions::new();
+            if let Some(spec) = failure_if {
+                preconditions = apply_precondition(
+                    preconditions,
+                    PreconditionSlot::FailureIf,
+                    spec,
+                    ctx.registry,
+                )
+                .map_err(|error| error.at(format!("{path}.failure_if")))?;
+            }
+            if let Some(spec) = success_if {
+                preconditions = apply_precondition(
+                    preconditions,
+                    PreconditionSlot::SuccessIf,
+                    spec,
+                    ctx.registry,
+                )
+                .map_err(|error| error.at(format!("{path}.success_if")))?;
+            }
+            if let Some(spec) = skip_if {
+                preconditions =
+                    apply_precondition(preconditions, PreconditionSlot::SkipIf, spec, ctx.registry)
+                        .map_err(|error| error.at(format!("{path}.skip_if")))?;
+            }
+            if let Some(spec) = while_true {
+                preconditions = apply_precondition(
+                    preconditions,
+                    PreconditionSlot::WhileTrue,
+                    spec,
+                    ctx.registry,
+                )
+                .map_err(|error| error.at(format!("{path}.while_true")))?;
+            }
+            if let Some(spec) = only_if {
+                preconditions =
+                    apply_precondition(preconditions, PreconditionSlot::OnlyIf, spec, ctx.registry)
+                        .map_err(|error| error.at(format!("{path}.only_if")))?;
+            }
+            if let Some(spec) = on_start {
+                let hook = match spec.as_ref() {
+                    PreconditionActionSpec::Script(script) => ctx
+                        .registry
+                        .build_expr_script(script, None)
+                        .map_err(|error| error.at(format!("{path}.on_start")))?,
+                    PreconditionActionSpec::Registered { action, params } => ctx
+                        .registry
+                        .build_action(action, params, Vec::new())
+                        .map_err(|error| error.at(format!("{path}.on_start")))?,
+                };
+                preconditions = preconditions.on_start_node(hook);
+            }
+            let child = build_node(child, ctx, &child_path(path))?;
+            let mut node = PreconditionedNode::new(preconditions, child);
+            if let Some(name) = name {
+                node = node.with_name(name.clone());
+            }
+            Ok(Box::new(node))
+        }
         SpecNode::Cooldown {
             name,
             duration_ms,
@@ -714,6 +786,7 @@ fn build_node<W: 'static>(
             success,
             failure,
             running,
+            skipped,
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
@@ -726,6 +799,9 @@ fn build_node<W: 'static>(
             }
             if let Some(status) = running {
                 node = node.map_running((*status).into());
+            }
+            if let Some(status) = skipped {
+                node = node.map_skipped((*status).into());
             }
             Ok(Box::new(with_name(node, name)))
         }
@@ -1086,6 +1162,49 @@ fn build_children<W: 'static>(
 
 fn child_path(path: &str) -> String {
     format!("{path}.child")
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PreconditionSlot {
+    FailureIf,
+    SuccessIf,
+    SkipIf,
+    WhileTrue,
+    OnlyIf,
+}
+
+fn apply_precondition<W: 'static>(
+    preconditions: Preconditions<W>,
+    slot: PreconditionSlot,
+    spec: &PreconditionExprSpec,
+    registry: &NodeRegistry<W>,
+) -> Result<Preconditions<W>, ConfigBuildError> {
+    let predicate = match spec {
+        PreconditionExprSpec::Expr(source) => {
+            let compiled = registry.compile_expr(source)?;
+            if compiled.result_type() != crate::expr::ExprType::Bool {
+                return Err(ConfigBuildError::new(
+                    ConfigBuildErrorKind::InvalidExpression {
+                        message: format!(
+                            "precondition expression must evaluate to a boolean, found {}",
+                            compiled.result_type()
+                        ),
+                    },
+                ));
+            }
+            Predicate::Compiled(compiled)
+        }
+        PreconditionExprSpec::Registered { condition, params } => {
+            Predicate::Closure(registry.build_predicate(condition, params)?)
+        }
+    };
+    Ok(match slot {
+        PreconditionSlot::FailureIf => preconditions.failure_if_predicate(predicate),
+        PreconditionSlot::SuccessIf => preconditions.success_if_predicate(predicate),
+        PreconditionSlot::SkipIf => preconditions.skip_if_predicate(predicate),
+        PreconditionSlot::WhileTrue => preconditions.while_true_predicate(predicate),
+        PreconditionSlot::OnlyIf => preconditions.only_if_predicate(predicate),
+    })
 }
 
 fn build_async_tasks<W: 'static>(

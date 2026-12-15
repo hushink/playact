@@ -72,15 +72,90 @@ fn main() -> Result<(), BuildError> {
 ### Status
 
 ```rust
+#[non_exhaustive]
 pub enum Status {
     Success,
     Failure,
     Running,
+    Skipped,
 }
 ```
 
 `Status` 是节点之间唯一的控制流协议。业务错误由动作映射成 `Failure`；诊断信息
 交给 `Tracer`。
+
+- `Skipped` 表示节点被有意跳过（例如 precondition 不满足）。它既不是成功也不是
+  失败：`is_completed()` 仅对 `Success`/`Failure` 为真，而 `is_terminal()` 对成功、
+  失败与跳过都为真。
+- `Idle` 是生命周期状态（尚未启动或已 halt），由 `Option<Status>` / 节点内部状态
+  表示，`tick()` 永远不会返回 `Idle`。
+- `Skipped` 在组合节点中的语义：
+  - `Sequence` / `ReactiveSequence`：跳过当前子节点继续；所有子节点都跳过时返回
+    `Skipped`。
+  - `Selector` / `ReactiveSelector`：跳过当前分支并尝试下一个；全部分支跳过返回
+    `Skipped`，否则返回 `Failure`。
+  - `Parallel` / `MemParallel` / `AsyncParallel`：跳过的结果不计为失败；全部跳过
+    返回 `Skipped`；`Threshold::All` 下跳过的子节点视为已满足的成功槽位。
+  - `After`：跳过的子节点不阻塞后续有序成功；全部跳过返回 `Skipped`。
+  - `SimpleParallel`、`Race`、异步变体及随机/加权选择器按 API 指南传播 `Skipped`。
+- 装饰器：`Inverter` 原样传播 `Skipped`；`Repeat`/`Retry`/`Until*` 原样传播且不计
+  次数；`RunOnce` 不缓存 `Skipped`；`Limiter`、`Throttle` 与 `Cooldown` 不因
+  `Skipped` 消耗配额或触发冷却；`StatusMap` 通过 `map_skipped` 映射（builder
+  `.status_map_with_skipped`、配置 `"skipped"`）。
+- `Condition` 仍返回 `Success`/`Failure`；`Guard` 与 `While` 保持原有失败/成功语义。
+  需要“跳过”语义时请使用 precondition。
+
+### Precondition 前置条件
+
+`Preconditions` + `PreconditionedNode` 实现 BehaviorTree.CPP 4.x 风格的前置条件，
+在节点 tick 之前求值：
+
+| 谓词 | 行为 |
+|---|---|
+| `failure_if` | 为真时立即返回 `Failure` |
+| `success_if` | 为真时立即返回 `Success` |
+| `skip_if` | 为真时返回 `Skipped` |
+| `while_true` | 启动前为假返回 `Skipped`；运行中变为假时以 `AbortReason::Precondition` abort 子节点并返回 `Skipped` |
+| `only_if` | 为假时返回 `Skipped` |
+| `on_start` | 每次激活首次 tick 子节点前运行钩子（`Success` 继续，`Running` 重试，`Failure`/`Skipped` 终止） |
+
+求值顺序如上。除 `while_true` 外，其他前置条件只在节点处于 idle/skipped 时求值。
+包装层对 `describe()`、trace 路径、children、id 与快照保持透明。
+
+```rust
+let mut tree = BehaviorTreeBuilder::<World>::new("attack")
+    .precondition(
+        Preconditions::new()
+            .failure_if(|ctx| ctx.world_ref().stunned)
+            .while_true(|ctx| ctx.world_ref().target_visible),
+        |b| b.action("strike", |_| Status::Success),
+    )
+    .build()?;
+
+// 单个谓词也有便捷方法：
+let tree = BehaviorTreeBuilder::<World>::new("patrol")
+    .skip_if(|ctx| ctx.world_ref().in_combat, |b| {
+        b.action("patrol", |_| Status::Success)
+    })
+    .build()?;
+```
+
+配置使用 `preconditioned` 包装节点；谓词字段可接受内联布尔表达式字符串或
+`{ "condition": "name", "params": ... }`，`on_start` 可接受表达式脚本字符串或
+`{ "action": "name", "params": ... }`：
+
+```json
+{
+  "type": "preconditioned",
+  "skip_if": "combat.hp < 30",
+  "while_true": {"condition": "target_visible", "params": {"range": 10}},
+  "on_start": {"action": "play_alert"},
+  "child": {"type": "action", "name": "attack"}
+}
+```
+
+表达式 precondition 求值出错时会通过 tracer 上报并 fail-closed 返回 `Failure`，
+不会静默变成 `Skipped`。
 
 ### Node
 
@@ -255,16 +330,21 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 
 - `Cooldown` 默认在子节点成功后开始计时；`CooldownTrigger::Failure` / `Any`
   （builder `.cooldown_on_failure` / `.cooldown_on_any` 或配置 `trigger`）可选择
-  其他终态触发。
+  其他终态触发。`Any` 只匹配 `Success`/`Failure`，`Skipped` 不触发冷却。
+- `Inverter` 原样传播 `Skipped`；`AlwaysSucceed`/`AlwaysFail` 分别把 `Skipped`
+  映射为 `Success`/`Failure`。
+- `Repeat`、`Retry` 与 `RetryBackoff` 立即传播 `Skipped` 且不计尝试次数，并 reset
+  子节点；`UntilSuccess`/`UntilFailure` 也会传播 `Skipped`。
 - `Timeout` 只对 Running 计时；`duration = 0` 时首次 tick 直接失败，不 tick 子节点。
 - `Delay` 在子节点首次 tick 前等待虚拟时间；`RetryBackoff` 按指数虚拟时间退避重试；
-  `RunOnce` 缓存终态结果直到 reset。
-- `EntryAction` 每次激活首次 tick 子节点前运行钩子（`Running` 重试钩子，`Failure`
-  跳过子节点）；`ExitAction` 在子节点终态或 abort 时运行钩子（忽略其返回状态）。
-  由真实节点构建的钩子会以 `trace::ENTRY_HOOK_PATH_INDEX` /
+  `RunOnce` 缓存终态结果直到 reset（但绝不缓存 `Skipped`）。
+- `EntryAction` 每次激活首次 tick 子节点前运行钩子（`Running` 重试钩子，
+  `Failure`/`Skipped` 跳过子节点）；`ExitAction` 在子节点终态或 abort 时运行钩子
+  （忽略其返回状态）。由真实节点构建的钩子会以 `trace::ENTRY_HOOK_PATH_INDEX` /
   `trace::EXIT_HOOK_PATH_INDEX` 产生追踪事件。
-- `StatusMap` 将 Success/Failure/Running 映射为指定状态；Running 映射到终态时会先
-  abort 并 reset 子节点。
+- `StatusMap` 将 Success/Failure/Running/Skipped 映射为指定状态；Running 映射到
+  终态（含 `Skipped`）时会先 abort 并 reset 子节点。可选用
+  `.status_map_with_skipped(...)` / `.map_skipped(...)` 或配置 `"skipped"`。
 - `OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent` 与
   `OnAnyBroadcastEvent` 在监听源变化时 abort 运行中的子节点。
 - `Retry`、`UntilSuccess`、`UntilFailure` 每 tick 最多尝试一次。
@@ -272,7 +352,8 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
   tick step budget（`BehaviorTree::with_step_budget`）；嵌套 `Repeat` 共享同一上限，
   不会相乘。
 - `Limiter` 是“每次激活”的配额；全局 reset 或 `abort → reset` 后清零。
-- `Throttle` 按时间窗口限制终态次数；Running 不消耗配额。
+  `Skipped` 不消耗配额。
+- `Throttle` 按时间窗口限制完成次数；`Running` 与 `Skipped` 不消耗配额。
 - `Cooldown` 与 `Throttle` 的状态是 per-activation 的：引擎抢占时的
   `abort → reset` 会清除它，与 `Limiter` 一致。若需要跨抢占保留，请把时间戳或
   窗口状态放进黑板槽位。
@@ -1080,6 +1161,10 @@ pub trait AsyncTask: Send {
 }
 ```
 
+`AsyncTask::poll()` 可以返回 `Skipped`；异步组合遵循与同步组合相同的
+sequence/fallback/parallel/race 语义，并在所有任务都跳过时传播 `Skipped`。
+`Skipped` 结果也会保存在异步组合快照中。
+
 `AsyncAction` 每个 tick poll 一次，被抢占时 cancel。内置两种适配器：
 
 ```rust
@@ -1193,8 +1278,10 @@ let tree = playact::bt!(World, "player", reactive_selector {
 
 DSL 支持 sequence、selector、随机/加权/效用选择、`parallel`、`mem_parallel`、`race`、
 `after`、`simple_parallel`、`if_then_else`、`switch`、装饰器（含观察者、过滤、冷却、
-延迟、钩子、状态映射与 guard）、`action`、`condition`、`try_action`、`async_*` 节点、
-表达式节点、事件、命令、`wait*`、`set_value`、`subtree` 与 `raw(expression)`。
+延迟、钩子、状态映射与 guard）、precondition（`precondition`、`failure_if`、
+`success_if`、`skip_if`、`while_true`、`only_if`、`on_start`）、`action`、
+`condition`、`try_action`、`async_*` 节点、表达式节点、事件、命令、`wait*`、
+`set_value`、`subtree` 与 `raw(expression)`。
 未知节点名会提示最接近的关键字；子节点数量错误会报告实际数量。宏展开仍走 typestate
 构建器，子节点数量错误依旧是编译错误。
 

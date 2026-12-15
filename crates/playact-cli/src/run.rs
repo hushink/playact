@@ -40,6 +40,8 @@ fn status_name(status: Status) -> &'static str {
         Status::Success => "success",
         Status::Failure => "failure",
         Status::Running => "running",
+        Status::Skipped => "skipped",
+        _ => "unknown",
     }
 }
 

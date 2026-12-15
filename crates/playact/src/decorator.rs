@@ -75,6 +75,7 @@ impl<W> Node<W> for Inverter<W> {
             Status::Success => Status::Failure,
             Status::Failure => Status::Success,
             Status::Running => Status::Running,
+            Status::Skipped => Status::Skipped,
         }
     }
 
@@ -141,7 +142,7 @@ impl<W> Node<W> for AlwaysSucceed<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         match ctx.tick_child(0, &mut self.child) {
             Status::Running => Status::Running,
-            Status::Success | Status::Failure => Status::Success,
+            Status::Success | Status::Failure | Status::Skipped => Status::Success,
         }
     }
 
@@ -206,7 +207,7 @@ impl<W> Node<W> for AlwaysFail<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         match ctx.tick_child(0, &mut self.child) {
             Status::Running => Status::Running,
-            Status::Success | Status::Failure => Status::Failure,
+            Status::Success | Status::Failure | Status::Skipped => Status::Failure,
         }
     }
 
@@ -330,6 +331,11 @@ impl<W> Node<W> for Repeat<W> {
                     self.child_running = false;
                     self.done = 0;
                     return Status::Failure;
+                }
+                Status::Skipped => {
+                    self.child_running = false;
+                    self.child.reset();
+                    return Status::Skipped;
                 }
                 Status::Running => {
                     self.child_running = true;
@@ -465,6 +471,11 @@ impl<W> Node<W> for Retry<W> {
                 self.child_running = false;
                 Status::Success
             }
+            Status::Skipped => {
+                self.child_running = false;
+                self.child.reset();
+                Status::Skipped
+            }
             Status::Running => Status::Running,
             Status::Failure => {
                 self.child_running = false;
@@ -596,6 +607,11 @@ impl<W> Node<W> for UntilSuccess<W> {
                 self.child_running = false;
                 Status::Success
             }
+            Status::Skipped => {
+                self.child_running = false;
+                self.child.reset();
+                Status::Skipped
+            }
             Status::Failure | Status::Running => Status::Running,
         }
     }
@@ -693,6 +709,11 @@ impl<W> Node<W> for UntilFailure<W> {
             Status::Failure => {
                 self.child_running = false;
                 Status::Success
+            }
+            Status::Skipped => {
+                self.child_running = false;
+                self.child.reset();
+                Status::Skipped
             }
             Status::Success | Status::Running => Status::Running,
         }
@@ -976,6 +997,10 @@ impl<W> Node<W> for While<W> {
         match status {
             Status::Failure => Status::Failure,
             Status::Running => Status::Running,
+            Status::Skipped => {
+                self.child.reset();
+                Status::Skipped
+            }
             Status::Success => Status::Running,
         }
     }
@@ -1078,7 +1103,7 @@ impl CooldownTrigger {
         match self {
             Self::Success => status.is_success(),
             Self::Failure => status.is_failure(),
-            Self::Any => status.is_terminal(),
+            Self::Any => status.is_completed(),
         }
     }
 }
@@ -1411,7 +1436,7 @@ impl<W> Node<W> for Limiter<W> {
         }
 
         let status = ctx.tick_child(0, &mut self.child);
-        if status.is_terminal() {
+        if status.is_completed() {
             self.used += 1;
         }
         status
@@ -1653,7 +1678,7 @@ impl<W> Node<W> for Throttle<W> {
         }
 
         let status = ctx.tick_child(0, &mut self.child);
-        if status.is_terminal() {
+        if status.is_completed() {
             self.used += 1;
         }
         status
@@ -2572,6 +2597,11 @@ impl<W> Node<W> for RetryBackoff<W> {
                 self.child_running = false;
                 Status::Success
             }
+            Status::Skipped => {
+                self.child_running = false;
+                self.child.reset();
+                Status::Skipped
+            }
             Status::Running => Status::Running,
             Status::Failure => {
                 self.child_running = false;
@@ -2699,6 +2729,7 @@ fn status_to_state(status: Status) -> u8 {
         Status::Success => 0,
         Status::Failure => 1,
         Status::Running => 2,
+        Status::Skipped => 3,
     }
 }
 
@@ -2707,6 +2738,7 @@ fn status_from_state(value: u8) -> Option<Status> {
         0 => Some(Status::Success),
         1 => Some(Status::Failure),
         2 => Some(Status::Running),
+        3 => Some(Status::Skipped),
         _ => None,
     }
 }
@@ -2757,6 +2789,9 @@ impl<W> Node<W> for RunOnce<W> {
         let status = ctx.tick_child(0, &mut self.child);
         if status.is_running() {
             self.child_running = true;
+        } else if status.is_skipped() {
+            self.child_running = false;
+            self.child.reset();
         } else {
             self.cached = Some(status);
             self.child_running = false;
@@ -2962,6 +2997,11 @@ impl<W> Node<W> for EntryAction<W> {
                     self.active = false;
                     self.entry.reset();
                     return Status::Failure;
+                }
+                Status::Skipped => {
+                    self.active = false;
+                    self.entry.reset();
+                    return Status::Skipped;
                 }
                 Status::Running => return Status::Running,
                 Status::Success => {
@@ -3256,6 +3296,7 @@ pub struct StatusMap<W> {
     success: Status,
     failure: Status,
     running: Status,
+    skipped: Status,
     child_running: bool,
 }
 
@@ -3269,6 +3310,7 @@ impl<W> StatusMap<W> {
             success: Status::Success,
             failure: Status::Failure,
             running: Status::Running,
+            skipped: Status::Skipped,
             child_running: false,
         }
     }
@@ -3294,6 +3336,13 @@ impl<W> StatusMap<W> {
         self
     }
 
+    /// Sets the status returned when the child is skipped.
+    #[must_use]
+    pub fn map_skipped(mut self, status: Status) -> Self {
+        self.skipped = status;
+        self
+    }
+
     /// Overrides the display name.
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -3309,6 +3358,7 @@ impl<W> Node<W> for StatusMap<W> {
             Status::Success => self.success,
             Status::Failure => self.failure,
             Status::Running => self.running,
+            Status::Skipped => self.skipped,
         };
         if raw.is_running() {
             if mapped.is_running() {
@@ -3348,6 +3398,7 @@ impl<W> Node<W> for StatusMap<W> {
             (String::from("success"), alloc::format!("{}", self.success)),
             (String::from("failure"), alloc::format!("{}", self.failure)),
             (String::from("running"), alloc::format!("{}", self.running)),
+            (String::from("skipped"), alloc::format!("{}", self.skipped)),
         ]
     }
 

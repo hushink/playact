@@ -4,10 +4,16 @@ use core::fmt;
 
 /// The result of a single tick of a node.
 ///
-/// `Success` / `Failure` / `Running` is the only protocol between control nodes
-/// and execution nodes: composites orchestrate control flow solely from it and
-/// do not care about the concrete business logic.
+/// `Success` / `Failure` / `Running` / `Skipped` is the protocol between control
+/// nodes and execution nodes: composites orchestrate control flow solely from
+/// it and do not care about the concrete business logic.
+///
+/// `Skipped` means the node was deliberately not executed, for example because
+/// a precondition failed. It is neither a success nor a failure; composites
+/// decide how it propagates. `Idle` is a lifecycle state (a node has not been
+/// started or has been halted), not a tick return value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 #[cfg_attr(
     feature = "trace-serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -21,6 +27,8 @@ pub enum Status {
     /// Not finished; continue on the next tick. The node should keep whatever
     /// internal state it needs.
     Running,
+    /// The node was skipped without running (for example a failed precondition).
+    Skipped,
 }
 
 impl Status {
@@ -48,7 +56,21 @@ impl Status {
         matches!(self, Self::Running)
     }
 
-    /// Whether this is a terminal state (success or failure).
+    /// Whether the node was skipped.
+    #[must_use]
+    pub const fn is_skipped(self) -> bool {
+        matches!(self, Self::Skipped)
+    }
+
+    /// Whether the node actually completed with success or failure.
+    ///
+    /// `Skipped` is not completed: the node did not execute.
+    #[must_use]
+    pub const fn is_completed(self) -> bool {
+        matches!(self, Self::Success | Self::Failure)
+    }
+
+    /// Whether this tick has ended (success, failure, or skipped).
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         !self.is_running()
@@ -67,6 +89,7 @@ impl fmt::Display for Status {
             Self::Success => "Success",
             Self::Failure => "Failure",
             Self::Running => "Running",
+            Self::Skipped => "Skipped",
         })
     }
 }
@@ -89,5 +112,15 @@ mod tests {
         assert!(Status::Failure.is_failure());
         assert!(Status::Running.is_running());
         assert!(!Status::Running.is_terminal());
+    }
+
+    #[test]
+    fn skipped_predicates() {
+        assert!(Status::Skipped.is_skipped());
+        assert!(!Status::Skipped.is_completed());
+        assert!(Status::Skipped.is_terminal());
+        assert!(Status::Success.is_completed());
+        assert!(Status::Failure.is_completed());
+        assert!(!Status::Running.is_completed());
     }
 }

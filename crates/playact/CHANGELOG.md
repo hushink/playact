@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- *(status)* add `Status::Skipped`, `is_skipped()`, `is_completed()`, and mark `Status` non-exhaustive
+- *(precondition)* add BehaviorTree.CPP 4.x `Preconditions` / `PreconditionedNode`, builder and `bt!` macros, config `preconditioned` node, and `AbortReason::Precondition`
+- *(nodes)* propagate `Skipped` through composites, decorators, async nodes, `StatusMap`, and config `status_map`
+- *(observability)* track skipped counts in `StatsTracer` and inspector
+
+### Changed
+
+- *(snapshot)* update state encodings for skip-aware composites and async nodes (incompatible with 0.5 snapshots)
+- *(status)* `is_terminal()` now includes `Skipped`; use `is_completed()` for `Success`/`Failure` only
+- *(nodes)* `Guard`, `While`, and `Condition` retain their existing `Failure` semantics
+
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 
 ### Added

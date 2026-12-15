@@ -91,9 +91,9 @@ playact = { version = "0.5", features = ["config", "hot-reload", "macros"] }
 
 | 领域 | 内容 |
 |---|---|
-| 核心 | `Status`、`Node`、`NodeId`、`Context`、类型安全 `Blackboard`、`Time`、`Kind` |
+| 核心 | `Status`（`Success`/`Failure`/`Running`/`Skipped`）、`Node`、`NodeId`、`Context`、类型安全 `Blackboard`、`Time`、`Kind`、`Preconditions` |
 | 组合节点 | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`（曲线/权重）、`Parallel`、`MemParallel`、`Race`、`After`、`SimpleParallel`、`IfThenElse`、`Switch`、`Compare`、`CompareKeys` |
-| 装饰节点 | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`（`Success`/`Failure`/`Any` 触发）、`EntryAction`、`ExitAction`、`StatusMap`、`Timeout`、`Limiter`、`Throttle`、`Guard`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`OnAnyBroadcastEvent`、`Delay`、`RunOnce` |
+| 装饰节点 | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`（`Success`/`Failure`/`Any` 触发）、`EntryAction`、`ExitAction`、`StatusMap`、`PreconditionedNode`（BehaviorTree.CPP 4.x precondition）、`Timeout`、`Limiter`、`Throttle`、`Guard`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`OnAnyBroadcastEvent`、`Delay`、`RunOnce` |
 | 叶子节点 | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、`WaitForBroadcastEvent`、`WaitForAnyBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`EmitCommand`、`EmitCommandWith`、`PublishBroadcastEvent`、`SetValue`、`ExprSetValue`、`ExprScript`、`TryAction`、`AsyncAction`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
 | 组合复用 | typestate 构建器、`SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、带端口重映射的 `ScopedSubtree`、嵌套 `BehaviorTree`、可调度服务 |
 | 事件与状态 | 黑板变更监听（支持按 key/谓词过滤）与版本、广播事件通道、类型化事件/命令叶子、`OnChange`/`OnConditionChange`/`OnAnyBroadcastEvent`、可写入与脚本化的内联表达式引擎、检查点、快照差异、场景回放 |

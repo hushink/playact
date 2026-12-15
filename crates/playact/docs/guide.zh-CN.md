@@ -37,7 +37,7 @@ playact = { version = "0.5", default-features = false }
 
 | 概念 | 作用 |
 |---|---|
-| `Status` | `Success`、`Failure`、`Running`：节点之间唯一的控制流协议 |
+| `Status` | `Success`、`Failure`、`Running`、`Skipped`：节点之间唯一的控制流协议 |
 | `Node<W>` | 一个行为；实现 `tick(&mut Context<W>) -> Status` |
 | `Context<W>` | 当前 world、黑板、时间、tracer 与 step budget |
 | `World`（`W`） | 应用状态；由调用方提供，树从不持有 |
@@ -51,6 +51,12 @@ playact = { version = "0.5", default-features = false }
 
 `Running` 同时意味着“这棵子树可以被中断”。更高优先级分支抢占时，引擎可能对它
 调用 `abort`，随后调用 `reset`。
+
+`Skipped` 表示“本次激活该节点没有执行”。它与 `Failure` 不同：组合节点把被跳过的
+子节点视为中性结果并继续，而不是让分支失败。`Status::is_completed()` 仅在
+`Success`/`Failure` 时为真，`Status::is_terminal()` 对所有非 `Running` 状态为真。
+Precondition 等感知跳过的节点产生 `Skipped`，而 `Guard`、`While`、`Condition`
+保持原有的 `Failure` 语义。
 
 ## 3. 第一棵树
 
@@ -275,6 +281,42 @@ tree.tick(&mut world, Time::from_millis(1_000, 16));
 `Cooldown`、`Throttle`、`Limiter` 的状态按激活计算；抢占时的 `abort → reset`
 会清除它。若必须在分支切换后保留，请把时间戳或配额存到黑板槽位。这些节点都
 实现了 `Node::save_state`，进度会进入快照。
+
+### Precondition（BehaviorTree.CPP 4.x 语义）
+
+可以用 precondition 包装任意子节点。子节点启动前按以下顺序求值：
+`failure_if → success_if → skip_if → while_true → only_if → on_start`。
+
+```rust
+use playact::prelude::*;
+
+let mut tree = BehaviorTreeBuilder::<World>::new("attack")
+    .precondition(
+        Preconditions::new()
+            .failure_if(|ctx| ctx.world().stunned)
+            .only_if(|ctx| ctx.world().has_target)
+            .while_true(|ctx| ctx.world().target_alive)
+            .on_start(|ctx| {
+                ctx.world().attacks += 1;
+                Status::Success
+            }),
+        |b| b.action("swing", |_| Status::Success),
+    )
+    .build()?;
+```
+
+- `failure_if(true)` 返回 `Failure`；`success_if(true)` 返回 `Success`。
+- `skip_if(true)` / `only_if(false)` / `while_true(false)` 返回 `Skipped`。
+- `while_true` 在子节点 `Running` 期间也会重新求值；变为 false 时 abort 子节点
+  （`AbortReason::Precondition`）并返回 `Skipped`。
+- `on_start` 每次激活中、子节点首次 tick 前执行一次。`Success` 继续执行子节点，
+  `Running` 下一帧重试钩子，`Failure`/`Skipped` 结束本次激活。
+- precondition 包装层是透明的：`name`、`kind`、`id`、`children`、`describe`、
+  trace 和快照都表现得像直接包装子节点。
+
+`bt!` 宏提供 `precondition <expr>` 以及 `failure_if`、`success_if`、`skip_if`、
+`while_true`、`only_if`、`on_start` 简写装饰器，例如
+`skip_if(cond) { action("child", |_| Status::Success) }`。
 
 ### 新节点用法示例
 

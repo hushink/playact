@@ -73,21 +73,28 @@ inspector) are unavailable there.
 
 ### `Status`
 
-Every node communicates only through three values:
+Every node communicates only through four values (`Status` is
+`#[non_exhaustive]`, so match with a wildcard arm):
 
 | Variant | Meaning | Helper |
 |---|---|---|
 | `Success` | Work completed successfully | `is_success()` |
 | `Failure` | Work failed and should not be resumed | `is_failure()` |
 | `Running` | Not finished; tick again | `is_running()` |
+| `Skipped` | Did not run in this activation; neutral to composites | `is_skipped()` |
 
 ```rust
 let world = World::default();
 let status = Status::from_bool(world.hp > 0.0);
-assert_eq!(status.is_terminal(), status.is_success() || status.is_failure());
+assert_eq!(status.is_completed(), status.is_success() || status.is_failure());
+assert!(Status::Skipped.is_terminal());
 ```
 
-`Status::is_terminal()` is true for `Success` and `Failure`.
+`Status::is_completed()` is true for `Success` and `Failure` only.
+`Status::is_terminal()` is true for every non-`Running` status (`Success`,
+`Failure`, `Skipped`). `Status::Idle` is intentionally not part of `Status`:
+idle/halted is tree lifecycle state, and `tick` always returns one of the four
+statuses above.
 
 ### `Node<W>`
 
@@ -339,7 +346,12 @@ Decorators: `inverter`, `always_succeed`, `always_fail`, `repeat(times, ...)`,
 `retry(attempts, ...)`, `until_success`, `until_failure`, `guard(condition, ...)`,
 `probability(chance, seed, ...)`, `while_do(condition, ...)`,
 `cooldown(duration, ...)`, `timeout(duration, ...)`, `limiter(max, ...)`,
-`throttle(window, max, ...)`, and `scoped(name, inputs, outputs, ...)`.
+`throttle(window, max, ...)`, `scoped(name, inputs, outputs, ...)`, and
+`precondition(Preconditions::new()..., ...)` with shorthand methods `failure_if`,
+`success_if`, `skip_if`, `while_true`, `only_if`, and `on_start`.
+`status_map_with_skipped(success, failure, running, skipped, ...)` configures the
+`Skipped` mapping in addition to the four-argument `status_map(...)` (which keeps
+`Skipped` unchanged).
 
 Stable IDs:
 
@@ -446,8 +458,8 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 
 | Decorator | Effect | Scenario |
 |---|---|---|
-| `Inverter` | swaps Success/Failure, passes Running | "not detected" conditions |
-| `AlwaysSucceed` / `AlwaysFail` | forces the terminal result | optional steps / forced failure probes |
+| `Inverter` | swaps Success/Failure, passes Running and Skipped | "not detected" conditions |
+| `AlwaysSucceed` / `AlwaysFail` | forces the terminal result (`Skipped` maps to Success/Failure) | optional steps / forced failure probes |
 | `Repeat(n)` | runs the child `n` successful times; bounded per tick by `MAX_REPEAT_STEPS_PER_TICK` and the tree-wide step budget | combos, multi-hit attacks |
 | `Retry(n)` | retries failures up to `n` attempts, one attempt per tick | flaky network/interaction steps |
 | `UntilSuccess` / `UntilFailure` | keeps the child Running until the target result | wait for an event to stop |
@@ -460,7 +472,8 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 | `Throttle(window, max)` | at most `max` terminal results per time window | rate limits |
 | `EntryAction` | runs an action before the child's first tick in each activation; `Running` retries, `Failure` skips the child | lazy setup, one-time initialization |
 | `ExitAction` | runs an action when the child terminates or is aborted (its status is ignored) | cleanup, release locks/aim state |
-| `StatusMap` | remaps child Success/Failure/Running to configured statuses; a Running child mapped to terminal is aborted first | adapt status conventions, treat Running as Success/Failure |
+| `StatusMap` | remaps child Success/Failure/Running/Skipped to configured statuses; a Running child mapped to a terminal status is aborted first | adapt status conventions, treat Running as Success/Failure |
+| `PreconditionedNode` | evaluates preconditions in order `failure_if → success_if → skip_if → while_true → only_if → on_start`; transparent wrapper | skip/fail/succeed guards, behavior-tree-style preconditions |
 | `OnAnyBroadcastEvent(keys)` | aborts a running child when any of several broadcast channels receives an event | interrupt on multiple signals |
 
 `CooldownTrigger` is `Success` (default), `Failure`, or `Any`; builder helpers
@@ -836,7 +849,7 @@ processes; custom node kinds cannot be deserialized.
 | `TraceEvent::Error` | id, name, kind, path, message, time | recoverable business errors |
 
 `AbortReason` values: `Preempted`, `Timeout`, `ParallelDone`, `RaceDone`,
-`TreeAbort`.
+`TreeAbort`, `Precondition`.
 
 Custom tracer:
 
@@ -1023,9 +1036,9 @@ Composites: `sequence`, `reactive_sequence`, `selector`, `reactive_selector`,
 Decorators: `inverter`, `always_succeed`, `always_fail`, `repeat`, `retry`,
 `until_success`, `until_failure`, `probability`, `while`, `guard`, `expr_guard`,
 `expr_while`, `cooldown` (with optional `trigger`: `success`, `failure`, `any`),
-`entry_action`, `exit_action`, `status_map`, `timeout`, `limiter`, `throttle`,
-`on_change`, `on_condition_change`, `on_event`, `on_broadcast_event`, `delay`,
-`retry_backoff`, `run_once`.
+`entry_action`, `exit_action`, `status_map`, `preconditioned`, `timeout`,
+`limiter`, `throttle`, `on_change`, `on_condition_change`, `on_event`,
+`on_broadcast_event`, `delay`, `retry_backoff`, `run_once`.
 
 Leaves: `wait`, `wait_until`, `wait_for_event`, `wait_for_any_event`,
 `wait_for_broadcast_event`, `wait_for_any_broadcast_event`,
@@ -1501,6 +1514,14 @@ let mapped = BehaviorTreeBuilder::<()>::new("mapped")
     })
     .build()?;
 
+let pre = Preconditions::<World>::new()
+    .only_if(|ctx| ctx.world_ref().enemy_near)
+    .while_true(|ctx| ctx.world_ref().enemy_near)
+    .on_start(|_| Status::Success);
+let guarded = BehaviorTreeBuilder::<World>::new("guarded")
+    .precondition(pre, |b| b.action("work", |_| Status::Success))
+    .build()?;
+
 let observer = BehaviorTreeBuilder::<()>::new("observer")
     .on_any_broadcast_event(vec![BUS], |b| b.action("hold", |_| Status::Running))
     .build()?;
@@ -1655,7 +1676,7 @@ if !snapshot_diff.is_empty() || !id_diff.is_empty() {
 
 | Module | Main types |
 |---|---|
-| `playact` root | `Status`, `Node`, `BoxedNode`, `Context`, `Time`, `WakeHint` |
+| `playact` root | `Status`, `Node`, `BoxedNode`, `Context`, `Time`, `WakeHint`, `Preconditions`, `PreconditionedNode` |
 | `blackboard` | `Blackboard`, `Key`, `BlackboardChange` |
 | `tree` | `BehaviorTree`, `TreeDescription`, `NodePath` |
 | `builder` | `BehaviorTreeBuilder`, `BranchBuilder` |

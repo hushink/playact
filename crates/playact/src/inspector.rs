@@ -1158,7 +1158,7 @@ fn render_report(
             out.push_str("<div class=\"panel table-wrap\"><table>\n<thead><tr>");
             out.push_str(
                 "<th>Path</th><th>Node</th><th>Kind</th><th>ID</th><th>Status</th>\
-                 <th>Ticks</th><th>OK</th><th>Fail</th><th>Run</th><th>Aborts</th>\
+                 <th>Ticks</th><th>OK</th><th>Fail</th><th>Run</th><th>Skip</th><th>Aborts</th>\
                  <th>Errors</th><th>Avg</th><th>Max</th>",
             );
             out.push_str("</tr></thead>\n<tbody>\n");
@@ -1171,7 +1171,7 @@ fn render_report(
                      <td><span class=\"status {class}\">{label}</span></td>\
                      <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
                      <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                     <td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                     <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
                     escape_html(&format_path(path)),
                     escape_html(&node.name),
                     escape_html(node.kind.as_str()),
@@ -1180,6 +1180,7 @@ fn render_report(
                     node.successes,
                     node.failures,
                     node.running,
+                    node.skipped,
                     node.aborts,
                     node.errors,
                     format_duration(node.average_time()),
@@ -1495,8 +1496,8 @@ fn write_node_header(
     if let Some(stats) = stats {
         let _ = write!(
             out,
-            "<span class=\"stats\">{} ticks · {} ok · {} fail · {} run",
-            stats.ticks, stats.successes, stats.failures, stats.running
+            "<span class=\"stats\">{} ticks · {} ok · {} fail · {} run · {} skip",
+            stats.ticks, stats.successes, stats.failures, stats.running, stats.skipped
         );
         if stats.aborts > 0 {
             let _ = write!(out, " · {} aborts", stats.aborts);
@@ -1628,6 +1629,7 @@ fn status_parts(status: Option<Status>) -> (&'static str, &'static str) {
         Some(Status::Success) => ("success", "success"),
         Some(Status::Failure) => ("failure", "failure"),
         Some(Status::Running) => ("running", "running"),
+        Some(Status::Skipped) => ("skipped", "skipped"),
         None => ("unknown", "unknown"),
     }
 }
@@ -1817,6 +1819,7 @@ details > summary::-webkit-details-marker { display: none; }
 .status.success { color: var(--success); }
 .status.failure { color: var(--failure); }
 .status.running { color: var(--running); }
+.status.skipped { color: var(--muted); }
 .status.unknown { color: var(--unknown); }
 .diff-list { list-style: none; margin: 12px 0 0; padding: 0; }
 .diff-list li { padding: 4px 0; border-bottom: 1px solid var(--border); }

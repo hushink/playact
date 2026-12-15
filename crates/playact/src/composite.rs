@@ -56,6 +56,7 @@ pub struct Sequence<W> {
     children: Vec<BoxedNode<W>>,
     current: usize,
     running: bool,
+    any_executed: bool,
 }
 
 impl<W> Sequence<W> {
@@ -67,6 +68,7 @@ impl<W> Sequence<W> {
             children,
             current: 0,
             running: false,
+            any_executed: false,
         }
     }
 
@@ -84,12 +86,18 @@ impl<W> Node<W> for Sequence<W> {
             let status = ctx.tick_child(self.current, &mut self.children[self.current]);
             match status {
                 Status::Success => {
+                    self.any_executed = true;
+                    self.current += 1;
+                    self.running = false;
+                }
+                Status::Skipped => {
                     self.current += 1;
                     self.running = false;
                 }
                 Status::Failure => {
                     self.current = 0;
                     self.running = false;
+                    self.any_executed = false;
                     return Status::Failure;
                 }
                 Status::Running => {
@@ -98,9 +106,15 @@ impl<W> Node<W> for Sequence<W> {
                 }
             }
         }
+        let result = if self.children.is_empty() || self.any_executed {
+            Status::Success
+        } else {
+            Status::Skipped
+        };
         self.current = 0;
         self.running = false;
-        Status::Success
+        self.any_executed = false;
+        result
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
@@ -113,11 +127,13 @@ impl<W> Node<W> for Sequence<W> {
         }
         self.current = 0;
         self.running = false;
+        self.any_executed = false;
     }
 
     fn reset(&mut self) {
         self.current = 0;
         self.running = false;
+        self.any_executed = false;
         for child in &mut self.children {
             child.reset();
         }
@@ -140,11 +156,16 @@ impl<W> Node<W> for Sequence<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&(self.current, self.running)))
+        Some(state::encode(&(
+            self.current,
+            self.running,
+            self.any_executed,
+        )))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((current, running)) = state::decode::<(usize, bool)>(bytes) else {
+        let Some((current, running, any_executed)) = state::decode::<(usize, bool, bool)>(bytes)
+        else {
             return false;
         };
         if current > self.children.len() {
@@ -152,6 +173,7 @@ impl<W> Node<W> for Sequence<W> {
         }
         self.current = current;
         self.running = running;
+        self.any_executed = any_executed;
         true
     }
 
@@ -159,13 +181,14 @@ impl<W> Node<W> for Sequence<W> {
         Some(state::encode(&(
             self.current,
             self.running,
+            self.any_executed,
             save_children(&self.children),
         )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((current, running, children)) =
-            state::decode::<(usize, bool, Vec<Option<Vec<u8>>>)>(bytes)
+        let Some((current, running, any_executed, children)) =
+            state::decode::<(usize, bool, bool, Vec<Option<Vec<u8>>>)>(bytes)
         else {
             return false;
         };
@@ -174,6 +197,7 @@ impl<W> Node<W> for Sequence<W> {
         }
         self.current = current;
         self.running = running;
+        self.any_executed = any_executed;
         true
     }
 }
@@ -220,6 +244,7 @@ impl<W> ReactiveSequence<W> {
 impl<W> Node<W> for ReactiveSequence<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         let mut previous = self.last_running.take();
+        let mut all_skipped = !self.children.is_empty();
 
         for index in 0..self.children.len() {
             if let Some(old) = previous
@@ -233,9 +258,16 @@ impl<W> Node<W> for ReactiveSequence<W> {
             let status = ctx.tick_child(index, &mut self.children[index]);
             match status {
                 Status::Success => {
+                    all_skipped = false;
                     if previous == Some(index) {
                         previous = None;
                     }
+                }
+                Status::Skipped => {
+                    if previous == Some(index) {
+                        previous = None;
+                    }
+                    self.children[index].reset();
                 }
                 Status::Failure => {
                     if let Some(old) = previous
@@ -264,7 +296,11 @@ impl<W> Node<W> for ReactiveSequence<W> {
             self.abort_index(ctx, old);
         }
         self.last_running = None;
-        Status::Success
+        if all_skipped {
+            Status::Skipped
+        } else {
+            Status::Success
+        }
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
@@ -347,6 +383,7 @@ pub struct Selector<W> {
     children: Vec<BoxedNode<W>>,
     current: usize,
     running: bool,
+    saw_non_skipped: bool,
 }
 
 impl<W> Selector<W> {
@@ -358,6 +395,7 @@ impl<W> Selector<W> {
             children,
             current: 0,
             running: false,
+            saw_non_skipped: false,
         }
     }
 
@@ -375,12 +413,18 @@ impl<W> Node<W> for Selector<W> {
             let status = ctx.tick_child(self.current, &mut self.children[self.current]);
             match status {
                 Status::Failure => {
+                    self.saw_non_skipped = true;
+                    self.current += 1;
+                    self.running = false;
+                }
+                Status::Skipped => {
                     self.current += 1;
                     self.running = false;
                 }
                 Status::Success => {
                     self.current = 0;
                     self.running = false;
+                    self.saw_non_skipped = false;
                     return Status::Success;
                 }
                 Status::Running => {
@@ -389,9 +433,15 @@ impl<W> Node<W> for Selector<W> {
                 }
             }
         }
+        let result = if self.children.is_empty() || self.saw_non_skipped {
+            Status::Failure
+        } else {
+            Status::Skipped
+        };
         self.current = 0;
         self.running = false;
-        Status::Failure
+        self.saw_non_skipped = false;
+        result
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
@@ -404,11 +454,13 @@ impl<W> Node<W> for Selector<W> {
         }
         self.current = 0;
         self.running = false;
+        self.saw_non_skipped = false;
     }
 
     fn reset(&mut self) {
         self.current = 0;
         self.running = false;
+        self.saw_non_skipped = false;
         for child in &mut self.children {
             child.reset();
         }
@@ -431,11 +483,16 @@ impl<W> Node<W> for Selector<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&(self.current, self.running)))
+        Some(state::encode(&(
+            self.current,
+            self.running,
+            self.saw_non_skipped,
+        )))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((current, running)) = state::decode::<(usize, bool)>(bytes) else {
+        let Some((current, running, saw_non_skipped)) = state::decode::<(usize, bool, bool)>(bytes)
+        else {
             return false;
         };
         if current > self.children.len() {
@@ -443,6 +500,7 @@ impl<W> Node<W> for Selector<W> {
         }
         self.current = current;
         self.running = running;
+        self.saw_non_skipped = saw_non_skipped;
         true
     }
 
@@ -450,13 +508,14 @@ impl<W> Node<W> for Selector<W> {
         Some(state::encode(&(
             self.current,
             self.running,
+            self.saw_non_skipped,
             save_children(&self.children),
         )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((current, running, children)) =
-            state::decode::<(usize, bool, Vec<Option<Vec<u8>>>)>(bytes)
+        let Some((current, running, saw_non_skipped, children)) =
+            state::decode::<(usize, bool, bool, Vec<Option<Vec<u8>>>)>(bytes)
         else {
             return false;
         };
@@ -465,6 +524,7 @@ impl<W> Node<W> for Selector<W> {
         }
         self.current = current;
         self.running = running;
+        self.saw_non_skipped = saw_non_skipped;
         true
     }
 }
@@ -511,6 +571,7 @@ impl<W> ReactiveSelector<W> {
 impl<W> Node<W> for ReactiveSelector<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         let mut previous = self.last_running.take();
+        let mut all_skipped = !self.children.is_empty();
 
         for index in 0..self.children.len() {
             if let Some(old) = previous
@@ -532,7 +593,14 @@ impl<W> Node<W> for ReactiveSelector<W> {
                     self.last_running = None;
                     return Status::Success;
                 }
+                Status::Skipped => {
+                    if previous == Some(index) {
+                        previous = None;
+                    }
+                    self.children[index].reset();
+                }
                 Status::Failure => {
+                    all_skipped = false;
                     if previous == Some(index) {
                         previous = None;
                     }
@@ -555,7 +623,11 @@ impl<W> Node<W> for ReactiveSelector<W> {
             self.abort_index(ctx, old);
         }
         self.last_running = None;
-        Status::Failure
+        if all_skipped {
+            Status::Skipped
+        } else {
+            Status::Failure
+        }
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
@@ -732,6 +804,10 @@ impl<W> Node<W> for RandomSelector<W> {
                     return Status::Success;
                 }
                 Status::Running => return Status::Running,
+                Status::Skipped => {
+                    self.finish_activation();
+                    return Status::Skipped;
+                }
                 Status::Failure => {
                     // Continue with the branches after this one in the order
                     // chosen for this activation; never reshuffle or retry.
@@ -752,6 +828,10 @@ impl<W> Node<W> for RandomSelector<W> {
                 Status::Running => {
                     self.current = Some(index);
                     return Status::Running;
+                }
+                Status::Skipped => {
+                    self.finish_activation();
+                    return Status::Skipped;
                 }
                 Status::Success => {
                     self.finish_activation();
@@ -1053,6 +1133,10 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
                     return Status::Success;
                 }
                 Status::Failure => {}
+                Status::Skipped => {
+                    self.finish_activation();
+                    return Status::Skipped;
+                }
                 Status::Running => {
                     self.current = Some(index);
                     return Status::Running;
@@ -1073,6 +1157,10 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
                 Status::Running => {
                     self.current = Some(index);
                     return Status::Running;
+                }
+                Status::Skipped => {
+                    self.finish_activation();
+                    return Status::Skipped;
                 }
                 Status::Success => {
                     self.finish_activation();
@@ -1232,6 +1320,7 @@ pub struct RandomSequence<W> {
     order: Vec<usize>,
     position: usize,
     current: Option<usize>,
+    saw_non_skipped: bool,
 }
 
 impl<W> RandomSequence<W> {
@@ -1248,6 +1337,7 @@ impl<W> RandomSequence<W> {
             order: Vec::new(),
             position: 0,
             current: None,
+            saw_non_skipped: false,
         }
     }
 
@@ -1281,6 +1371,7 @@ impl<W> RandomSequence<W> {
         self.order.clear();
         self.position = 0;
         self.current = None;
+        self.saw_non_skipped = false;
     }
 
     fn abort_index(&mut self, ctx: &mut Context<'_, W>, index: usize) {
@@ -1306,7 +1397,10 @@ impl<W> Node<W> for RandomSequence<W> {
                     self.finish_activation();
                     return Status::Failure;
                 }
-                Status::Success => {}
+                Status::Skipped => {}
+                Status::Success => {
+                    self.saw_non_skipped = true;
+                }
             }
         }
 
@@ -1319,7 +1413,10 @@ impl<W> Node<W> for RandomSequence<W> {
             self.position += 1;
 
             match ctx.tick_child(index, &mut self.children[index]) {
-                Status::Success => continue,
+                Status::Success => {
+                    self.saw_non_skipped = true;
+                }
+                Status::Skipped => continue,
                 Status::Running => {
                     self.current = Some(index);
                     return Status::Running;
@@ -1331,8 +1428,13 @@ impl<W> Node<W> for RandomSequence<W> {
             }
         }
 
+        let result = if self.saw_non_skipped {
+            Status::Success
+        } else {
+            Status::Skipped
+        };
         self.finish_activation();
-        Status::Success
+        result
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
@@ -1382,12 +1484,13 @@ impl<W> Node<W> for RandomSequence<W> {
             self.order.clone(),
             self.position,
             self.current,
+            self.saw_non_skipped,
         )))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((rng, order, position, current)) =
-            state::decode::<(u64, Vec<usize>, usize, Option<usize>)>(bytes)
+        let Some((rng, order, position, current, saw_non_skipped)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>, bool)>(bytes)
         else {
             return false;
         };
@@ -1408,6 +1511,7 @@ impl<W> Node<W> for RandomSequence<W> {
         self.order = order;
         self.position = position;
         self.current = current;
+        self.saw_non_skipped = saw_non_skipped;
         true
     }
 
@@ -1417,14 +1521,18 @@ impl<W> Node<W> for RandomSequence<W> {
             self.order.clone(),
             self.position,
             self.current,
-            save_children(&self.children),
+            (self.saw_non_skipped, save_children(&self.children)),
         )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((rng, order, position, current, children)) =
-            state::decode::<(u64, Vec<usize>, usize, Option<usize>, Vec<Option<Vec<u8>>>)>(bytes)
-        else {
+        let Some((rng, order, position, current, (saw_non_skipped, children))) = state::decode::<(
+            u64,
+            Vec<usize>,
+            usize,
+            Option<usize>,
+            (bool, Vec<Option<Vec<u8>>>),
+        )>(bytes) else {
             return false;
         };
         if order.len() > self.children.len()
@@ -1447,6 +1555,7 @@ impl<W> Node<W> for RandomSequence<W> {
         self.order = order;
         self.position = position;
         self.current = current;
+        self.saw_non_skipped = saw_non_skipped;
         true
     }
 }
@@ -1466,6 +1575,7 @@ pub struct WeightedRandomSequence<W> {
     order: Vec<usize>,
     position: usize,
     current: Option<usize>,
+    saw_non_skipped: bool,
 }
 
 impl<W> WeightedRandomSequence<W> {
@@ -1489,6 +1599,7 @@ impl<W> WeightedRandomSequence<W> {
             order: Vec::new(),
             position: 0,
             current: None,
+            saw_non_skipped: false,
         }
     }
 
@@ -1545,6 +1656,7 @@ impl<W> WeightedRandomSequence<W> {
         self.order.clear();
         self.position = 0;
         self.current = None;
+        self.saw_non_skipped = false;
     }
 
     fn abort_index(&mut self, ctx: &mut Context<'_, W>, index: usize) {
@@ -1570,7 +1682,10 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
                     self.finish_activation();
                     return Status::Failure;
                 }
-                Status::Success => {}
+                Status::Skipped => {}
+                Status::Success => {
+                    self.saw_non_skipped = true;
+                }
             }
         }
 
@@ -1587,7 +1702,10 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
             self.position += 1;
 
             match ctx.tick_child(index, &mut self.children[index]) {
-                Status::Success => continue,
+                Status::Success => {
+                    self.saw_non_skipped = true;
+                }
+                Status::Skipped => continue,
                 Status::Running => {
                     self.current = Some(index);
                     return Status::Running;
@@ -1599,8 +1717,13 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
             }
         }
 
+        let result = if self.saw_non_skipped {
+            Status::Success
+        } else {
+            Status::Skipped
+        };
         self.finish_activation();
-        Status::Success
+        result
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
@@ -1659,12 +1782,13 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
             self.order.clone(),
             self.position,
             self.current,
+            self.saw_non_skipped,
         )))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((rng, order, position, current)) =
-            state::decode::<(u64, Vec<usize>, usize, Option<usize>)>(bytes)
+        let Some((rng, order, position, current, saw_non_skipped)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>, bool)>(bytes)
         else {
             return false;
         };
@@ -1685,6 +1809,7 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
         self.order = order;
         self.position = position;
         self.current = current;
+        self.saw_non_skipped = saw_non_skipped;
         true
     }
 
@@ -1694,14 +1819,18 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
             self.order.clone(),
             self.position,
             self.current,
-            save_children(&self.children),
+            (self.saw_non_skipped, save_children(&self.children)),
         )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((rng, order, position, current, children)) =
-            state::decode::<(u64, Vec<usize>, usize, Option<usize>, Vec<Option<Vec<u8>>>)>(bytes)
-        else {
+        let Some((rng, order, position, current, (saw_non_skipped, children))) = state::decode::<(
+            u64,
+            Vec<usize>,
+            usize,
+            Option<usize>,
+            (bool, Vec<Option<Vec<u8>>>),
+        )>(bytes) else {
             return false;
         };
         if order.len() > self.children.len()
@@ -1724,6 +1853,7 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
         self.order = order;
         self.position = position;
         self.current = current;
+        self.saw_non_skipped = saw_non_skipped;
         true
     }
 }
@@ -2672,6 +2802,7 @@ impl<W> Node<W> for Parallel<W> {
 
         let mut successes = 0usize;
         let mut failures = 0usize;
+        let mut skipped = 0usize;
 
         for index in 0..self.children.len() {
             let status = ctx.tick_child(index, &mut self.children[index]);
@@ -2679,6 +2810,7 @@ impl<W> Node<W> for Parallel<W> {
             match status {
                 Status::Success => successes += 1,
                 Status::Failure => failures += 1,
+                Status::Skipped => skipped += 1,
                 Status::Running => {}
             }
         }
@@ -2689,7 +2821,14 @@ impl<W> Node<W> for Parallel<W> {
             self.abort_running(ctx, AbortReason::ParallelDone);
             return Status::Failure;
         }
-        if self.success.is_satisfied(successes, total) {
+        if skipped == total {
+            return Status::Skipped;
+        }
+        let effective_successes = match self.success {
+            Threshold::All => successes + skipped,
+            Threshold::Any | Threshold::AtLeast(_) => successes,
+        };
+        if self.success.is_satisfied(effective_successes, total) {
             self.abort_running(ctx, AbortReason::ParallelDone);
             return Status::Success;
         }
@@ -2883,6 +3022,7 @@ impl<W> Node<W> for MemParallel<W> {
 
         let mut successes = 0usize;
         let mut failures = 0usize;
+        let mut skipped = 0usize;
         let mut running = false;
 
         for index in 0..self.children.len() {
@@ -2907,6 +3047,10 @@ impl<W> Node<W> for MemParallel<W> {
                     self.states[index] = MemChildState::Failure;
                     failures += 1;
                 }
+                Status::Skipped => {
+                    self.states[index] = MemChildState::Pending;
+                    skipped += 1;
+                }
                 Status::Running => {
                     self.states[index] = MemChildState::Running;
                     running = true;
@@ -2921,7 +3065,15 @@ impl<W> Node<W> for MemParallel<W> {
             self.reset_states();
             return Status::Failure;
         }
-        if self.success.is_satisfied(successes, total) {
+        if successes == 0 && failures == 0 && skipped == total {
+            self.reset_states();
+            return Status::Skipped;
+        }
+        let effective_successes = match self.success {
+            Threshold::All => successes + skipped,
+            Threshold::Any | Threshold::AtLeast(_) => successes,
+        };
+        if self.success.is_satisfied(effective_successes, total) {
             self.abort_running(ctx, AbortReason::ParallelDone);
             self.reset_states();
             return Status::Success;
@@ -3030,6 +3182,7 @@ pub struct After<W> {
     children: Vec<BoxedNode<W>>,
     next_success_index: usize,
     running: Vec<bool>,
+    any_executed: bool,
 }
 
 impl<W> After<W> {
@@ -3042,6 +3195,7 @@ impl<W> After<W> {
             children,
             next_success_index: 0,
             running,
+            any_executed: false,
         }
     }
 
@@ -3074,10 +3228,17 @@ impl<W> Node<W> for After<W> {
             self.running[index] = status.is_running();
             match status {
                 Status::Running => {}
+                Status::Skipped => {
+                    self.running[index] = false;
+                    if index == self.next_success_index {
+                        self.next_success_index += 1;
+                    }
+                }
                 Status::Failure => {
                     self.running[index] = false;
                     self.abort_running(ctx, AbortReason::ParallelDone);
                     self.next_success_index = 0;
+                    self.any_executed = false;
                     return Status::Failure;
                 }
                 Status::Success => {
@@ -3085,8 +3246,10 @@ impl<W> Node<W> for After<W> {
                     if index != self.next_success_index {
                         self.abort_running(ctx, AbortReason::ParallelDone);
                         self.next_success_index = 0;
+                        self.any_executed = false;
                         return Status::Failure;
                     }
+                    self.any_executed = true;
                     self.next_success_index += 1;
                 }
             }
@@ -3094,7 +3257,13 @@ impl<W> Node<W> for After<W> {
 
         if self.next_success_index == self.children.len() {
             self.next_success_index = 0;
-            Status::Success
+            let result = if self.any_executed {
+                Status::Success
+            } else {
+                Status::Skipped
+            };
+            self.any_executed = false;
+            result
         } else {
             Status::Running
         }
@@ -3103,11 +3272,13 @@ impl<W> Node<W> for After<W> {
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
         self.abort_running(ctx, AbortReason::Preempted);
         self.next_success_index = 0;
+        self.any_executed = false;
     }
 
     fn reset(&mut self) {
         self.next_success_index = 0;
         self.running.fill(false);
+        self.any_executed = false;
         for child in &mut self.children {
             child.reset();
         }
@@ -3140,11 +3311,14 @@ impl<W> Node<W> for After<W> {
         Some(state::encode(&(
             self.next_success_index,
             self.running.clone(),
+            self.any_executed,
         )))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((next_success_index, running)) = state::decode::<(usize, Vec<bool>)>(bytes) else {
+        let Some((next_success_index, running, any_executed)) =
+            state::decode::<(usize, Vec<bool>, bool)>(bytes)
+        else {
             return false;
         };
         if next_success_index > self.children.len() || running.len() != self.children.len() {
@@ -3152,6 +3326,7 @@ impl<W> Node<W> for After<W> {
         }
         self.next_success_index = next_success_index;
         self.running = running;
+        self.any_executed = any_executed;
         true
     }
 
@@ -3159,13 +3334,14 @@ impl<W> Node<W> for After<W> {
         Some(state::encode(&(
             self.next_success_index,
             self.running.clone(),
+            self.any_executed,
             save_children(&self.children),
         )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((next_success_index, running, children)) =
-            state::decode::<(usize, Vec<bool>, Vec<Option<Vec<u8>>>)>(bytes)
+        let Some((next_success_index, running, any_executed, children)) =
+            state::decode::<(usize, Vec<bool>, bool, Vec<Option<Vec<u8>>>)>(bytes)
         else {
             return false;
         };
@@ -3177,6 +3353,7 @@ impl<W> Node<W> for After<W> {
         }
         self.next_success_index = next_success_index;
         self.running = running;
+        self.any_executed = any_executed;
         true
     }
 }
@@ -3233,17 +3410,26 @@ impl<W> Node<W> for Race<W> {
             return Status::Failure;
         }
 
+        let mut skipped = 0usize;
         for index in 0..self.children.len() {
             let status = ctx.tick_child(index, &mut self.children[index]);
             self.running[index] = status.is_running();
 
-            if status.is_terminal() {
-                self.abort_running(ctx, Some(index), AbortReason::RaceDone);
-                return status;
+            match status {
+                Status::Skipped => skipped += 1,
+                Status::Success | Status::Failure => {
+                    self.abort_running(ctx, Some(index), AbortReason::RaceDone);
+                    return status;
+                }
+                Status::Running => {}
             }
         }
 
-        Status::Running
+        if skipped == self.children.len() {
+            Status::Skipped
+        } else {
+            Status::Running
+        }
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
