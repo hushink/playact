@@ -86,11 +86,11 @@ playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 | 领域 | 内容 |
 |---|---|
 | 核心 | `Status`、`Node`、`NodeId`、`Context`、类型安全 `Blackboard`、`Time`、`Kind` |
-| 组合节点 | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`UtilitySelector`、`Parallel`、`MemParallel`、`Race`、`IfThenElse`、`Switch`、`Compare` |
-| 装饰节点 | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`Guard`、`OnChange` |
-| 叶子节点 | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`SetValue`、`TryAction`、`AsyncAction` |
+| 组合节点 | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`（曲线/权重）、`Parallel`、`MemParallel`、`Race`、`SimpleParallel`、`IfThenElse`、`Switch`、`Compare`、`CompareKeys` |
+| 装饰节点 | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`Guard`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`Delay`、`RunOnce` |
+| 叶子节点 | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`PublishBroadcastEvent`、`SetValue`、`ExprSetValue`、`TryAction`、`AsyncAction`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
 | 组合复用 | typestate 构建器、`SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、带端口重映射的 `ScopedSubtree`、嵌套 `BehaviorTree`、可调度服务 |
-| 事件与状态 | 黑板变更监听/版本、广播事件通道、`OnChange` abort、内联表达式引擎、检查点、场景回放 |
+| 事件与状态 | 黑板变更监听/版本、广播事件通道、类型化事件叶子、`OnChange`/`OnConditionChange` abort、可写入的内联表达式引擎、检查点、场景回放 |
 | 可观测性 | `Tracer`、`MultiTracer`、`StatsTracer`（路径与 `NodeId`）、`SampledTracer`、`AsyncStatsTracer`、Prometheus 文本导出、带状态树、错误事件、`last_status`、ASCII/DOT/Mermaid `describe`、结构化 `TreeDiff`、HTML inspector |
 | 持久化 | 带版本的结构快照与按 `NodeId` 的快照、闭包/任务状态钩子、原子检查点、可选 typed 黑板序列化 |
 | 运行时控制 | `WakeHint`/`WakeSignal`/`WakeDriver` 事件驱动 tick、确定性 reseed、`TickSchedule`/`TickScheduler` LOD 调度、`ParallelRunner` 并行独立树 |

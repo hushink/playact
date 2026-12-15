@@ -281,7 +281,11 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `utility_selector` | - | `name`、`hysteresis`（`0.0`）、`branches`（`[]`） | 每帧评分选择 |
 | `if_then_else` | `condition`、`then`、`else` | `name`、`params`（`null`） | 谓词选择分支 |
 | `compare` | `key`、`op`、`value` | `name` | 将注册 key 与固定值比较（`eq`、`ne`、`lt`、`le`、`gt`、`ge`） |
+| `compare_keys` | `left`、`right`、`op` | `name` | 比较两个已注册类型化 key（两者都用 `compare_key` 注册） |
 | `expr_if_then_else` | `expr`、`then`、`else` | `name` | 由内联布尔表达式选择分支 |
+| `random_sequence` | `seed` | `name`、`children`（`[]`） | 带记忆的确定性随机顺序 sequence |
+| `weighted_random_sequence` | `seed` | `name`、`weights`（`[]`）、`children`（`[]`） | 加权随机顺序 sequence；权重 `0` 跳过该子节点 |
+| `simple_parallel` | `main` | `name`、`background`（`null`） | 主节点决定结果；可选后台子节点在主节点 `Running` 期间运行 |
 
 阈值写法：
 
@@ -297,8 +301,12 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 `utility_selector` 分支：
 
 ```json
-{"score": "heal_urgency", "params": {"threshold": 0.3}, "child": {...}}
+{"score": "heal_urgency", "params": {"threshold": 0.3}, "curve": "quadratic", "weight": 1.5, "child": {...}}
 ```
+
+`utility_selector` 分支支持可选 `curve`（`linear`、`quadratic`、`cubic`、
+`inverse_quadratic`、`smooth_step`，作用于钳制到 `[0,1]` 的分数）与 `weight`
+乘数（默认 `1.0`）。
 
 紧凑示例：
 
@@ -332,6 +340,12 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `expr_while` | `expr`、`child` | `name` | 内联表达式为真时重复子节点 |
 | `expr_guard` | `expr`、`child` | `name` | 内联表达式为假时阻断/abort |
 | `on_change` | `key`、`child` | `name` | 监视的注册 key 变化时 abort 运行中的子节点 |
+| `on_condition_change` | `condition`、`child` | `name`、`params`（`null`） | 注册谓词取值变化时 abort 运行中的子节点 |
+| `on_event` | `event`、`child` | `name` | 注册事件队列有事件时 abort 运行中的子节点 |
+| `on_broadcast_event` | `event`、`child` | `name` | 广播事件到达时 abort 运行中的子节点 |
+| `delay` | `duration_ms`、`child` | `name` | 每次激活首次 tick 子节点前等待虚拟时间 |
+| `retry_backoff` | `max_attempts`、`initial_delay_ms`、`child` | `name`、`max_delay_ms`（默认 `initial_delay_ms`） | 按指数虚拟时间退避重试失败 |
+| `run_once` | `child` | `name` | 运行子节点一次并缓存终态直到 reset |
 | `cooldown` | `duration_ms`、`child` | `name` | 成功后的冷却 |
 | `timeout` | `duration_ms`、`child` | `name` | 虚拟时间超时 |
 | `limiter` | `max`（`> 0`）、`child` | `name` | 终态次数配额 |
@@ -371,8 +385,17 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `wait_until` | `condition` | `name`、`params`（`null`） | 等待谓词成立 |
 | `wait_for_event` | `event` | `name` | FIFO 消费注册事件队列 |
 | `wait_for_broadcast_event` | `event` | `name` | 等待注册广播 key 上的广播事件 |
+| `wait_for_key_change` | `key` | `name` | 等待注册监视 key 的版本变化（支持 wake hint） |
+| `emit_event` | `event`、`value` | `name` | 向注册事件队列推送类型化值 |
+| `publish_broadcast_event` | `event`、`value` | `name` | 向注册广播通道发布类型化值 |
 | `expr_condition` | `expr` | `name` | 由内联布尔表达式驱动的 condition 叶子 |
 | `expr_wait_until` | `expr` | `name` | 等待内联布尔表达式为真 |
+| `expr_set_value` | `key`、`expr` | `name` | 将内联表达式结果写入注册表达式 key |
+| `compare_keys` | `left`、`right`、`op` | `name` | 比较两个已注册 compare key |
+| `log` | `message` | `name`、`level`（`info`；`debug`/`info`/`warn`/`error`） | 输出日志并返回 `Success` |
+| `succeed` / `noop` | - | `name` | 恒成功叶子 |
+| `fail` | - | `name` | 恒失败叶子 |
+| `always_running` | - | `name` | 恒返回 `Running` 的叶子 |
 | `set_value` | `key`、`value` | `name` | 每帧写入 typed 黑板值 |
 
 ```json
@@ -429,11 +452,15 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `utility_selector` 分支的 `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
-| `wait_for_event` | `registry.event_key::<T>(key)` |
-| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `wait_for_event` | `registry.event_key::<T>(key)`（需要 `Clone + Deserialize`） |
+| `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
+| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)`（需要 `Clone + Deserialize`） |
+| `publish_broadcast_event` / `on_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
 | `compare` | `registry.compare_key::<T>(key)` |
-| `on_change` | `registry.watch_key::<T>(key)` |
+| `compare_keys` | 两个 key 都用 `registry.compare_key::<T>(key)` 注册 |
+| `on_change` / `wait_for_key_change` | `registry.watch_key::<T>(key)` |
 | `expr_*` 标识符 | `registry.expr_key::<T>(key)` |
+| `expr_set_value` 目标 key | `registry.expr_key::<T>(key)`，类型需实现 `ExprConvert` 且支持赋值 |
 | key 别名 | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)`（值类型需 `Clone`） |
 | `contract` | `registry.contract_key(&KEY)` |

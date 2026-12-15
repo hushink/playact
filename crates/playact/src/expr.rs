@@ -204,11 +204,13 @@ impl ExprConvert for u64 {
         let ExprValue::Float(value) = value else {
             return None;
         };
-        if value.is_finite()
-            && value.fract() == 0.0
-            && (0.0..18_446_744_073_709_551_616.0).contains(&value)
-        {
-            Some(value as u64)
+        if value.is_finite() && (0.0..18_446_744_073_709_551_616.0).contains(&value) {
+            let converted = value as u64;
+            if converted as f64 == value {
+                Some(converted)
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -232,9 +234,13 @@ impl ExprConvert for usize {
         let ExprValue::Float(value) = value else {
             return None;
         };
-        if value.is_finite() && value.fract() == 0.0 && value >= 0.0 && value < (usize::MAX as f64)
-        {
-            Some(value as usize)
+        if value.is_finite() && (0.0..(usize::MAX as f64)).contains(&value) {
+            let converted = value as usize;
+            if converted as f64 == value {
+                Some(converted)
+            } else {
+                None
+            }
         } else {
             None
         }

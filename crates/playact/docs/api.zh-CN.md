@@ -1336,10 +1336,10 @@ shared.tick(&mut goblin_b, &mut world, time);
 | `blackboard` | `Blackboard`、`Key`、`BlackboardChange` |
 | `tree` | `BehaviorTree`、`TreeDescription`、`NodePath` |
 | `builder` | `BehaviorTreeBuilder`、`BranchBuilder` |
-| `composite` | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`UtilitySelector`、`Parallel`、`MemParallel`、`Race`、`IfThenElse`、`Switch`、`Threshold` |
-| `compare` / `expr` | `Compare`、`CompareOp`、`CompiledExpr`、`ExprValue`、`ExprType` |
-| `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`OnChange` |
-| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`TryAction`、`SetValue` |
+| `composite` | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`、`UtilityCurve`、`Parallel`、`MemParallel`、`Race`、`SimpleParallel`、`IfThenElse`、`Switch`、`Threshold` |
+| `compare` / `expr` | `Compare`、`CompareKeys`、`CompareOp`、`CompiledExpr`、`ExprSetValue`、`ExprValue`、`ExprType` |
+| `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`Delay`、`RunOnce` |
+| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`PublishBroadcastEvent`、`TryAction`、`SetValue`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
 | `event` / `command` | `EventKey`、`BroadcastEventKey`、`EventSubscription`、`EventQueue`、`CommandBuffer` |
 | `async_action` / `shared` | `AsyncAction`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard`、`SharedReadGuard`、`SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |

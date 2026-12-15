@@ -1748,7 +1748,8 @@ impl<W> SimpleParallel<W> {
     /// Creates the composite from a main child and an optional background child.
     #[must_use]
     pub fn new(main: BoxedNode<W>, background: Option<BoxedNode<W>>) -> Self {
-        let mut children = vec![main];
+        let mut children = Vec::with_capacity(2);
+        children.push(main);
         if let Some(background) = background {
             children.push(background);
         }

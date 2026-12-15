@@ -92,11 +92,11 @@ Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
 | Area | Included |
 |---|---|
 | Core | `Status`, `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind` |
-| Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `UtilitySelector`, `Parallel`, `MemParallel`, `Race`, `IfThenElse`, `Switch`, `Compare` |
-| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange` |
-| Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForBroadcastEvent`, `SetValue`, `TryAction`, `AsyncAction` |
+| Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector` (curves/weights), `Parallel`, `MemParallel`, `Race`, `SimpleParallel`, `IfThenElse`, `Switch`, `Compare`, `CompareKeys` |
+| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `Delay`, `RunOnce` |
+| Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `PublishBroadcastEvent`, `SetValue`, `ExprSetValue`, `TryAction`, `AsyncAction`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
 | Composition | Typestate builder, `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` with port remapping, nested `BehaviorTree`, scheduled services |
-| Events & state | Blackboard change listeners/versions, broadcast event channels, `OnChange` abort, inline expression engine, checkpoints, scenarios |
+| Events & state | Blackboard change listeners/versions, broadcast event channels, typed event leaves, `OnChange`/`OnConditionChange` abort, inline expression engine with writes, checkpoints, scenarios |
 | Observability | `Tracer`, `MultiTracer`, `StatsTracer` (path and `NodeId`), `SampledTracer`, `AsyncStatsTracer`, Prometheus text export, live status tree, error events, `last_status`, ASCII/DOT/Mermaid `describe`, structural `TreeDiff`, HTML inspector |
 | Persistence | Versioned structural and ID-keyed node snapshots, closure/task state hooks, atomic checkpoints, opt-in typed blackboard serialization |
 | Runtime control | `WakeHint`/`WakeSignal`/`WakeDriver` event-driven ticking, deterministic reseeding, `TickSchedule`/`TickScheduler` LOD scheduling, `ParallelRunner` parallel independent trees |

@@ -320,7 +320,11 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `utility_selector` | - | `name`, `hysteresis` (`0.0`), `branches` (`[]`) | scores branches every tick |
 | `if_then_else` | `condition`, `then`, `else` | `name`, `params` (`null`) | predicate-selected branch |
 | `compare` | `key`, `op`, `value` | `name` | compares a registered key with a fixed value (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) |
+| `compare_keys` | `left`, `right`, `op` | `name` | compares two registered typed keys (both registered with `compare_key`) |
 | `expr_if_then_else` | `expr`, `then`, `else` | `name` | branch selected by an inline boolean expression |
+| `random_sequence` | `seed` | `name`, `children` (`[]`) | deterministic shuffled sequence with memory |
+| `weighted_random_sequence` | `seed` | `name`, `weights` (`[]`), `children` (`[]`) | weighted shuffled sequence; weight `0` skips the child |
+| `simple_parallel` | `main` | `name`, `background` (`null`) | main child drives status; optional background child runs while main is `Running` |
 
 Thresholds:
 
@@ -337,8 +341,12 @@ value matches no branch; without it those cases return Failure.
 `utility_selector` branches use:
 
 ```json
-{"score": "heal_urgency", "params": {"threshold": 0.3}, "child": {...}}
+{"score": "heal_urgency", "params": {"threshold": 0.3}, "curve": "quadratic", "weight": 1.5, "child": {...}}
 ```
+
+`utility_selector` branches accept an optional `curve` (`linear`, `quadratic`,
+`cubic`, `inverse_quadratic`, `smooth_step`) applied to the clamped score, and a
+`weight` multiplier (default `1.0`).
 
 Compact examples:
 
@@ -372,6 +380,12 @@ Compact examples:
 | `expr_while` | `expr`, `child` | `name` | repeats child while an inline expression holds |
 | `expr_guard` | `expr`, `child` | `name` | blocks/aborts child when an inline expression is false |
 | `on_change` | `key`, `child` | `name` | aborts a running child when a registered watched key changes |
+| `on_condition_change` | `condition`, `child` | `name`, `params` (`null`) | aborts a running child when a registered predicate's value changes |
+| `on_event` | `event`, `child` | `name` | aborts a running child when a registered event queue has an event |
+| `on_broadcast_event` | `event`, `child` | `name` | aborts a running child when a broadcast event arrives |
+| `delay` | `duration_ms`, `child` | `name` | waits virtual time before the first child tick of an activation |
+| `retry_backoff` | `max_attempts`, `initial_delay_ms`, `child` | `name`, `max_delay_ms` (`initial_delay_ms`) | retries failures with exponential virtual-time backoff |
+| `run_once` | `child` | `name` | runs the child once and caches its terminal status until reset |
 | `cooldown` | `duration_ms`, `child` | `name` | cooldown after Success |
 | `timeout` | `duration_ms`, `child` | `name` | virtual-time timeout |
 | `limiter` | `max` (`> 0`), `child` | `name` | terminal-result quota |
@@ -411,8 +425,17 @@ Compact examples:
 | `wait_until` | `condition` | `name`, `params` (`null`) | waits for a predicate |
 | `wait_for_event` | `event` | `name` | consumes the registered event queue FIFO |
 | `wait_for_broadcast_event` | `event` | `name` | waits for a broadcast event on a registered broadcast key |
+| `wait_for_key_change` | `key` | `name` | waits until a registered watched key version changes (wake-hint friendly) |
+| `emit_event` | `event`, `value` | `name` | pushes a typed value to a registered event queue |
+| `publish_broadcast_event` | `event`, `value` | `name` | publishes a typed value to a registered broadcast channel |
 | `expr_condition` | `expr` | `name` | condition leaf driven by an inline boolean expression |
 | `expr_wait_until` | `expr` | `name` | waits until an inline boolean expression is true |
+| `expr_set_value` | `key`, `expr` | `name` | writes an inline expression result to a registered expression key |
+| `compare_keys` | `left`, `right`, `op` | `name` | compares two registered compare keys |
+| `log` | `message` | `name`, `level` (`info`; `debug`/`info`/`warn`/`error`) | logs a message and returns `Success` |
+| `succeed` / `noop` | - | `name` | constant success leaves |
+| `fail` | - | `name` | constant failure leaf |
+| `always_running` | - | `name` | leaf that always returns `Running` |
 | `set_value` | `key`, `value` | `name` | writes a typed blackboard value every tick |
 
 ```json
@@ -472,11 +495,15 @@ condition evaluate to `false`.
 | `utility_selector` branch `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
-| `wait_for_event` | `registry.event_key::<T>(key)` |
-| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `wait_for_event` | `registry.event_key::<T>(key)` (requires `Clone + Deserialize`) |
+| `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
+| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` (requires `Clone + Deserialize`) |
+| `publish_broadcast_event` / `on_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
 | `compare` | `registry.compare_key::<T>(key)` |
-| `on_change` | `registry.watch_key::<T>(key)` |
+| `compare_keys` | both keys registered with `registry.compare_key::<T>(key)` |
+| `on_change` / `wait_for_key_change` | `registry.watch_key::<T>(key)` |
 | `expr_*` identifiers | `registry.expr_key::<T>(key)` |
+| `expr_set_value` destination | `registry.expr_key::<T>(key)` with an `ExprConvert` type that supports assignment |
 | key aliases | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)` (value must be `Clone`) |
 | `contract` | `registry.contract_key(&KEY)` |

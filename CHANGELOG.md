@@ -13,10 +13,16 @@ release branches.
 - **Configuration expressiveness**
   - `Compare` node (`compare` config type, `NodeRegistry::compare_key`,
     builder `.compare`) for typed blackboard comparisons.
+  - `CompareKeys` node for comparing two typed blackboard keys, with config
+    `compare_keys` registration through `compare_key`.
   - Zero-dependency expression engine (`playact::expr`) with static type
     checking and config nodes `expr_condition`, `expr_guard`, `expr_while`,
-    `expr_wait_until`, `expr_if_then_else`; register typed keys with
-    `NodeRegistry::expr_key`.
+    `expr_wait_until`, `expr_if_then_else`, and `expr_set_value`; register
+    typed keys with `NodeRegistry::expr_key`. `ExprSetValue` writes expression
+    results back to typed keys (with checked numeric conversions and an atomic
+    shared-board read-modify-write). Builder helpers `expr_condition`,
+    `expr_wait_until`, `expr_guard`, `expr_while_do`, `expr_if_then_else`, and
+    `expr_set_value` mirror the config nodes.
   - `NodeRegistry::key_alias` for short configuration key names, resolved
     across switch/set-value/compare/event/scoped/contract/expression keys.
   - Scoped-subtree port remapping (`ScopedSubtree::input_mapped`,
@@ -25,15 +31,31 @@ release branches.
 - **Events and blackboard**
   - Blackboard change listeners (`Blackboard::on_change`, `remove_listener`),
     per-key versions (`key_version`), `entries()` snapshots, and
-    `register_debug`.
+    `register_debug`. Blackboard mutations now notify the wake notifier.
   - Broadcast event channel (`BroadcastEventKey`, `EventSubscription`,
     `WaitForBroadcastEvent`, config `wait_for_broadcast_event`) with multiple
     independent subscribers.
   - `OnChange` decorator (config `on_change`) that aborts a running child when
     a watched key changes.
+  - Declarative event leaves `EmitEvent` / `PublishBroadcastEvent` (`emit_event`
+    / `publish_broadcast_event` config and builder/macro entries).
+  - `WaitForKeyChange` leaf driven by key versions and wake hints.
   - Scheduled services with interval and initial delay
     (`add_service_scheduled`, `add_service_with_interval`, config
     `service_timings`).
+- **Expanded node library**
+  - Composites: `RandomSequence`, `WeightedRandomSequence`, and
+    `SimpleParallel` (main child + optional background child).
+  - Decorators: `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `Delay`,
+    `RetryBackoff` (exponential virtual-time backoff), and `RunOnce`.
+  - Leaves: `Log` / `LogLevel`, constant status leaves `Succeed`, `Fail`,
+    `AlwaysRunning`, `Noop`.
+  - Utility AI: `UtilityCurve` (linear, quadratic, cubic, inverse quadratic,
+    smoothstep) and per-branch weights on `UtilityChild`, plus config
+    `curve`/`weight` fields on `utility_selector` branches.
+  - `bt!` macro covers `compare`, `compare_keys`, event/expr/log/constant
+    leaves, random sequences, batch-2 observers/decorators, and
+    `simple_parallel`.
 - **Dynamicity, state, and replay**
   - `SubtreeSlot` caches inactive subtrees and snapshots its active key, state,
     and child state (built-in key codec plus `with_key_codec`).
@@ -76,7 +98,7 @@ release branches.
   - CLI `run` (headless virtual-clock ticking) and `replay` (trace comparison).
   - Prelude re-exports `ParallelRunner`, `tick_many`, `AsyncStatsTracer`,
     `AsyncStatsHandle`, `WakeSignal`/`WakeDriver`/`WakeOutcome`, `Checkpoint`,
-    `Scenario`, and related types.
+    `Scenario`, and related types, plus the newly added node and utility types.
   - Standalone `bench-compare/` harness compares Playact with `bonsai-bt` on
     matching reactive sequence/selector workloads; CI runs a `--quick` smoke.
   - Configuration and API guides document comparison/expression nodes,
