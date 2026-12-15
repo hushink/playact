@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/hushink/playact/compare/playact-macros-v0.4.0...playact-macros-v0.5.0) - 2026-12-15
+
+### Added
+
+- *(runtime)* add async thresholds/race/timeout, broadcast observers, listener filters, derive, and macro diagnostics
+- *(nodes)* add async task config, any-broadcast waits, dynamic commands, and expression builtins
+- *(nodes)* add batch 3 nodes, expression scripts, and async composites
+- *(nodes)* add observer/event decorators, delay, retry backoff, run-once, simple parallel, and utility curves
+- *(nodes)* add expression writes, key comparisons, event emitters, key-change wait, random sequences, log and constant leaves
+- *(observability,api)* trace services/scoped nodes, inspector blackboard and params, ID stats, sampled tracer, builder/bt! parity, BtNode compile errors, CLI run/replay
+
+### Other
+
+- add migration guide and expand usage examples
+- add changelog and engineering assessments; lower MSRV to 1.92; add CI benchmark smoke
+
 ## [0.4.0](https://github.com/hushink/playact/compare/playact-macros-v0.3.0...playact-macros-v0.4.0) - 2026-12-09
 
 ### Fixed
