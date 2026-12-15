@@ -456,10 +456,12 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 `clamp(x, lower, upper)`、`floor(x)`、`ceil(x)`、`round(x)`。
 表达式在构建期完成类型检查；缺失 key 或运行时算术错误会让条件求值为 `false`。
 
-`expr_script` 接受以 `;` 分隔的 `key = expression;` 语句（末尾 `;` 可省略）。
-赋值目标与表达式标识符都必须通过 `expr_key` 注册，右侧结果类型必须与目标类型匹配。
-语句在单个黑板写事务中顺序执行，因此后续语句能看到前面语句的写入；首次求值或转换
-错误会返回 `Failure` 并停止后续语句。
+`expr_script` 接受 `key = expression;` 赋值（语句以 `;` 分隔，末尾 `;` 可省略）、
+`if (condition) { ... } else { ... }`（支持 `else if` 链）以及
+`while (condition) { ... }`。条件结果必须为布尔值。赋值目标与表达式标识符都必须通过
+`expr_key` 注册，右侧结果类型必须与目标类型匹配。语句在单个黑板写事务中顺序执行，
+因此后续语句能看到前面语句的写入；首次求值或转换错误会返回 `Failure` 并停止后续语句。
+循环会消耗整树每帧的 step budget，预算耗尽时脚本失败。
 
 ## 注册表映射
 

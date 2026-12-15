@@ -255,8 +255,8 @@ pub use scope::{ScopedKeySpec, ScopedSubtree};
 #[cfg(feature = "std")]
 pub use shared::{SharedBlackboard, SharedReadGuard, SharedWriteGuard};
 pub use snapshot::{
-    NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError, RestoreError, SNAPSHOT_VERSION,
-    TreeSnapshot,
+    NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotDiff, NodeIdSnapshotError,
+    RestoreError, SNAPSHOT_VERSION, TreeSnapshot, TreeSnapshotDiff,
 };
 #[cfg(feature = "snapshot-serde")]
 pub use snapshot::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
@@ -309,18 +309,18 @@ pub mod prelude {
         EventSubscription, ExitAction, ExprConvert, ExprError, ExprKeySpec, ExprScript,
         ExprSetValue, ExprType, ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key,
         KeySpec, Kind, Limiter, Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode,
-        MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError,
-        NodePath, Noop, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Parallel,
-        Probability, PublishBroadcastEvent, Race, RandomSelector, RandomSequence, ReactiveSelector,
-        ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry, RetryBackoff,
-        RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
-        SetValue, SimpleParallel, Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot,
-        Succeed, Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout,
-        TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure,
-        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent,
-        WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
-        WakeHint, WeightedChild, WeightedRandomSelector, WeightedRandomSequence, While, compile,
-        compile_script,
+        MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotDiff,
+        NodeIdSnapshotError, NodePath, Noop, OnBroadcastEvent, OnChange, OnConditionChange,
+        OnEvent, Parallel, Probability, PublishBroadcastEvent, Race, RandomSelector,
+        RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
+        RestoreError, Retry, RetryBackoff, RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec,
+        ScopedSubtree, Selector, Sequence, SetValue, SimpleParallel, Status, StatusMap,
+        SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed, Switch, Threshold, Throttle,
+        TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff,
+        TreeSnapshot, TreeSnapshotDiff, TryAction, UntilFailure, UntilSuccess, UtilityChild,
+        UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent, WaitForAnyEvent,
+        WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil, WakeHint, WeightedChild,
+        WeightedRandomSelector, WeightedRandomSequence, While, compile, compile_script,
     };
     #[cfg(feature = "std")]
     pub use crate::{

@@ -74,6 +74,10 @@ release branches.
     through `AsyncAction` and async composites. Real-node `EntryAction` /
     `ExitAction` hooks now emit trace events using
     `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`.
+  - Script control flow: `if` / `else if` / `else` and `while` with step-budget
+    enforcement (`CompiledScript::execute_with_budget`), plus parser property
+    tests. Snapshot comparison helpers `TreeSnapshot::diff` /
+    `NodeIdSnapshot::diff` return `TreeSnapshotDiff` / `NodeIdSnapshotDiff`.
 - **Dynamicity, state, and replay**
   - `SubtreeSlot` caches inactive subtrees and snapshots its active key, state,
     and child state (built-in key codec plus `with_key_codec`).

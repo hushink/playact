@@ -1326,8 +1326,9 @@ shared.tick(&mut goblin_b, &mut world, time);
 - `playact::expr` 针对已注册的类型化 key 编译内联表达式（如
   `hp < 30 && target_visible`），构建期完成类型检查并在需要时求值。
   内置数值函数包括 `abs`、`min`、`max`、`clamp`、`floor`、`ceil`、`round`。
-  `compile_script` 将有序的 `key = expression;` 赋值编译为 `CompiledScript`；
-  `ExprScript` 在单个黑板写事务中顺序执行全部语句。配置层提供 `compare`、
+  `compile_script` 将 `key = expression;` 赋值以及 `if`/`else`、`while` 控制流编译为
+  `CompiledScript`；`ExprScript` 在单个黑板写事务中执行全部语句，并受整树 step budget
+  约束（`CompiledScript::execute_with_budget` 可显式限制步数）。配置层提供 `compare`、
   `expr_*` 节点与 `expr_script`。
 - `NodeRegistry::compare_key`、`expr_key`、`key_alias` 注册比较/表达式 key
   与配置短别名。
@@ -1369,6 +1370,8 @@ shared.tick(&mut goblin_b, &mut world, time);
 - 通过 `BehaviorTree::save_checkpoint` 与 `BlackboardCodec` 生成的 `Checkpoint`
   同时包含节点状态与黑板字节；`restore_checkpoint` 先校验再应用，
   `restore_checkpoint_at` 同时钳制绝对时间戳。
+- `TreeSnapshot::diff` / `NodeIdSnapshot::diff` 分别返回
+  `TreeSnapshotDiff` / `NodeIdSnapshotDiff`，比较结构快照与按 ID 快照的状态差异。
 - `Action::with_state`、`TryAction::with_state`、`AsyncAction::with_state` 以及
   builder 的 `*_with_state` 方法可挂接闭包状态保存/加载钩子。
   `AsyncTask::save_state` / `load_state` 还能在 `AsyncAction` 以及
@@ -1406,7 +1409,7 @@ shared.tick(&mut goblin_b, &mut world, time);
 | `async_action` / `shared` | `AsyncAction`、`AsyncSequence`、`AsyncFallback`、`AsyncParallel`、`AsyncTaskStarter`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard`、`SharedReadGuard`、`SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
-| `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`NodeIdSnapshot`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |
+| `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`TreeSnapshotDiff`、`NodeIdSnapshot`、`NodeIdSnapshotDiff`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |
 | `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`SERVICE_PATH_PREFIX`、`ENTRY_HOOK_PATH_INDEX`、`EXIT_HOOK_PATH_INDEX`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`、`InspectorServer` |

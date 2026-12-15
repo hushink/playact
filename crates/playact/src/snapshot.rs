@@ -38,6 +38,106 @@ pub struct TreeSnapshot {
     pub services: Vec<Option<Vec<u8>>>,
 }
 
+/// Difference between two structural tree snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TreeSnapshotDiff {
+    /// Whether the snapshot format version differs.
+    pub version_changed: bool,
+    /// Whether the root state differs.
+    pub root_changed: bool,
+    /// Service indices present in the newer snapshot but not the older one.
+    pub services_added: Vec<usize>,
+    /// Service indices present in the older snapshot but not the newer one.
+    pub services_removed: Vec<usize>,
+    /// Service indices whose state differs.
+    pub services_changed: Vec<usize>,
+}
+
+impl TreeSnapshotDiff {
+    /// Whether the two snapshots have identical versions, root, and services.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.version_changed
+            && !self.root_changed
+            && self.services_added.is_empty()
+            && self.services_removed.is_empty()
+            && self.services_changed.is_empty()
+    }
+}
+
+impl TreeSnapshot {
+    /// Compares this snapshot with `other` and reports state differences.
+    #[must_use]
+    pub fn diff(&self, other: &Self) -> TreeSnapshotDiff {
+        let mut diff = TreeSnapshotDiff {
+            version_changed: self.version != other.version,
+            root_changed: self.root != other.root,
+            ..TreeSnapshotDiff::default()
+        };
+        let max_services = self.services.len().max(other.services.len());
+        for index in 0..max_services {
+            match (self.services.get(index), other.services.get(index)) {
+                (None, Some(_)) => diff.services_added.push(index),
+                (Some(_), None) => diff.services_removed.push(index),
+                (Some(left), Some(right)) if left != right => diff.services_changed.push(index),
+                _ => {}
+            }
+        }
+        diff
+    }
+}
+
+/// Difference between two ID-keyed node snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NodeIdSnapshotDiff {
+    /// Whether the snapshot format version differs.
+    pub version_changed: bool,
+    /// IDs present in the newer snapshot but not the older one.
+    pub added: Vec<NodeId>,
+    /// IDs present in the older snapshot but not the newer one.
+    pub removed: Vec<NodeId>,
+    /// IDs whose state bytes differ.
+    pub changed: Vec<NodeId>,
+}
+
+impl NodeIdSnapshotDiff {
+    /// Whether the two snapshots have identical versions and node states.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.version_changed
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.changed.is_empty()
+    }
+}
+
+impl NodeIdSnapshot {
+    /// Compares this snapshot with `other` and reports added, removed, and
+    /// changed node IDs in sorted order.
+    #[must_use]
+    pub fn diff(&self, other: &Self) -> NodeIdSnapshotDiff {
+        let mut diff = NodeIdSnapshotDiff {
+            version_changed: self.version != other.version,
+            ..NodeIdSnapshotDiff::default()
+        };
+        for id in self.nodes.keys() {
+            match other.nodes.get(id) {
+                None => diff.removed.push(id.clone()),
+                Some(other_state) if self.nodes[id] != *other_state => {
+                    diff.changed.push(id.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        for id in other.nodes.keys() {
+            if !self.nodes.contains_key(id) {
+                diff.added.push(id.clone());
+            }
+        }
+        diff
+    }
+}
+
 /// Version of the signed snapshot wrapper format.
 #[cfg(feature = "snapshot-serde")]
 pub const SIGNED_SNAPSHOT_VERSION: u32 = 1;

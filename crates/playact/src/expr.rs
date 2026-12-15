@@ -33,7 +33,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use crate::blackboard::{Blackboard, Key};
-use crate::context::Context;
+use crate::context::{Context, DEFAULT_STEP_BUDGET};
 use crate::node::{Kind, Node};
 use crate::status::Status;
 
@@ -639,20 +639,48 @@ impl<W> Node<W> for ExprSetValue<W> {
     }
 }
 
-struct ScriptStatement {
-    target: Arc<dyn ExprKeySpec>,
-    expr: CompiledExpr,
+enum ScriptOp {
+    Assign {
+        target: Arc<dyn ExprKeySpec>,
+        expr: CompiledExpr,
+    },
+    If {
+        condition: CompiledExpr,
+        then_branch: Vec<ScriptOp>,
+        else_branch: Vec<ScriptOp>,
+    },
+    While {
+        condition: CompiledExpr,
+        body: Vec<ScriptOp>,
+    },
 }
 
-/// A compiled sequence of expression assignments against blackboard keys.
+fn count_script_ops(ops: &[ScriptOp]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            ScriptOp::Assign { .. } => 1,
+            ScriptOp::If {
+                then_branch,
+                else_branch,
+                ..
+            } => 1 + count_script_ops(then_branch) + count_script_ops(else_branch),
+            ScriptOp::While { body, .. } => 1 + count_script_ops(body),
+        })
+        .sum()
+}
+
+/// A compiled script of expression assignments and control flow.
 ///
-/// Statements are separated by `;` (a trailing `;` is optional) and have the
-/// form `key = expression`. Each right-hand side is type-checked against its
-/// destination key at compile time. Execution runs all statements in order
-/// inside one blackboard transaction, so later statements observe earlier
-/// writes.
+/// Assignments have the form `key = expression`. Statements are separated by
+/// `;` (a trailing `;` is optional). `if (condition) { ... } else { ... }`
+/// selects a branch (`else if` chains are supported) and
+/// `while (condition) { ... }` repeats a block. All expressions are
+/// type-checked at compile time. Execution runs inside one blackboard
+/// transaction, so later statements observe earlier writes, and loop-heavy
+/// scripts are bounded by a step budget.
 pub struct CompiledScript {
-    statements: Vec<ScriptStatement>,
+    ops: Vec<ScriptOp>,
+    statement_count: usize,
     source: String,
 }
 
@@ -660,7 +688,7 @@ impl fmt::Debug for CompiledScript {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledScript")
             .field("source", &self.source)
-            .field("statements", &self.statements.len())
+            .field("statements", &self.statement_count)
             .finish()
     }
 }
@@ -672,104 +700,86 @@ impl CompiledScript {
         &self.source
     }
 
-    /// Number of assignment statements.
+    /// Number of statements, including nested branch and loop statements.
     #[must_use]
     pub fn statement_count(&self) -> usize {
-        self.statements.len()
+        self.statement_count
     }
 
     /// Executes every statement in order against one blackboard.
     ///
-    /// Stops at the first evaluation or conversion error.
+    /// Stops at the first evaluation, conversion, or step-budget error. Uses
+    /// [`DEFAULT_STEP_BUDGET`] as the script step limit.
     pub fn execute(&self, board: &mut Blackboard) -> Result<(), ExprError> {
-        for statement in &self.statements {
-            let value = statement.expr.eval(board)?;
-            if !statement.target.set_value(board, value) {
-                return Err(ExprError::new(format!(
-                    "cannot assign expression result to key `{}`",
-                    statement.target.name()
-                )));
-            }
-        }
+        let mut budget = DEFAULT_STEP_BUDGET;
+        self.execute_with_budget(board, &mut budget)
+    }
+
+    /// Executes the script using a caller-provided remaining step budget.
+    ///
+    /// Each statement and each loop iteration consumes one step. When the
+    /// budget reaches zero the script stops with an error and leaves the budget
+    /// at zero.
+    pub fn execute_with_budget(
+        &self,
+        board: &mut Blackboard,
+        budget: &mut usize,
+    ) -> Result<(), ExprError> {
+        execute_ops(&self.ops, board, budget)
+    }
+}
+
+fn take_script_step(budget: &mut usize) -> Result<(), ExprError> {
+    if *budget == 0 {
+        Err(ExprError::new("script step budget exceeded"))
+    } else {
+        *budget -= 1;
         Ok(())
     }
+}
+
+fn execute_ops(
+    ops: &[ScriptOp],
+    board: &mut Blackboard,
+    budget: &mut usize,
+) -> Result<(), ExprError> {
+    for op in ops {
+        take_script_step(budget)?;
+        match op {
+            ScriptOp::Assign { target, expr } => {
+                let value = expr.eval(board)?;
+                if !target.set_value(board, value) {
+                    return Err(ExprError::new(format!(
+                        "cannot assign expression result to key `{}`",
+                        target.name()
+                    )));
+                }
+            }
+            ScriptOp::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if condition.eval_condition(board)? {
+                    execute_ops(then_branch, board, budget)?;
+                } else {
+                    execute_ops(else_branch, board, budget)?;
+                }
+            }
+            ScriptOp::While { condition, body } => {
+                while condition.eval_condition(board)? {
+                    take_script_step(budget)?;
+                    execute_ops(body, board, budget)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct RawStatement<'a> {
     text: &'a str,
     offset: usize,
-}
-
-fn split_script(source: &str) -> Result<Vec<RawStatement<'_>>, ExprError> {
-    let bytes = source.as_bytes();
-    let mut statements = Vec::new();
-    let mut start = 0usize;
-    let mut index = 0usize;
-    let mut in_string: Option<u8> = None;
-    let mut escaped = false;
-    let mut depth = 0usize;
-
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(quote) = in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == quote {
-                in_string = None;
-            }
-            index += 1;
-            continue;
-        }
-        match byte {
-            b'"' | b'\'' => in_string = Some(byte),
-            b'(' => depth += 1,
-            b')' => {
-                if depth == 0 {
-                    return Err(ExprError::at(index, "unexpected `)`"));
-                }
-                depth -= 1;
-            }
-            b';' if depth == 0 => {
-                let raw = &source[start..index];
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    let offset = start + (raw.len() - raw.trim_start().len());
-                    return Err(ExprError::at(offset, "empty statement"));
-                }
-                let offset = start + (raw.len() - raw.trim_start().len());
-                statements.push(RawStatement {
-                    text: trimmed,
-                    offset,
-                });
-                start = index + 1;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-
-    if in_string.is_some() {
-        return Err(ExprError::at(source.len(), "unterminated string literal"));
-    }
-    if depth != 0 {
-        return Err(ExprError::at(source.len(), "unterminated parenthesis"));
-    }
-
-    let tail = &source[start..];
-    let trimmed = tail.trim();
-    if !trimmed.is_empty() {
-        let offset = start + (tail.len() - tail.trim_start().len());
-        statements.push(RawStatement {
-            text: trimmed,
-            offset,
-        });
-    }
-    if statements.is_empty() {
-        return Err(ExprError::at(0, "script has no statements"));
-    }
-    Ok(statements)
 }
 
 fn valid_key_name(name: &str) -> bool {
@@ -841,26 +851,297 @@ fn split_assignment<'a>(
     ))
 }
 
-/// Parses, binds, and type-checks a script of `key = expression` statements.
-///
-/// Statements are separated by `;`; a trailing `;` is optional. `keys` supplies
-/// the blackboard key specifications used by both assignment targets and
-/// right-hand expressions.
-pub fn compile_script(
-    source: &str,
-    keys: &[Arc<dyn ExprKeySpec>],
-) -> Result<CompiledScript, ExprError> {
-    if source.len() > MAX_SCRIPT_LEN {
-        return Err(ExprError::at(
-            MAX_SCRIPT_LEN,
-            format!("script exceeds {MAX_SCRIPT_LEN} bytes"),
-        ));
+struct ScriptParser<'a> {
+    source: &'a str,
+    pos: usize,
+    keys: &'a [Arc<dyn ExprKeySpec>],
+}
+
+impl<'a> ScriptParser<'a> {
+    fn new(source: &'a str, keys: &'a [Arc<dyn ExprKeySpec>]) -> Self {
+        Self {
+            source,
+            pos: 0,
+            keys,
+        }
     }
-    let raw_statements = split_script(source)?;
-    let mut statements = Vec::with_capacity(raw_statements.len());
-    for raw in &raw_statements {
-        let (lhs, lhs_offset, rhs, rhs_offset) = split_assignment(raw)?;
-        let target = keys
+
+    fn remaining(&self) -> &'a str {
+        &self.source[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.remaining().chars().next() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn starts_with_keyword(&self, keyword: &str) -> bool {
+        if !self.remaining().starts_with(keyword) {
+            return false;
+        }
+        let after = self.remaining()[keyword.len()..].chars().next();
+        !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == ':')
+    }
+
+    fn compile_expr_at(&self, text: &str, offset: usize) -> Result<CompiledExpr, ExprError> {
+        compile(text, self.keys).map_err(|error| {
+            let position = error.position.map_or(offset, |position| offset + position);
+            ExprError {
+                message: error.message,
+                position: Some(position),
+            }
+        })
+    }
+
+    fn compile_condition_at(&self, text: &str, offset: usize) -> Result<CompiledExpr, ExprError> {
+        let compiled = self.compile_expr_at(text, offset)?;
+        if compiled.result_type() != ExprType::Bool {
+            return Err(ExprError::at(
+                offset,
+                format!(
+                    "condition must evaluate to a boolean, found {}",
+                    compiled.result_type()
+                ),
+            ));
+        }
+        Ok(compiled)
+    }
+
+    fn parse(mut self) -> Result<Vec<ScriptOp>, ExprError> {
+        let ops = self.parse_statements(false)?;
+        self.skip_ws();
+        if !self.remaining().is_empty() {
+            return Err(ExprError::at(self.pos, "unexpected trailing tokens"));
+        }
+        if ops.is_empty() {
+            return Err(ExprError::at(0, "script has no statements"));
+        }
+        Ok(ops)
+    }
+
+    fn parse_statements(&mut self, in_block: bool) -> Result<Vec<ScriptOp>, ExprError> {
+        let mut ops = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.remaining().as_bytes().first().copied() {
+                None => {
+                    if in_block {
+                        return Err(ExprError::at(self.pos, "expected `}`"));
+                    }
+                    break;
+                }
+                Some(b'}') => {
+                    if in_block {
+                        self.pos += 1;
+                        break;
+                    }
+                    return Err(ExprError::at(self.pos, "unexpected `}`"));
+                }
+                Some(b';') => {
+                    return Err(ExprError::at(self.pos, "empty statement"));
+                }
+                _ => {}
+            }
+            ops.push(self.parse_statement()?);
+        }
+        Ok(ops)
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<ScriptOp>, ExprError> {
+        self.skip_ws();
+        if self.remaining().as_bytes().first() != Some(&b'{') {
+            return Err(ExprError::at(self.pos, "expected `{`"));
+        }
+        self.pos += 1;
+        self.parse_statements(true)
+    }
+
+    fn parse_statement(&mut self) -> Result<ScriptOp, ExprError> {
+        self.skip_ws();
+        if self.starts_with_keyword("if") {
+            return self.parse_if();
+        }
+        if self.starts_with_keyword("while") {
+            return self.parse_while();
+        }
+        if self.starts_with_keyword("else") {
+            return Err(ExprError::at(self.pos, "unexpected `else`"));
+        }
+        self.parse_assignment()
+    }
+
+    fn parse_parenthesized(&mut self, keyword: &str) -> Result<(&'a str, usize), ExprError> {
+        self.skip_ws();
+        if self.remaining().as_bytes().first() != Some(&b'(') {
+            return Err(ExprError::at(
+                self.pos,
+                format!("expected `(` after `{keyword}`"),
+            ));
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let bytes = self.source.as_bytes();
+        let mut index = start;
+        let mut depth = 1usize;
+        let mut in_string: Option<u8> = None;
+        let mut escaped = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if let Some(quote) = in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == quote {
+                    in_string = None;
+                }
+                index += 1;
+                continue;
+            }
+            match byte {
+                b'"' | b'\'' => in_string = Some(byte),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let raw = &self.source[start..index];
+                        let text = raw.trim();
+                        let offset = start + (raw.len() - raw.trim_start().len());
+                        self.pos = index + 1;
+                        if text.is_empty() {
+                            return Err(ExprError::at(
+                                offset,
+                                format!("missing expression after `{keyword} (`"),
+                            ));
+                        }
+                        return Ok((text, offset));
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        Err(ExprError::at(
+            start.saturating_sub(1),
+            format!("unterminated condition in `{keyword}`"),
+        ))
+    }
+
+    fn parse_if(&mut self) -> Result<ScriptOp, ExprError> {
+        self.pos += 2;
+        let (condition_text, condition_offset) = self.parse_parenthesized("if")?;
+        let condition = self.compile_condition_at(condition_text, condition_offset)?;
+        let then_branch = self.parse_block()?;
+        self.skip_ws();
+        let else_branch = if self.starts_with_keyword("else") {
+            self.pos += 4;
+            self.skip_ws();
+            if self.starts_with_keyword("if") {
+                alloc::vec![self.parse_if()?]
+            } else {
+                self.parse_block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(ScriptOp::If {
+            condition,
+            then_branch,
+            else_branch,
+        })
+    }
+
+    fn parse_while(&mut self) -> Result<ScriptOp, ExprError> {
+        self.pos += 5;
+        let (condition_text, condition_offset) = self.parse_parenthesized("while")?;
+        let condition = self.compile_condition_at(condition_text, condition_offset)?;
+        let body = self.parse_block()?;
+        Ok(ScriptOp::While { condition, body })
+    }
+
+    fn parse_assignment(&mut self) -> Result<ScriptOp, ExprError> {
+        let start = self.pos;
+        let bytes = self.source.as_bytes();
+        let mut index = start;
+        let mut in_string: Option<u8> = None;
+        let mut escaped = false;
+        let mut depth = 0usize;
+        let end;
+        loop {
+            if index >= bytes.len() {
+                if in_string.is_some() {
+                    return Err(ExprError::at(
+                        self.source.len(),
+                        "unterminated string literal",
+                    ));
+                }
+                if depth != 0 {
+                    return Err(ExprError::at(self.source.len(), "unterminated parenthesis"));
+                }
+                end = bytes.len();
+                self.pos = bytes.len();
+                break;
+            }
+            let byte = bytes[index];
+            if let Some(quote) = in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == quote {
+                    in_string = None;
+                }
+                index += 1;
+                continue;
+            }
+            match byte {
+                b'"' | b'\'' => in_string = Some(byte),
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        return Err(ExprError::at(index, "unexpected `)`"));
+                    }
+                    depth -= 1;
+                }
+                b';' if depth == 0 => {
+                    end = index;
+                    self.pos = index + 1;
+                    break;
+                }
+                b'}' if depth == 0 => {
+                    end = index;
+                    self.pos = index;
+                    break;
+                }
+                b'{' if depth == 0 => {
+                    return Err(ExprError::at(index, "unexpected `{`"));
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        self.compile_assignment_slice(start, end)
+    }
+
+    fn compile_assignment_slice(&self, start: usize, end: usize) -> Result<ScriptOp, ExprError> {
+        let raw = &self.source[start..end];
+        let trimmed = raw.trim();
+        let offset = start + (raw.len() - raw.trim_start().len());
+        if trimmed.is_empty() {
+            return Err(ExprError::at(offset, "empty statement"));
+        }
+        let statement = RawStatement {
+            text: trimmed,
+            offset,
+        };
+        let (lhs, lhs_offset, rhs, rhs_offset) = split_assignment(&statement)?;
+        let target = self
+            .keys
             .iter()
             .find(|spec| spec.name() == lhs)
             .cloned()
@@ -871,15 +1152,7 @@ pub fn compile_script(
                 format!("key `{lhs}` does not support expression assignment"),
             ));
         }
-        let expr = compile(rhs, keys).map_err(|error| {
-            let position = error
-                .position
-                .map_or(rhs_offset, |position| rhs_offset + position);
-            ExprError {
-                message: error.message,
-                position: Some(position),
-            }
-        })?;
+        let expr = self.compile_expr_at(rhs, rhs_offset)?;
         if expr.result_type() != target.value_type() {
             return Err(ExprError::at(
                 rhs_offset,
@@ -890,10 +1163,31 @@ pub fn compile_script(
                 ),
             ));
         }
-        statements.push(ScriptStatement { target, expr });
+        Ok(ScriptOp::Assign { target, expr })
     }
+}
+
+/// Parses, binds, and type-checks a script of assignments and control flow.
+///
+/// Assignments use `key = expression;`. `if (condition) { ... } else { ... }`
+/// and `while (condition) { ... }` accept boolean conditions; `else if` chains
+/// are supported. `keys` supplies the blackboard key specifications used by
+/// assignment targets and all expressions.
+pub fn compile_script(
+    source: &str,
+    keys: &[Arc<dyn ExprKeySpec>],
+) -> Result<CompiledScript, ExprError> {
+    if source.len() > MAX_SCRIPT_LEN {
+        return Err(ExprError::at(
+            MAX_SCRIPT_LEN,
+            format!("script exceeds {MAX_SCRIPT_LEN} bytes"),
+        ));
+    }
+    let ops = ScriptParser::new(source, keys).parse()?;
+    let statement_count = count_script_ops(&ops);
     Ok(CompiledScript {
-        statements,
+        ops,
+        statement_count,
         source: String::from(source),
     })
 }
@@ -943,7 +1237,15 @@ impl<W> ExprScript<W> {
 
 impl<W> Node<W> for ExprScript<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        match ctx.with_blackboard_mut(|board| self.script.execute(board)) {
+        let available = ctx.steps_remaining();
+        let mut budget = available;
+        let result =
+            ctx.with_blackboard_mut(|board| self.script.execute_with_budget(board, &mut budget));
+        let used = available.saturating_sub(budget);
+        if used > 0 {
+            let _ = ctx.consume_steps(used);
+        }
+        match result {
             Ok(()) => Status::Success,
             Err(error) => {
                 ctx.report_error(&self.name, Kind::ExprScript, &error);

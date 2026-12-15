@@ -1398,10 +1398,12 @@ changing the synchronous `Node::tick` contract.
 - `playact::expr` compiles inline expressions (`hp < 30 && target_visible`)
   against registered typed keys, type-checks them once, and evaluates them on
   demand. Built-in numeric functions cover `abs`, `min`, `max`, `clamp`, `floor`,
-  `ceil`, and `round`. `compile_script` compiles ordered `key = expression;`
-  assignments into `CompiledScript`; `ExprScript` executes all statements in one
-  blackboard transaction. Configuration exposes `compare`, the `expr_*` node
-  variants, and `expr_script`.
+  `ceil`, and `round`. `compile_script` compiles `key = expression;`
+  assignments plus `if`/`else` and `while` control flow into `CompiledScript`;
+  `ExprScript` executes all statements in one blackboard transaction, bounded by
+  the tree step budget (`CompiledScript::execute_with_budget` exposes explicit
+  limits). Configuration exposes `compare`, the `expr_*` node variants, and
+  `expr_script`.
 - `NodeRegistry::compare_key`, `expr_key`, `key_alias` register expression/comparison
   keys and short configuration aliases.
 
@@ -1448,6 +1450,8 @@ changing the synchronous `Node::tick` contract.
 - `Checkpoint` (from `BehaviorTree::save_checkpoint` with a `BlackboardCodec`)
   bundles node state and blackboard bytes; `restore_checkpoint` validates before
   applying and `restore_checkpoint_at` clamps absolute timestamps.
+- `TreeSnapshot::diff` / `NodeIdSnapshot::diff` report structural and ID-keyed
+  state differences as `TreeSnapshotDiff` / `NodeIdSnapshotDiff`.
 - `Action::with_state`, `TryAction::with_state`, `AsyncAction::with_state` and
   builder `*_with_state` helpers attach closure state save/load hooks.
   `AsyncTask::save_state` / `load_state` additionally preserve in-flight task
@@ -1489,7 +1493,7 @@ changing the synchronous `Node::tick` contract.
 | `async_action` / `shared` | `AsyncAction`, `AsyncSequence`, `AsyncFallback`, `AsyncParallel`, `AsyncTaskStarter`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard`, `SharedReadGuard`, `SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`, `TickScheduler`, `ParallelRunner`, `WakeSignal`, `WakeDriver`, `WakeHint`, `derive_seed` |
-| `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `NodeIdSnapshot`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |
+| `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `TreeSnapshotDiff`, `NodeIdSnapshot`, `NodeIdSnapshotDiff`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |
 | `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `SERVICE_PATH_PREFIX`, `ENTRY_HOOK_PATH_INDEX`, `EXIT_HOOK_PATH_INDEX`, `StatsTracer`, `AsyncStatsTracer`, `AsyncStatsHandle`, `SampledTracer`, `TreeDiff`, `DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`, `InspectorServer` |

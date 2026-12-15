@@ -500,12 +500,15 @@ functions `abs(x)`, `min(a, b, ...)`, `max(a, b, ...)`, `clamp(x, lower, upper)`
 time; missing keys and runtime arithmetic errors make the condition evaluate to
 `false`.
 
-`expr_script` accepts statements of the form `key = expression;` separated by
-`;` (the trailing `;` is optional). Assignment targets and expression
-identifiers must be registered with `expr_key`, and each right-hand side must
-match its destination type. Statements run in order in one blackboard write
-transaction, so later statements observe earlier writes; the first evaluation or
-conversion error returns `Failure` and stops the script.
+`expr_script` accepts assignments of the form `key = expression;` (separated by
+`;`; the trailing `;` is optional), `if (condition) { ... } else { ... }`
+(including `else if` chains), and `while (condition) { ... }`. Conditions must
+be boolean. Assignment targets and expression identifiers must be registered
+with `expr_key`, and each right-hand side must match its destination type.
+Statements run in order in one blackboard write transaction, so later statements
+observe earlier writes; the first evaluation or conversion error returns
+`Failure` and stops the script. Loops consume the tree's per-tick step budget
+and fail if the budget is exhausted.
 
 ## Registry mapping
 
