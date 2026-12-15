@@ -50,6 +50,13 @@ pub enum BuildError {
         /// Index of the duplicate branch.
         index: usize,
     },
+    /// Two blackboard keys mapped to each other hold different value types.
+    KeyTypeMismatch {
+        /// Source key name.
+        source: &'static str,
+        /// Target key name.
+        target: &'static str,
+    },
 }
 
 impl fmt::Display for BuildError {
@@ -69,6 +76,10 @@ impl fmt::Display for BuildError {
             Self::DuplicateSwitchKey { index } => {
                 write!(f, "duplicate switch key at branch {index}")
             }
+            Self::KeyTypeMismatch { source, target } => write!(
+                f,
+                "blackboard key `{source}` and `{target}` have different value types"
+            ),
             Self::InvalidTree { message } => f.write_str(message),
         }
     }

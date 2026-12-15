@@ -102,6 +102,7 @@ pub mod async_action;
 pub mod blackboard;
 pub mod builder;
 pub mod command;
+pub mod compare;
 pub mod composite;
 #[cfg(feature = "config")]
 pub mod config;
@@ -111,6 +112,7 @@ pub mod decorator;
 pub mod diff;
 pub mod error;
 pub mod event;
+pub mod expr;
 #[cfg(feature = "hot-reload")]
 pub mod hot_reload;
 #[cfg(feature = "inspector")]
@@ -145,6 +147,7 @@ pub use async_action::{AsyncAction, AsyncTask, CancellationToken, ThreadTask};
 pub use blackboard::{Blackboard, Key};
 pub use builder::{BehaviorTreeBuilder, BranchBuilder};
 pub use command::CommandBuffer;
+pub use compare::{Compare, CompareOp};
 pub use composite::{
     IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
     Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector, WeightedChild,
@@ -216,7 +219,8 @@ pub mod prelude {
     pub use crate::key;
     pub use crate::{
         AbortReason, Action, AlwaysFail, AlwaysSucceed, BehaviorTree, BehaviorTreeBuilder,
-        Blackboard, BoxedNode, BranchBuilder, BuildError, CommandBuffer, Condition, Context,
+        Blackboard, BoxedNode, BranchBuilder, BuildError, CommandBuffer, Compare, CompareOp,
+        Condition, Context,
         Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
         Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
         MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,

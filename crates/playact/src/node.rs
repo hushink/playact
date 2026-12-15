@@ -84,6 +84,8 @@ pub enum Kind {
     TryAction,
     /// Async/remote action.
     AsyncAction,
+    /// Typed blackboard value comparison.
+    Compare,
     /// Closure condition.
     Condition,
     /// Writes a fixed value to the blackboard.
@@ -137,6 +139,7 @@ impl Kind {
             Self::Action => "action",
             Self::TryAction => "try_action",
             Self::AsyncAction => "async_action",
+            Self::Compare => "compare",
             Self::Condition => "condition",
             Self::SetValue => "set_value",
             Self::SubtreeSlot => "subtree_slot",
@@ -187,6 +190,7 @@ impl Kind {
             "action" => Self::Action,
             "try_action" => Self::TryAction,
             "async_action" => Self::AsyncAction,
+            "compare" => Self::Compare,
             "condition" => Self::Condition,
             "set_value" => Self::SetValue,
             "subtree_slot" => Self::SubtreeSlot,

@@ -249,6 +249,68 @@ pub enum SpecNode {
         #[serde(default)]
         children: Vec<SpecNode>,
     },
+    /// Compares a registered typed blackboard key with a fixed value.
+    Compare {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered compare key name.
+        key: String,
+        /// Comparison operator.
+        op: crate::compare::CompareOp,
+        /// Expected right-hand value, deserialized into the key's value type.
+        value: Value,
+    },
+    /// Condition leaf driven by an inline expression.
+    ExprCondition {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+    },
+    /// Guard driven by an inline expression.
+    ExprGuard {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Repeats the child while an inline expression holds.
+    ExprWhile {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Waits until an inline expression becomes true.
+    ExprWaitUntil {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+    },
+    /// Conditional branch selected by an inline expression.
+    ExprIfThenElse {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+        /// Branch taken when the expression is true.
+        #[serde(rename = "then")]
+        then_branch: Box<SpecNode>,
+        /// Branch taken when the expression is false.
+        #[serde(rename = "else")]
+        else_branch: Box<SpecNode>,
+    },
     /// Switches branches by a registered typed blackboard key.
     Switch {
         /// Display name.
@@ -508,7 +570,8 @@ pub enum SpecNode {
     ///
     /// Inputs are copied from the parent on activation; outputs are copied back
     /// on terminal status. Key names must be registered with
-    /// [`NodeRegistry::scoped_key`].
+    /// [`NodeRegistry::scoped_key`]. `input_mappings` and `output_mappings`
+    /// copy between differently named keys of the same value type.
     Scoped {
         /// Display name.
         #[serde(default)]
@@ -519,6 +582,12 @@ pub enum SpecNode {
         /// Keys copied back to the parent blackboard.
         #[serde(default)]
         outputs: Vec<String>,
+        /// Parent-to-child key name mappings for inputs.
+        #[serde(default)]
+        input_mappings: Vec<KeyMappingSpec>,
+        /// Child-to-parent key name mappings for outputs.
+        #[serde(default)]
+        output_mappings: Vec<KeyMappingSpec>,
         /// Child node.
         child: Box<SpecNode>,
     },
@@ -582,6 +651,17 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
+}
+
+/// One parent/child key name mapping for a scoped subtree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeyMappingSpec {
+    /// Source key name (parent for inputs, child for outputs).
+    pub from: String,
+    /// Target key name (child for inputs, parent for outputs).
+    pub to: String,
 }
 
 /// One branch of a configured `utility_selector`.
@@ -660,6 +740,11 @@ impl SpecNode {
                 then_branch,
                 else_branch,
                 ..
+            }
+            | Self::ExprIfThenElse {
+                then_branch,
+                else_branch,
+                ..
             } => vec![
                 (String::from("then"), then_branch.as_ref()),
                 (String::from("else"), else_branch.as_ref()),
@@ -680,11 +765,16 @@ impl SpecNode {
             | Self::Probability { child, .. }
             | Self::Identified { child, .. }
             | Self::Scoped { child, .. }
-            | Self::Contract { child, .. } => vec![(String::from("child"), child.as_ref())],
+            | Self::Contract { child, .. }
+            | Self::ExprGuard { child, .. }
+            | Self::ExprWhile { child, .. } => vec![(String::from("child"), child.as_ref())],
             Self::Wait { .. }
             | Self::WaitUntil { .. }
             | Self::WaitForEvent { .. }
             | Self::SetValue { .. }
+            | Self::Compare { .. }
+            | Self::ExprCondition { .. }
+            | Self::ExprWaitUntil { .. }
             | Self::Action { .. }
             | Self::Condition { .. }
             | Self::TryAction { .. }

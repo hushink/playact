@@ -144,6 +144,11 @@ pub enum ConfigBuildErrorKind {
         /// Set-value key name.
         key: String,
     },
+    /// Unregistered compare key name.
+    UnknownCompareKey {
+        /// Compare key name.
+        key: String,
+    },
     /// Unregistered event key name.
     UnknownEventKey {
         /// Event key name.
@@ -201,6 +206,18 @@ pub enum ConfigBuildErrorKind {
         /// Error message.
         message: String,
     },
+    /// Inline expression compilation or type checking failed.
+    InvalidExpression {
+        /// Error message.
+        message: String,
+    },
+    /// A scoped-subtree mapping pairs keys with different value types.
+    KeyTypeMismatch {
+        /// Parent key name.
+        parent: String,
+        /// Child key name.
+        child: String,
+    },
     /// Invalid `Parallel` threshold.
     InvalidThreshold(BuildError),
     /// Invalid tree structure.
@@ -241,6 +258,7 @@ impl fmt::Display for ConfigBuildErrorKind {
             Self::UnknownPredicate { name } => write!(f, "unknown predicate `{name}`"),
             Self::UnknownSwitchKey { key } => write!(f, "unknown switch key `{key}`"),
             Self::UnknownSetValueKey { key } => write!(f, "unknown set-value key `{key}`"),
+            Self::UnknownCompareKey { key } => write!(f, "unknown compare key `{key}`"),
             Self::UnknownEventKey { key } => write!(f, "unknown event key `{key}`"),
             Self::UnknownContractKey { key } => write!(f, "unknown contract key `{key}`"),
             Self::UnknownScopedKey { key } => write!(f, "unknown scoped key `{key}`"),
@@ -258,6 +276,11 @@ impl fmt::Display for ConfigBuildErrorKind {
                 write!(f, "unknown subtree template `{template}`")
             }
             Self::InvalidParams { message } => write!(f, "invalid params: {message}"),
+            Self::InvalidExpression { message } => write!(f, "invalid expression: {message}"),
+            Self::KeyTypeMismatch { parent, child } => write!(
+                f,
+                "scoped key mapping `{parent}` and `{child}` have different value types"
+            ),
             Self::InvalidThreshold(error) => error.fmt(f),
             Self::InvalidTree { message } => f.write_str(message),
             Self::Custom { message } => f.write_str(message),

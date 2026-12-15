@@ -10,8 +10,10 @@ use serde_json::json;
 
 use crate::async_action::{AsyncAction, AsyncTask};
 use crate::blackboard::Key;
+use crate::compare::{Compare, CompareOp};
 use crate::composite::Switch;
 use crate::context::Context;
+use crate::expr::{AliasedExprKey, ExprConvert, ExprKeySpec, ExprType, compile};
 use crate::contract::KeySpec;
 use crate::error::BuildError;
 use crate::event::EventKey;
@@ -41,6 +43,11 @@ type SwitchFactory<W> = Box<
 >;
 type SetValueFactory<W> =
     Box<dyn Fn(Option<&str>, &Value) -> Result<BoxedNode<W>, ConfigBuildError> + Send + Sync>;
+type CompareFactory<W> = Box<
+    dyn Fn(Option<&str>, CompareOp, &Value) -> Result<BoxedNode<W>, ConfigBuildError>
+        + Send
+        + Sync,
+>;
 type EventFactory<W> = Box<dyn Fn(Option<&str>) -> BoxedNode<W> + Send + Sync>;
 type BoxedScore<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> f32 + Send + 'static>;
 type ScoreFactory<W> = Box<dyn Fn(&Value) -> Result<BoxedScore<W>, ConfigBuildError> + Send + Sync>;
@@ -91,6 +98,10 @@ pub enum NodeCategory {
     SwitchKey,
     /// Key registered with [`NodeRegistry::set_value_key`].
     SetValueKey,
+    /// Key registered with [`NodeRegistry::compare_key`].
+    CompareKey,
+    /// Key registered with [`NodeRegistry::expr_key`].
+    ExprKey,
     /// Key registered with [`NodeRegistry::event_key`].
     EventKey,
     /// Key registered with [`NodeRegistry::scoped_key`].
@@ -113,6 +124,8 @@ impl NodeCategory {
             Self::Subtree => "subtree",
             Self::SwitchKey => "switch key",
             Self::SetValueKey => "set value key",
+            Self::CompareKey => "compare key",
+            Self::ExprKey => "expression key",
             Self::EventKey => "event key",
             Self::ScopedKey => "scoped key",
             Self::ContractKey => "contract key",
@@ -251,6 +264,9 @@ pub struct NodeRegistry<W: 'static> {
     predicates: HashMap<String, PredicateFactory<W>>,
     switch_keys: HashMap<String, SwitchFactory<W>>,
     set_value_keys: HashMap<String, SetValueFactory<W>>,
+    compare_keys: HashMap<String, CompareFactory<W>>,
+    expr_keys: HashMap<String, Arc<dyn ExprKeySpec>>,
+    aliases: HashMap<String, String>,
     event_keys: HashMap<String, EventFactory<W>>,
     contract_keys: HashMap<String, &'static dyn KeySpec>,
     scoped_keys: HashMap<String, &'static dyn ScopedKeySpec>,
@@ -273,6 +289,9 @@ impl<W: 'static> NodeRegistry<W> {
             predicates: HashMap::new(),
             switch_keys: HashMap::new(),
             set_value_keys: HashMap::new(),
+            compare_keys: HashMap::new(),
+            expr_keys: HashMap::new(),
+            aliases: HashMap::new(),
             event_keys: HashMap::new(),
             contract_keys: HashMap::new(),
             scoped_keys: HashMap::new(),
@@ -455,6 +474,98 @@ impl<W: 'static> NodeRegistry<W> {
             Ok(Box::new(SetValue::<W, T>::new(node_name, &key, value)))
         });
         self.set_value_keys.insert(name, factory);
+        Ok(())
+    }
+
+    /// Registers a typed blackboard key for expression conditions.
+    ///
+    /// Once registered, the key's `Key::name()` (and any alias targeting it)
+    /// can be referenced as an identifier in `expr_*` configuration nodes.
+    pub fn expr_key<T>(&mut self, key: Key<T>) -> Result<(), RegistryError>
+    where
+        T: ExprConvert + Send + 'static,
+    {
+        let name = String::from(key.name());
+        ensure_name_available(&self.expr_keys, "expression key", &name)?;
+        self.expr_keys.insert(name, Arc::new(key));
+        Ok(())
+    }
+
+    /// Registers a short alias for a blackboard key name used in configuration.
+    ///
+    /// The alias can be used anywhere a key name is accepted: `switch`,
+    /// `set_value`, `compare`, `wait_for_event`, `scoped`, `contract`, and
+    /// inline expressions. Aliases are resolved at build time and may point to
+    /// a key registered before or after the alias is added. An alias cannot
+    /// shadow an existing key name or another alias.
+    pub fn key_alias(
+        &mut self,
+        alias: impl Into<String>,
+        target: impl AsRef<str>,
+    ) -> Result<(), RegistryError> {
+        let alias = alias.into();
+        if alias.trim().is_empty() {
+            return Err(RegistryError::EmptyName {
+                category: "key alias",
+            });
+        }
+        let target = target.as_ref();
+        if target.trim().is_empty() {
+            return Err(RegistryError::EmptyName {
+                category: "key alias target",
+            });
+        }
+        if self.aliases.contains_key(&alias)
+            || self.switch_keys.contains_key(&alias)
+            || self.set_value_keys.contains_key(&alias)
+            || self.compare_keys.contains_key(&alias)
+            || self.event_keys.contains_key(&alias)
+            || self.contract_keys.contains_key(&alias)
+            || self.scoped_keys.contains_key(&alias)
+            || self.expr_keys.contains_key(&alias)
+        {
+            return Err(RegistryError::Duplicate {
+                category: "key alias",
+                name: alias,
+            });
+        }
+        self.aliases.insert(alias, target.to_string());
+        Ok(())
+    }
+
+    fn resolve_key_name(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(target) = self.aliases.get(&current) {
+            if !seen.insert(current.clone()) {
+                break;
+            }
+            current = target.clone();
+        }
+        current
+    }
+
+    /// Registers a typed blackboard key for `compare` configurations.
+    ///
+    /// The configuration refers to the key by its `Key::name()`. The configured
+    /// right-hand side is deserialized into `T` at build time, so a value of the
+    /// wrong type is a build error. `T` must implement [`PartialOrd`].
+    pub fn compare_key<T>(&mut self, key: Key<T>) -> Result<(), RegistryError>
+    where
+        T: DeserializeOwned + PartialOrd + Send + 'static,
+    {
+        let name = String::from(key.name());
+        ensure_name_available(&self.compare_keys, "compare key", &name)?;
+        let factory: CompareFactory<W> = Box::new(move |display_name, op, value| {
+            let expected: T = serde_json::from_value(value.clone()).map_err(|error| {
+                ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                    message: format!("compare value: {error}"),
+                })
+            })?;
+            let node_name = display_name.unwrap_or("Compare");
+            Ok(Box::new(Compare::<W, T>::new(node_name, &key, op, expected)))
+        });
+        self.compare_keys.insert(name, factory);
         Ok(())
     }
 
@@ -646,6 +757,7 @@ impl<W: 'static> NodeRegistry<W> {
         let scores = sorted_names(&self.scores);
         let switch_keys = sorted_names(&self.switch_keys);
         let set_value_keys = sorted_names(&self.set_value_keys);
+        let compare_keys = sorted_names(&self.compare_keys);
         let event_keys = sorted_names(&self.event_keys);
         let scoped_keys = sorted_names(&self.scoped_keys);
         let contract_keys = sorted_names(&self.contract_keys);
@@ -717,6 +829,13 @@ impl<W: 'static> NodeRegistry<W> {
         }
         injection.variant(
             &mut schema,
+            "compare",
+            "key",
+            &compare_keys,
+            &[NodeCategory::CompareKey],
+        );
+        injection.variant(
+            &mut schema,
             "wait_for_event",
             "event",
             &event_keys,
@@ -782,6 +901,8 @@ impl<W: 'static> NodeRegistry<W> {
             ("Subtree templates", "Parameters", NodeCategory::Subtree),
             ("Switch keys", "Value", NodeCategory::SwitchKey),
             ("Set-value keys", "Value", NodeCategory::SetValueKey),
+            ("Compare keys", "Value", NodeCategory::CompareKey),
+            ("Expression keys", "Details", NodeCategory::ExprKey),
             ("Event keys", "Details", NodeCategory::EventKey),
             ("Scoped keys", "Details", NodeCategory::ScopedKey),
             ("Contract keys", "Details", NodeCategory::ContractKey),
@@ -996,6 +1117,8 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::Subtree => self.subtrees.contains_key(name),
             NodeCategory::SwitchKey => self.switch_keys.contains_key(name),
             NodeCategory::SetValueKey => self.set_value_keys.contains_key(name),
+            NodeCategory::CompareKey => self.compare_keys.contains_key(name),
+            NodeCategory::ExprKey => self.expr_keys.contains_key(name),
             NodeCategory::EventKey => self.event_keys.contains_key(name),
             NodeCategory::ScopedKey => self.scoped_keys.contains_key(name),
             NodeCategory::ContractKey => self.contract_keys.contains_key(name),
@@ -1024,6 +1147,8 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::Subtree => sorted_names(&self.subtrees),
             NodeCategory::SwitchKey => sorted_names(&self.switch_keys),
             NodeCategory::SetValueKey => sorted_names(&self.set_value_keys),
+            NodeCategory::CompareKey => sorted_names(&self.compare_keys),
+            NodeCategory::ExprKey => sorted_names(&self.expr_keys),
             NodeCategory::EventKey => sorted_names(&self.event_keys),
             NodeCategory::ScopedKey => sorted_names(&self.scoped_keys),
             NodeCategory::ContractKey => sorted_names(&self.contract_keys),
@@ -1083,7 +1208,8 @@ impl<W: 'static> NodeRegistry<W> {
         children: Vec<BoxedNode<W>>,
         default: Option<BoxedNode<W>>,
     ) -> Result<BoxedNode<W>, ConfigBuildError> {
-        match self.switch_keys.get(key) {
+        let resolved = self.resolve_key_name(key);
+        match self.switch_keys.get(&resolved) {
             Some(factory) => factory(name, values, children, default),
             None => Err(ConfigBuildError::new(
                 ConfigBuildErrorKind::UnknownSwitchKey {
@@ -1099,10 +1225,29 @@ impl<W: 'static> NodeRegistry<W> {
         name: Option<&str>,
         value: &Value,
     ) -> Result<BoxedNode<W>, ConfigBuildError> {
-        match self.set_value_keys.get(key) {
+        let resolved = self.resolve_key_name(key);
+        match self.set_value_keys.get(&resolved) {
             Some(factory) => factory(name, value),
             None => Err(ConfigBuildError::new(
                 ConfigBuildErrorKind::UnknownSetValueKey {
+                    key: key.to_string(),
+                },
+            )),
+        }
+    }
+
+    pub(crate) fn build_compare(
+        &self,
+        key: &str,
+        name: Option<&str>,
+        op: CompareOp,
+        value: &Value,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        let resolved = self.resolve_key_name(key);
+        match self.compare_keys.get(&resolved) {
+            Some(factory) => factory(name, op, value),
+            None => Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::UnknownCompareKey {
                     key: key.to_string(),
                 },
             )),
@@ -1114,7 +1259,8 @@ impl<W: 'static> NodeRegistry<W> {
         key: &str,
         name: Option<&str>,
     ) -> Result<BoxedNode<W>, ConfigBuildError> {
-        match self.event_keys.get(key) {
+        let resolved = self.resolve_key_name(key);
+        match self.event_keys.get(&resolved) {
             Some(factory) => Ok(factory(name)),
             None => Err(ConfigBuildError::new(
                 ConfigBuildErrorKind::UnknownEventKey {
@@ -1128,7 +1274,8 @@ impl<W: 'static> NodeRegistry<W> {
         &self,
         name: &str,
     ) -> Result<&'static dyn KeySpec, ConfigBuildError> {
-        self.contract_keys.get(name).copied().ok_or_else(|| {
+        let resolved = self.resolve_key_name(name);
+        self.contract_keys.get(&resolved).copied().ok_or_else(|| {
             ConfigBuildError::new(ConfigBuildErrorKind::UnknownContractKey {
                 key: name.to_string(),
             })
@@ -1139,11 +1286,58 @@ impl<W: 'static> NodeRegistry<W> {
         &self,
         name: &str,
     ) -> Result<&'static dyn ScopedKeySpec, ConfigBuildError> {
-        self.scoped_keys.get(name).copied().ok_or_else(|| {
+        let resolved = self.resolve_key_name(name);
+        self.scoped_keys.get(&resolved).copied().ok_or_else(|| {
             ConfigBuildError::new(ConfigBuildErrorKind::UnknownScopedKey {
                 key: name.to_string(),
             })
         })
+    }
+
+    pub(crate) fn build_expr_predicate(
+        &self,
+        source: &str,
+    ) -> Result<BoxedPredicate<W>, ConfigBuildError> {
+        let mut names: Vec<&String> = self.expr_keys.keys().collect();
+        names.sort();
+        let mut keys: Vec<Arc<dyn ExprKeySpec>> = names
+            .into_iter()
+            .filter_map(|name| self.expr_keys.get(name).cloned())
+            .collect();
+
+        let mut alias_names: Vec<&String> = self.aliases.keys().collect();
+        alias_names.sort();
+        for alias in alias_names {
+            let Some(target) = self.aliases.get(alias) else {
+                continue;
+            };
+            let resolved = self.resolve_key_name(target);
+            if let Some(spec) = self.expr_keys.get(&resolved) {
+                keys.push(Arc::new(AliasedExprKey::new(
+                    alias.clone(),
+                    Arc::clone(spec),
+                )));
+            }
+        }
+
+        let compiled = compile(source, &keys).map_err(|error| {
+            ConfigBuildError::new(ConfigBuildErrorKind::InvalidExpression {
+                message: error.to_string(),
+            })
+        })?;
+        if compiled.result_type() != ExprType::Bool {
+            return Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::InvalidExpression {
+                    message: format!(
+                        "expression must evaluate to a boolean, found {}",
+                        compiled.result_type()
+                    ),
+                },
+            ));
+        }
+        Ok(Box::new(move |ctx: &Context<'_, W>| {
+            compiled.eval_condition(ctx.blackboard_ref()).unwrap_or(false)
+        }))
     }
 
     pub(crate) fn build_score(

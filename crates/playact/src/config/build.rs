@@ -16,7 +16,7 @@ use crate::decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, Probability, Repeat, Retry,
     Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
-use crate::leaf::{Wait, WaitUntil};
+use crate::leaf::{Condition, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
 use crate::scope::ScopedSubtree;
 use crate::tree::{BehaviorTree, Named};
@@ -481,6 +481,67 @@ fn build_node<W: 'static>(
             .registry
             .build_set_value(key, name.as_deref(), value)
             .map_err(|error| error.at(path)),
+        SpecNode::Compare {
+            name,
+            key,
+            op,
+            value,
+        } => ctx
+            .registry
+            .build_compare(key, name.as_deref(), *op, value)
+            .map_err(|error| error.at(path)),
+        SpecNode::ExprCondition { name, expr } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let node = Condition::new(
+                name.clone().unwrap_or_else(|| String::from("ExprCondition")),
+                predicate,
+            );
+            Ok(Box::new(node))
+        }
+        SpecNode::ExprGuard { name, expr, child } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            Ok(Box::new(with_name(Guard::new(predicate, child), name)))
+        }
+        SpecNode::ExprWhile { name, expr, child } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            Ok(Box::new(with_name(While::new(predicate, child), name)))
+        }
+        SpecNode::ExprWaitUntil { name, expr } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let node = WaitUntil::new("ExprWaitUntil", predicate);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::ExprIfThenElse {
+            name,
+            expr,
+            then_branch,
+            else_branch,
+        } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let then_branch = build_node(then_branch, ctx, &format!("{path}.then"))?;
+            let else_branch = build_node(else_branch, ctx, &format!("{path}.else"))?;
+            Ok(Box::new(with_name(
+                IfThenElse::new(predicate, then_branch, else_branch),
+                name,
+            )))
+        }
         SpecNode::Action { name, params } => ctx
             .registry
             .build_action(name, params, Vec::new())
@@ -531,6 +592,8 @@ fn build_node<W: 'static>(
             name,
             inputs,
             outputs,
+            input_mappings,
+            output_mappings,
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
@@ -545,12 +608,40 @@ fn build_node<W: 'static>(
                     .map_err(|error| error.at(format!("{path}.inputs[{index}]")))?;
                 node = node.input(key);
             }
+            for (index, mapping) in input_mappings.iter().enumerate() {
+                let mapping_path = format!("{path}.input_mappings[{index}]");
+                let from = ctx
+                    .registry
+                    .resolve_scoped_key(&mapping.from)
+                    .map_err(|error| error.at(format!("{mapping_path}.from")))?;
+                let to = ctx
+                    .registry
+                    .resolve_scoped_key(&mapping.to)
+                    .map_err(|error| error.at(format!("{mapping_path}.to")))?;
+                node = node.input_mapped(from, to).map_err(|error| {
+                    scoped_mapping_error(error).at(mapping_path.clone())
+                })?;
+            }
             for (index, key) in outputs.iter().enumerate() {
                 let key = ctx
                     .registry
                     .resolve_scoped_key(key)
                     .map_err(|error| error.at(format!("{path}.outputs[{index}]")))?;
                 node = node.output(key);
+            }
+            for (index, mapping) in output_mappings.iter().enumerate() {
+                let mapping_path = format!("{path}.output_mappings[{index}]");
+                let from = ctx
+                    .registry
+                    .resolve_scoped_key(&mapping.from)
+                    .map_err(|error| error.at(format!("{mapping_path}.from")))?;
+                let to = ctx
+                    .registry
+                    .resolve_scoped_key(&mapping.to)
+                    .map_err(|error| error.at(format!("{mapping_path}.to")))?;
+                node = node.output_mapped(from, to).map_err(|error| {
+                    scoped_mapping_error(error).at(mapping_path.clone())
+                })?;
             }
             Ok(Box::new(node))
         }
@@ -700,6 +791,20 @@ fn build_children<W: 'static>(
 
 fn child_path(path: &str) -> String {
     format!("{path}.child")
+}
+
+fn scoped_mapping_error(error: crate::error::BuildError) -> ConfigBuildError {
+    match error {
+        crate::error::BuildError::KeyTypeMismatch { source, target } => {
+            ConfigBuildError::new(ConfigBuildErrorKind::KeyTypeMismatch {
+                parent: String::from(source),
+                child: String::from(target),
+            })
+        }
+        other => ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+            message: other.to_string(),
+        }),
+    }
 }
 
 fn with_name<N>(node: N, name: &Option<String>) -> N

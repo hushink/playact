@@ -13,6 +13,7 @@ use core::time::Duration;
 #[cfg(feature = "std")]
 use crate::async_action::{AsyncAction, AsyncTask};
 use crate::blackboard::Key;
+use crate::compare::{Compare, CompareOp};
 use crate::composite::{
     IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
     Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
@@ -263,6 +264,24 @@ where
         T: Clone + Send + 'static,
     {
         self.push_node(Box::new(SetValue::<W, T>::new(name, key, value)))
+    }
+
+    /// Appends a leaf that compares a typed blackboard value with a fixed
+    /// value.
+    ///
+    /// Returns `Success` when the comparison holds and `Failure` when it does
+    /// not or when the key is missing.
+    pub fn compare<T>(
+        self,
+        name: impl Into<String>,
+        key: &Key<T>,
+        op: CompareOp,
+        expected: T,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: PartialOrd + Send + 'static,
+    {
+        self.push_node(Box::new(Compare::new(name, key, op, expected)))
     }
 
     /// Appends a pre-built custom node or subtree.
