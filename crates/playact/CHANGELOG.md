@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
+
+### Added
+
+- *(runtime)* add async thresholds/race/timeout, broadcast observers, listener filters, derive, and macro diagnostics
+- *(expr)* add script control flow and snapshot diff helpers
+- *(async)* add completion wake notifications and trace hook nodes
+- *(nodes)* add async task config, any-broadcast waits, dynamic commands, and expression builtins
+- *(nodes)* add batch 3 nodes, expression scripts, and async composites
+- *(nodes)* add observer/event decorators, delay, retry backoff, run-once, simple parallel, and utility curves
+- *(nodes)* add expression writes, key comparisons, event emitters, key-change wait, random sequences, log and constant leaves
+- *(shared)* [**breaking**] replace whole-tick SharedBlackboard lock with per-access RwLock and Context board closures
+- *(async,state,observability)* async task snapshots, async stats tracer, wake driver, builder state helpers, tick allocation gate; keep MSRV 1.95
+- *(observability,api)* trace services/scoped nodes, inspector blackboard and params, ID stats, sampled tracer, builder/bt! parity, BtNode compile errors, CLI run/replay
+- *(engine)* add wake hints, event wake signals, and deterministic tree reseeding
+- *(state)* public node-state codec, closure state hooks, checkpoints, scenarios, dynamic subtree cache and snapshots
+- *(engine)* add blackboard observers, broadcast events, change observer, and service scheduling
+- *(config)* add compare, expressions, key aliases, and scoped remapping
+
+### Fixed
+
+- *(ci)* restore cli dependency version and retry transient hot-reload parses
+- *(hot-reload)* retry transient parse failures while a file is being rewritten, covering slow writer scheduling
+
+### Other
+
+- add migration guide and expand usage examples
+- document batch 1/2 nodes and fix no_std float conversion
+- add engine/ECS integration assessment
+- document runtime extensions, export runtime types in prelude, add cross-engine benchmark harness
+- add changelog and engineering assessments; lower MSRV to 1.92; add CI benchmark smoke
+- *(blackboard)* reuse storage on overwrite; feat(schedule): add LOD scheduler and parallel tree runner
+
 ## [0.4.0](https://github.com/hushink/playact/compare/playact-v0.3.0...playact-v0.4.0) - 2026-12-09
 
 ### Added

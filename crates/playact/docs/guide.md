@@ -14,14 +14,14 @@ The complete programs behind the snippets are in
 
 ```toml
 [dependencies]
-playact = "0.4"
+playact = "0.5"
 ```
 
 Enable only the integrations you need:
 
 ```toml
 [dependencies]
-playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.5", features = ["config", "hot-reload", "macros"] }
 ```
 
 The default build uses `std` and has no third-party dependencies. Disable
@@ -29,7 +29,7 @@ default features for a `no_std + alloc` core:
 
 ```toml
 [dependencies]
-playact = { version = "0.4", default-features = false }
+playact = { version = "0.5", default-features = false }
 ```
 
 MSRV is **Rust 1.95** (edition 2024). The full feature list and the modules each

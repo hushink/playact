@@ -1,6 +1,6 @@
 ﻿# playact API guide
 
-Task-oriented API reference for `playact` 0.4.x. It covers the public types and
+Task-oriented API reference for `playact` 0.5.x. It covers the public types and
 methods you normally call, with runnable-shaped examples and the scenarios each
 API is designed for.
 

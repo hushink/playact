@@ -8,6 +8,8 @@ release branches.
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
+
 ### Added
 
 - **Configuration expressiveness**
@@ -158,6 +160,8 @@ release branches.
 - Blackboard hot path uses contiguous storage and reuses value boxes on
   overwrite, avoiding allocations when updating existing keys; `with_capacity`
   now preallocates.
+- Hot reload retries transient parse failures while a configuration file is
+  being rewritten, avoiding intermittent errors during continuous writes.
 - MSRV kept at Rust 1.95 (edition 2024); Rust 1.92 was evaluated and passes,
   but the project deliberately retains the more aggressive 1.95 floor.
 

@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-playact = { version = "0.4", features = ["macros"] }
+playact = { version = "0.5", features = ["macros"] }
 ```
 
 本 crate 以 `playact::bt`、`playact::BtNode` 与 `playact::BlackboardState`
