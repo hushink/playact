@@ -8,6 +8,7 @@ use core::time::Duration;
 
 use crate::blackboard::Key;
 use crate::context::Context;
+use crate::event::{BroadcastEventKey, EventKey, EventSubscription};
 use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
@@ -1817,6 +1818,849 @@ impl<W, T: Send + Sync + 'static> Node<W> for OnChange<W, T> {
             return false;
         }
         self.last_version = last_version;
+        self.child_running = child_running;
+        true
+    }
+}
+
+// ==================== OnConditionChange / OnEvent ====================
+
+/// Aborts a running child when a predicate's boolean result changes.
+///
+/// The first tick records the predicate value and ticks the child. Later ticks
+/// compare the predicate value: when it differs from the recorded value a
+/// running child is `abort → reset` and the node returns `Failure`. Once the
+/// child reaches a terminal status the recorded value is cleared for the next
+/// activation.
+pub struct OnConditionChange<W> {
+    name: String,
+    predicate: GuardFn<W>,
+    child: BoxedNode<W>,
+    last_value: Option<bool>,
+    child_running: bool,
+}
+
+impl<W> OnConditionChange<W> {
+    /// Creates the decorator from a predicate and child.
+    #[must_use]
+    pub fn new<F>(predicate: F, child: BoxedNode<W>) -> Self
+    where
+        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
+    {
+        Self {
+            name: String::from("OnConditionChange"),
+            predicate: Box::new(predicate),
+            child,
+            last_value: None,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+}
+
+impl<W> Node<W> for OnConditionChange<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let current = (self.predicate)(ctx);
+        if let Some(previous) = self.last_value {
+            if previous != current {
+                self.last_value = Some(current);
+                if self.child_running {
+                    ctx.abort_child(0, &mut self.child, AbortReason::Changed);
+                }
+                self.child_running = false;
+                return Status::Failure;
+            }
+        } else {
+            self.last_value = Some(current);
+        }
+
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.last_value = None;
+            self.child_running = false;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.last_value = None;
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.last_value = None;
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::OnConditionChange
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(self.last_value, self.child_running)))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((last_value, child_running)) = state::decode::<(Option<bool>, bool)>(bytes) else {
+            return false;
+        };
+        self.last_value = last_value;
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.last_value,
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((last_value, child_running, child)) =
+            state::decode::<(Option<bool>, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.last_value = last_value;
+        self.child_running = child_running;
+        true
+    }
+}
+
+/// Aborts a running child when the event queue has a pending event.
+///
+/// Events are only consumed while the child is running; the event that
+/// interrupts the child is consumed and the node returns `Failure`.
+pub struct OnEvent<W, T: Send + Sync + 'static> {
+    name: String,
+    key: EventKey<T>,
+    child: BoxedNode<W>,
+    child_running: bool,
+}
+
+impl<W, T: Send + Sync + 'static> OnEvent<W, T> {
+    /// Creates the decorator for an event key and child.
+    #[must_use]
+    pub fn new(key: EventKey<T>, child: BoxedNode<W>) -> Self {
+        Self {
+            name: String::from("OnEvent"),
+            key,
+            child,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The watched event key.
+    #[must_use]
+    pub fn key(&self) -> &EventKey<T> {
+        &self.key
+    }
+}
+
+impl<W, T: Send + Sync + 'static> Node<W> for OnEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.child_running && self.key.pop(ctx).is_some() {
+            ctx.abort_child(0, &mut self.child, AbortReason::Changed);
+            self.child_running = false;
+            return Status::Failure;
+        }
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::OnEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("event"), String::from(self.key.name()))]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&self.child_running))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(child_running) = state::decode::<bool>(bytes) else {
+            return false;
+        };
+        self.child_running = child_running;
+        true
+    }
+}
+
+/// Aborts a running child when a broadcast event arrives on a subscription.
+///
+/// The subscription starts at the current channel tail on activation and does
+/// not consume events for other subscribers.
+pub struct OnBroadcastEvent<W, T: Clone + Send + Sync + 'static> {
+    name: String,
+    key: BroadcastEventKey<T>,
+    subscription: Option<EventSubscription<T>>,
+    child: BoxedNode<W>,
+    child_running: bool,
+}
+
+impl<W, T: Clone + Send + Sync + 'static> OnBroadcastEvent<W, T> {
+    /// Creates the decorator for a broadcast event key and child.
+    #[must_use]
+    pub fn new(key: BroadcastEventKey<T>, child: BoxedNode<W>) -> Self {
+        Self {
+            name: String::from("OnBroadcastEvent"),
+            key,
+            subscription: None,
+            child,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The watched broadcast event key.
+    #[must_use]
+    pub fn key(&self) -> &BroadcastEventKey<T> {
+        &self.key
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnBroadcastEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.subscription.is_none() {
+            self.subscription = Some(self.key.subscribe(ctx));
+        }
+        let interrupted = self.child_running
+            && self
+                .subscription
+                .as_mut()
+                .is_some_and(|subscription| subscription.next(ctx).is_some());
+        if interrupted {
+            ctx.abort_child(0, &mut self.child, AbortReason::Changed);
+            self.child_running = false;
+            self.subscription = None;
+            return Status::Failure;
+        }
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.child_running = false;
+            self.subscription = None;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.child_running = false;
+        self.subscription = None;
+    }
+
+    fn reset(&mut self) {
+        self.child_running = false;
+        self.subscription = None;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::OnBroadcastEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("event"), String::from(self.key.name()))]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&self.child_running))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(child_running) = state::decode::<bool>(bytes) else {
+            return false;
+        };
+        self.child_running = child_running;
+        self.subscription = None;
+        true
+    }
+}
+
+// ==================== Delay / RetryBackoff / RunOnce ====================
+
+/// Waits a duration of virtual time before ticking the child.
+///
+/// The timer starts on the first tick of an activation and registers a wake
+/// deadline. After the child reaches a terminal status the next tick starts a
+/// fresh delay.
+pub struct Delay<W> {
+    name: String,
+    child: BoxedNode<W>,
+    duration: Duration,
+    started: Option<Duration>,
+    child_running: bool,
+}
+
+impl<W> Delay<W> {
+    /// Creates the decorator for a duration and child.
+    #[must_use]
+    pub fn new(duration: Duration, child: BoxedNode<W>) -> Self {
+        Self {
+            name: String::from("Delay"),
+            child,
+            duration,
+            started: None,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The configured delay duration.
+    #[must_use]
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+}
+
+impl<W> Node<W> for Delay<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let now = ctx.time().now;
+        let started = match self.started {
+            Some(started) if started <= now => started,
+            _ => {
+                self.started = Some(now);
+                now
+            }
+        };
+        let deadline = started.saturating_add(self.duration);
+        if now < deadline {
+            ctx.wake_at(deadline);
+            return Status::Running;
+        }
+
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.started = None;
+            self.child_running = false;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.started = None;
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.started = None;
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if self.started.is_some_and(|started| started > now.now) {
+            self.started = Some(now.now);
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Delay
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("duration_ms"),
+            alloc::format!("{}", self.duration.as_millis())
+        )]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(self.started, self.child_running)))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((started, child_running)) = state::decode::<(Option<Duration>, bool)>(bytes)
+        else {
+            return false;
+        };
+        self.started = started;
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.started,
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((started, child_running, child)) =
+            state::decode::<(Option<Duration>, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.started = started;
+        self.child_running = child_running;
+        true
+    }
+}
+
+/// Retries a failed child using exponential virtual-time backoff.
+///
+/// Each failure waits `initial_delay * 2^(failures - 1)` capped at `max_delay`
+/// before the next attempt; `max_attempts` bounds the total attempts. While
+/// waiting the node returns `Running` and registers a wake deadline.
+pub struct RetryBackoff<W> {
+    name: String,
+    child: BoxedNode<W>,
+    max_attempts: NonZeroUsize,
+    initial_delay: Duration,
+    max_delay: Duration,
+    attempts: usize,
+    next_ready: Option<Duration>,
+    child_running: bool,
+}
+
+impl<W> RetryBackoff<W> {
+    /// Creates the decorator; `max_delay` is clamped to at least
+    /// `initial_delay`.
+    #[must_use]
+    pub fn new(
+        max_attempts: NonZeroUsize,
+        initial_delay: Duration,
+        max_delay: Duration,
+        child: BoxedNode<W>,
+    ) -> Self {
+        Self {
+            name: String::from("RetryBackoff"),
+            child,
+            max_attempts,
+            initial_delay,
+            max_delay: max_delay.max(initial_delay),
+            attempts: 0,
+            next_ready: None,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn delay_for_attempts(&self, attempts: usize) -> Duration {
+        let mut delay = self.initial_delay;
+        let mut count = 1;
+        while count < attempts && delay < self.max_delay {
+            delay = delay.saturating_mul(2).min(self.max_delay);
+            count += 1;
+        }
+        delay.min(self.max_delay)
+    }
+}
+
+impl<W> Node<W> for RetryBackoff<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.attempts >= self.max_attempts.get() {
+            self.attempts = 0;
+            self.next_ready = None;
+            self.child_running = false;
+            return Status::Failure;
+        }
+
+        let now = ctx.time().now;
+        if let Some(ready_at) = self.next_ready {
+            if now < ready_at {
+                ctx.wake_at(ready_at);
+                return Status::Running;
+            }
+            self.next_ready = None;
+        }
+
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        match status {
+            Status::Success => {
+                self.attempts = 0;
+                self.next_ready = None;
+                self.child_running = false;
+                Status::Success
+            }
+            Status::Running => Status::Running,
+            Status::Failure => {
+                self.child_running = false;
+                self.attempts += 1;
+                if self.attempts >= self.max_attempts.get() {
+                    self.attempts = 0;
+                    self.next_ready = None;
+                    Status::Failure
+                } else {
+                    let delay = self.delay_for_attempts(self.attempts);
+                    let ready_at = now.saturating_add(delay);
+                    self.next_ready = Some(ready_at);
+                    ctx.wake_at(ready_at);
+                    Status::Running
+                }
+            }
+        }
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.attempts = 0;
+        self.next_ready = None;
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.next_ready = None;
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if self.next_ready.is_some_and(|ready_at| ready_at > now.now) {
+            self.next_ready = Some(now.now);
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::RetryBackoff
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (
+                String::from("max_attempts"),
+                alloc::format!("{}", self.max_attempts.get())
+            ),
+            (
+                String::from("initial_delay_ms"),
+                alloc::format!("{}", self.initial_delay.as_millis())
+            ),
+            (
+                String::from("max_delay_ms"),
+                alloc::format!("{}", self.max_delay.as_millis())
+            ),
+        ]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.attempts,
+            self.next_ready,
+            self.child_running,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((attempts, next_ready, child_running)) =
+            state::decode::<(usize, Option<Duration>, bool)>(bytes)
+        else {
+            return false;
+        };
+        if attempts > self.max_attempts.get() {
+            return false;
+        }
+        self.attempts = attempts;
+        self.next_ready = next_ready;
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.attempts,
+            self.next_ready,
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((attempts, next_ready, child_running, child)) =
+            state::decode::<(usize, Option<Duration>, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if attempts > self.max_attempts.get() || !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.attempts = attempts;
+        self.next_ready = next_ready;
+        self.child_running = child_running;
+        true
+    }
+}
+
+fn status_to_state(status: Status) -> u8 {
+    match status {
+        Status::Success => 0,
+        Status::Failure => 1,
+        Status::Running => 2,
+    }
+}
+
+fn status_from_state(value: u8) -> Option<Status> {
+    match value {
+        0 => Some(Status::Success),
+        1 => Some(Status::Failure),
+        2 => Some(Status::Running),
+        _ => None,
+    }
+}
+
+/// Runs the child once, caching its terminal status until reset.
+///
+/// While the child returns `Running` the node keeps ticking it. Once the child
+/// returns `Success` or `Failure` the node caches that status and returns it on
+/// subsequent ticks without ticking the child again. `reset` clears the cache.
+pub struct RunOnce<W> {
+    name: String,
+    child: BoxedNode<W>,
+    cached: Option<Status>,
+    child_running: bool,
+}
+
+impl<W> RunOnce<W> {
+    /// Creates the decorator around a child.
+    #[must_use]
+    pub fn new(child: BoxedNode<W>) -> Self {
+        Self {
+            name: String::from("RunOnce"),
+            child,
+            cached: None,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The cached terminal status, if the child has completed once.
+    #[must_use]
+    pub fn cached_status(&self) -> Option<Status> {
+        self.cached
+    }
+}
+
+impl<W> Node<W> for RunOnce<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if let Some(status) = self.cached {
+            return status;
+        }
+        let status = ctx.tick_child(0, &mut self.child);
+        if status.is_running() {
+            self.child_running = true;
+        } else {
+            self.cached = Some(status);
+            self.child_running = false;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.cached = None;
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.cached = None;
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::RunOnce
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.cached.map(status_to_state),
+            self.child_running,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((cached, child_running)) = state::decode::<(Option<u8>, bool)>(bytes) else {
+            return false;
+        };
+        let Some(cached) = cached.and_then(status_from_state) else {
+            if cached.is_some() {
+                return false;
+            }
+            self.cached = None;
+            self.child_running = child_running;
+            return true;
+        };
+        self.cached = Some(cached);
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.cached.map(status_to_state),
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((cached, child_running, child)) =
+            state::decode::<(Option<u8>, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.cached = match cached {
+            Some(value) => match status_from_state(value) {
+                Some(status) => Some(status),
+                None => return false,
+            },
+            None => None,
+        };
         self.child_running = child_running;
         true
     }

@@ -16,7 +16,7 @@ use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::Switch;
 use crate::context::Context;
 use crate::contract::KeySpec;
-use crate::decorator::OnChange;
+use crate::decorator::{OnBroadcastEvent, OnChange, OnEvent};
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
 use crate::expr::{
@@ -62,6 +62,7 @@ trait EventRegistration<W>: Send + Sync {
         name: Option<&str>,
         value: &Value,
     ) -> Result<BoxedNode<W>, ConfigBuildError>;
+    fn build_on_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W>;
 }
 
 struct EventRegistrationImpl<W, T: Send + Sync + 'static> {
@@ -98,6 +99,15 @@ where
             event,
         )))
     }
+
+    fn build_on_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W> {
+        let node = OnEvent::<W, T>::new(self.key, child);
+        let node = match name {
+            Some(name) => node.with_name(name),
+            None => node,
+        };
+        Box::new(node)
+    }
 }
 
 trait BroadcastEventRegistration<W>: Send + Sync {
@@ -107,6 +117,7 @@ trait BroadcastEventRegistration<W>: Send + Sync {
         name: Option<&str>,
         value: &Value,
     ) -> Result<BoxedNode<W>, ConfigBuildError>;
+    fn build_on_broadcast_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W>;
 }
 
 struct BroadcastEventRegistrationImpl<W, T: Clone + Send + Sync + 'static> {
@@ -142,6 +153,15 @@ where
             self.key,
             event,
         )))
+    }
+
+    fn build_on_broadcast_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W> {
+        let node = OnBroadcastEvent::<W, T>::new(self.key, child);
+        let node = match name {
+            Some(name) => node.with_name(name),
+            None => node,
+        };
+        Box::new(node)
     }
 }
 
@@ -988,6 +1008,7 @@ impl<W: 'static> NodeRegistry<W> {
         let switch_keys = sorted_names(&self.switch_keys);
         let set_value_keys = sorted_names(&self.set_value_keys);
         let compare_keys = sorted_names(&self.compare_keys);
+        let expr_keys = sorted_names(&self.expr_keys);
         let event_keys = sorted_names(&self.event_keys);
         let broadcast_event_keys = sorted_names(&self.broadcast_event_keys);
         let watch_keys = sorted_names(&self.watch_keys);
@@ -1025,7 +1046,13 @@ impl<W: 'static> NodeRegistry<W> {
             &conditions,
             &[NodeCategory::Condition],
         );
-        for kind in ["guard", "while", "if_then_else", "wait_until"] {
+        for kind in [
+            "guard",
+            "while",
+            "if_then_else",
+            "wait_until",
+            "on_condition_change",
+        ] {
             injection.variant(
                 &mut schema,
                 kind,
@@ -1066,9 +1093,34 @@ impl<W: 'static> NodeRegistry<W> {
             &compare_keys,
             &[NodeCategory::CompareKey],
         );
+        if let Some(variant) = variant_mut(&mut schema, "compare_keys") {
+            injection.field(variant, "left", &compare_keys, &[NodeCategory::CompareKey]);
+            injection.field(variant, "right", &compare_keys, &[NodeCategory::CompareKey]);
+        }
+        injection.variant(
+            &mut schema,
+            "expr_set_value",
+            "key",
+            &expr_keys,
+            &[NodeCategory::ExprKey],
+        );
         injection.variant(
             &mut schema,
             "wait_for_event",
+            "event",
+            &event_keys,
+            &[NodeCategory::EventKey],
+        );
+        injection.variant(
+            &mut schema,
+            "emit_event",
+            "event",
+            &event_keys,
+            &[NodeCategory::EventKey],
+        );
+        injection.variant(
+            &mut schema,
+            "on_event",
             "event",
             &event_keys,
             &[NodeCategory::EventKey],
@@ -1079,6 +1131,27 @@ impl<W: 'static> NodeRegistry<W> {
             "event",
             &broadcast_event_keys,
             &[NodeCategory::BroadcastEventKey],
+        );
+        injection.variant(
+            &mut schema,
+            "publish_broadcast_event",
+            "event",
+            &broadcast_event_keys,
+            &[NodeCategory::BroadcastEventKey],
+        );
+        injection.variant(
+            &mut schema,
+            "on_broadcast_event",
+            "event",
+            &broadcast_event_keys,
+            &[NodeCategory::BroadcastEventKey],
+        );
+        injection.variant(
+            &mut schema,
+            "wait_for_key_change",
+            "key",
+            &watch_keys,
+            &[NodeCategory::WatchKey],
         );
         injection.variant(
             &mut schema,
@@ -1587,6 +1660,40 @@ impl<W: 'static> NodeRegistry<W> {
             Some(registration) => Ok(registration.build_watch(name, child)),
             None => Err(ConfigBuildError::new(
                 ConfigBuildErrorKind::UnknownWatchKey {
+                    key: key.to_string(),
+                },
+            )),
+        }
+    }
+
+    pub(crate) fn build_on_event(
+        &self,
+        key: &str,
+        name: Option<&str>,
+        child: BoxedNode<W>,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        let resolved = self.resolve_key_name(key);
+        match self.event_keys.get(&resolved) {
+            Some(registration) => Ok(registration.build_on_event(name, child)),
+            None => Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::UnknownEventKey {
+                    key: key.to_string(),
+                },
+            )),
+        }
+    }
+
+    pub(crate) fn build_on_broadcast_event(
+        &self,
+        key: &str,
+        name: Option<&str>,
+        child: BoxedNode<W>,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        let resolved = self.resolve_key_name(key);
+        match self.broadcast_event_keys.get(&resolved) {
+            Some(registration) => Ok(registration.build_on_broadcast_event(name, child)),
+            None => Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::UnknownBroadcastEventKey {
                     key: key.to_string(),
                 },
             )),

@@ -1728,16 +1728,242 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
     }
 }
 
+// ==================== Simple parallel ====================
+
+/// Runs a main child and an optional background child in parallel.
+///
+/// The main child determines the result. While it is `Running`, the background
+/// child is ticked until it reaches a terminal state; once the main child
+/// finishes, a still-running background child is `abort → reset` and the main
+/// child's status is returned.
+pub struct SimpleParallel<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    active: bool,
+    background_running: bool,
+    background_done: bool,
+}
+
+impl<W> SimpleParallel<W> {
+    /// Creates the composite from a main child and an optional background child.
+    #[must_use]
+    pub fn new(main: BoxedNode<W>, background: Option<BoxedNode<W>>) -> Self {
+        let mut children = vec![main];
+        if let Some(background) = background {
+            children.push(background);
+        }
+        Self {
+            name: String::from("SimpleParallel"),
+            children,
+            active: false,
+            background_running: false,
+            background_done: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Whether a background child is present.
+    #[must_use]
+    pub fn has_background(&self) -> bool {
+        self.children.len() > 1
+    }
+}
+
+impl<W> Node<W> for SimpleParallel<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if !self.active {
+            self.active = true;
+            self.background_running = false;
+            self.background_done = false;
+        }
+
+        let main_status = ctx.tick_child(0, &mut self.children[0]);
+        if main_status.is_running() {
+            if self.children.len() > 1 && !self.background_done {
+                let background_status = ctx.tick_child(1, &mut self.children[1]);
+                self.background_running = background_status.is_running();
+                if !background_status.is_running() {
+                    self.background_done = true;
+                }
+            }
+            return Status::Running;
+        }
+
+        if self.children.len() > 1 && self.background_running {
+            ctx.abort_child(1, &mut self.children[1], AbortReason::ParallelDone);
+            self.background_running = false;
+        }
+        self.active = false;
+        self.background_done = false;
+        main_status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.active || self.background_running {
+            ctx.abort_child(0, &mut self.children[0], AbortReason::Preempted);
+        }
+        if self.children.len() > 1 && self.background_running {
+            ctx.abort_child(1, &mut self.children[1], AbortReason::Preempted);
+        }
+        self.active = false;
+        self.background_running = false;
+        self.background_done = false;
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.background_running = false;
+        self.background_done = false;
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::SimpleParallel
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("background"),
+            String::from(if self.children.len() > 1 {
+                "true"
+            } else {
+                "false"
+            })
+        )]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.background_running,
+            self.background_done,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, background_running, background_done)) =
+            state::decode::<(bool, bool, bool)>(bytes)
+        else {
+            return false;
+        };
+        if self.children.len() == 1 && (background_running || background_done) {
+            return false;
+        }
+        self.active = active;
+        self.background_running = background_running;
+        self.background_done = background_done;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.background_running,
+            self.background_done,
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, background_running, background_done, children)) =
+            state::decode::<(bool, bool, bool, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if children.len() != self.children.len()
+            || (self.children.len() == 1 && (background_running || background_done))
+            || !load_children(&mut self.children, &children)
+        {
+            return false;
+        }
+        self.active = active;
+        self.background_running = background_running;
+        self.background_done = background_done;
+        true
+    }
+}
+
 // ==================== Utility selector ====================
 
 type ScoreFn<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> f32 + Send>;
 
-/// Utility child with a dynamic score.
+/// Normalization curve applied to a utility score before weighting.
+///
+/// Inputs are clamped to `[0, 1]`; `NaN` maps to `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "config",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "snake_case")
+)]
+pub enum UtilityCurve {
+    /// Identity: `x`.
+    #[default]
+    Linear,
+    /// `x^2`.
+    Quadratic,
+    /// `x^3`.
+    Cubic,
+    /// `1 - (1 - x)^2`.
+    InverseQuadratic,
+    /// Smoothstep `x^2 * (3 - 2x)`.
+    SmoothStep,
+}
+
+impl UtilityCurve {
+    /// Evaluates the curve for an input clamped to `[0, 1]`.
+    #[must_use]
+    pub fn evaluate(self, value: f32) -> f32 {
+        let x = if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        };
+        match self {
+            Self::Linear => x,
+            Self::Quadratic => x * x,
+            Self::Cubic => x * x * x,
+            Self::InverseQuadratic => 1.0 - (1.0 - x) * (1.0 - x),
+            Self::SmoothStep => x * x * (3.0 - 2.0 * x),
+        }
+    }
+}
+
+/// Utility child with a dynamic score and optional curve/weight.
 ///
 /// The scoring closure only reads [`Context`] and is re-evaluated every tick;
-/// `NaN` is treated as the lowest score.
+/// `NaN` is treated as the lowest score. When a curve is configured it is
+/// applied to the score clamped to `[0, 1]`; the result is multiplied by the
+/// weight (non-positive or non-finite weights evaluate to zero).
 pub struct UtilityChild<W> {
     score: ScoreFn<W>,
+    curve: Option<UtilityCurve>,
+    weight: f32,
     child: BoxedNode<W>,
 }
 
@@ -1750,14 +1976,45 @@ impl<W> UtilityChild<W> {
     {
         Self {
             score: Box::new(score),
+            curve: None,
+            weight: 1.0,
             child,
         }
+    }
+
+    /// Applies a normalization curve to the raw score.
+    #[must_use]
+    pub fn with_curve(mut self, curve: UtilityCurve) -> Self {
+        self.curve = Some(curve);
+        self
+    }
+
+    /// Multiplies the score (after the optional curve) by a weight.
+    #[must_use]
+    pub fn with_weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// The configured curve, if any.
+    #[must_use]
+    pub fn curve(&self) -> Option<UtilityCurve> {
+        self.curve
+    }
+
+    /// The configured weight.
+    #[must_use]
+    pub fn weight(&self) -> f32 {
+        self.weight
     }
 }
 
 impl<W> core::fmt::Debug for UtilityChild<W> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("UtilityChild").finish_non_exhaustive()
+        f.debug_struct("UtilityChild")
+            .field("curve", &self.curve)
+            .field("weight", &self.weight)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1777,6 +2034,8 @@ pub struct UtilitySelector<W> {
     name: String,
     children: Vec<BoxedNode<W>>,
     scores: Vec<ScoreFn<W>>,
+    curves: Vec<Option<UtilityCurve>>,
+    weights: Vec<f32>,
     current: Option<usize>,
     hysteresis: f32,
 }
@@ -1787,14 +2046,30 @@ impl<W> UtilitySelector<W> {
     pub fn new(children: Vec<UtilityChild<W>>) -> Self {
         let mut nodes = Vec::with_capacity(children.len());
         let mut scores = Vec::with_capacity(children.len());
+        let mut curves = Vec::with_capacity(children.len());
+        let mut weights = Vec::with_capacity(children.len());
         for child in children {
-            nodes.push(child.child);
-            scores.push(child.score);
+            let UtilityChild {
+                score,
+                curve,
+                weight,
+                child,
+            } = child;
+            nodes.push(child);
+            scores.push(score);
+            curves.push(curve);
+            weights.push(if weight.is_finite() && weight > 0.0 {
+                weight
+            } else {
+                0.0
+            });
         }
         Self {
             name: String::from("UtilitySelector"),
             children: nodes,
             scores,
+            curves,
+            weights,
             current: None,
             hysteresis: 0.0,
         }
@@ -1814,20 +2089,32 @@ impl<W> UtilitySelector<W> {
         self
     }
 
+    fn evaluate_score(&self, index: usize, ctx: &Context<'_, W>) -> f32 {
+        let raw = (self.scores[index])(ctx);
+        if raw.is_nan() {
+            return f32::NEG_INFINITY;
+        }
+        let base = match self.curves[index] {
+            Some(curve) => curve.evaluate(raw),
+            None => raw,
+        };
+        let value = base * self.weights[index];
+        if value.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            value
+        }
+    }
+
     fn best_score(&self, ctx: &Context<'_, W>, exclude: Option<usize>) -> Option<(usize, f32)> {
         let mut best: Option<(usize, f32)> = None;
 
-        for (index, score_fn) in self.scores.iter().enumerate() {
+        for index in 0..self.scores.len() {
             if Some(index) == exclude {
                 continue;
             }
 
-            let score = score_fn(ctx);
-            let score = if score.is_nan() {
-                f32::NEG_INFINITY
-            } else {
-                score
-            };
+            let score = self.evaluate_score(index, ctx);
 
             match best {
                 Some((_, best_score)) if best_score >= score => {}
@@ -1852,12 +2139,7 @@ impl<W> Node<W> for UtilitySelector<W> {
         }
 
         let chosen = if let Some(current) = self.current {
-            let current_score = (self.scores[current])(ctx);
-            let current_score = if current_score.is_nan() {
-                f32::NEG_INFINITY
-            } else {
-                current_score
-            };
+            let current_score = self.evaluate_score(current, ctx);
 
             match self.best_score(ctx, Some(current)) {
                 Some((index, score)) if score > current_score + self.hysteresis => {

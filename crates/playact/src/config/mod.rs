@@ -670,6 +670,84 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
+    /// Aborts the child when a registered predicate value changes.
+    OnConditionChange {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered predicate name.
+        condition: String,
+        /// Predicate parameters.
+        #[serde(default)]
+        params: Value,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Aborts the child when a registered event queue receives an event.
+    OnEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered event key name.
+        event: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Aborts the child when a registered broadcast event arrives.
+    OnBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key name.
+        event: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Delays the first tick of the child by virtual time.
+    Delay {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Delay duration in milliseconds.
+        duration_ms: u64,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Retries failures with exponential virtual-time backoff.
+    RetryBackoff {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Maximum number of attempts.
+        max_attempts: core::num::NonZeroUsize,
+        /// Initial delay between attempts in milliseconds.
+        initial_delay_ms: u64,
+        /// Maximum delay between attempts in milliseconds; defaults to the
+        /// initial delay.
+        #[serde(default)]
+        max_delay_ms: Option<u64>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Runs the child once and caches its terminal status.
+    RunOnce {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Main child plus optional background child running in parallel.
+    SimpleParallel {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Main child whose status is returned.
+        main: Box<SpecNode>,
+        /// Optional background child aborted when the main child finishes.
+        #[serde(default)]
+        background: Option<Box<SpecNode>>,
+    },
     /// Writes a fixed value to a registered typed key.
     SetValue {
         /// Display name.
@@ -835,8 +913,18 @@ pub struct UtilityBranchSpec {
     /// Score parameters.
     #[serde(default)]
     pub params: Value,
+    /// Optional normalization curve applied to the score.
+    #[serde(default)]
+    pub curve: Option<crate::composite::UtilityCurve>,
+    /// Score weight; defaults to 1.0.
+    #[serde(default = "default_weight")]
+    pub weight: f32,
     /// Child node.
     pub child: Box<SpecNode>,
+}
+
+fn default_weight() -> f32 {
+    1.0
 }
 
 /// Parallel threshold in a configuration.
@@ -894,6 +982,15 @@ impl SpecNode {
                 }
                 entries
             }
+            Self::SimpleParallel {
+                main, background, ..
+            } => {
+                let mut entries = vec![(String::from("main"), main.as_ref())];
+                if let Some(background) = background {
+                    entries.push((String::from("background"), background.as_ref()));
+                }
+                entries
+            }
             Self::UtilitySelector { branches, .. } => branches
                 .iter()
                 .enumerate()
@@ -931,7 +1028,13 @@ impl SpecNode {
             | Self::Contract { child, .. }
             | Self::ExprGuard { child, .. }
             | Self::ExprWhile { child, .. }
-            | Self::OnChange { child, .. } => vec![(String::from("child"), child.as_ref())],
+            | Self::OnChange { child, .. }
+            | Self::OnConditionChange { child, .. }
+            | Self::OnEvent { child, .. }
+            | Self::OnBroadcastEvent { child, .. }
+            | Self::Delay { child, .. }
+            | Self::RetryBackoff { child, .. }
+            | Self::RunOnce { child, .. } => vec![(String::from("child"), child.as_ref())],
             Self::Wait { .. }
             | Self::WaitUntil { .. }
             | Self::WaitForEvent { .. }

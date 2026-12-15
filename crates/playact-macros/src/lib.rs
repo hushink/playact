@@ -215,6 +215,7 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "expr_condition"
         | "expr_wait_until"
         | "expr_set_value"
+        | "simple_parallel"
         | "subtree" => {
             let args = require_args(node)?;
             reject_children(node)?;
@@ -274,15 +275,33 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
             let body = expand_children(require_children(node)?, path)?;
             Ok(quote!(.#node_kind(#args, |__b| #body)))
         }
-        "inverter" | "always_succeed" | "always_fail" | "until_success" | "until_failure" => {
+        "inverter" | "always_succeed" | "always_fail" | "until_success" | "until_failure"
+        | "run_once" => {
             reject_args(node)?;
             let child = require_single_child(node)?;
             let child_call = expand_node(child, path)?;
             Ok(quote!(.#node_kind(|__b| __b #child_call)))
         }
-        "repeat" | "retry" | "cooldown" | "timeout" | "limiter" | "throttle" | "guard"
-        | "probability" | "while_do" | "on_change" | "expr_guard" | "expr_while_do" | "scoped"
-        | "contract" | "identified" => {
+        "repeat"
+        | "retry"
+        | "cooldown"
+        | "timeout"
+        | "limiter"
+        | "throttle"
+        | "guard"
+        | "probability"
+        | "while_do"
+        | "on_change"
+        | "expr_guard"
+        | "expr_while_do"
+        | "on_condition_change"
+        | "on_event"
+        | "on_broadcast_event"
+        | "delay"
+        | "retry_backoff"
+        | "scoped"
+        | "contract"
+        | "identified" => {
             let args = require_args(node)?;
             let child = require_single_child(node)?;
             let child_call = expand_node(child, path)?;

@@ -88,6 +88,20 @@ pub enum Kind {
     WaitForKeyChange,
     /// Aborts the child when a watched blackboard key changes.
     OnChange,
+    /// Aborts the child when a watched predicate value changes.
+    OnConditionChange,
+    /// Aborts the child when an event queue receives an event.
+    OnEvent,
+    /// Aborts the child when a broadcast event channel receives an event.
+    OnBroadcastEvent,
+    /// Delays the first tick of the child.
+    Delay,
+    /// Retries failures with exponential virtual-time backoff.
+    RetryBackoff,
+    /// Runs the child once and caches its terminal status.
+    RunOnce,
+    /// Default-parallel point of entry.
+    SimpleParallel,
     /// Closure action.
     Action,
     /// Fallible closure action.
@@ -169,6 +183,13 @@ impl Kind {
             Self::WaitForBroadcastEvent => "wait_for_broadcast_event",
             Self::WaitForKeyChange => "wait_for_key_change",
             Self::OnChange => "on_change",
+            Self::OnConditionChange => "on_condition_change",
+            Self::OnEvent => "on_event",
+            Self::OnBroadcastEvent => "on_broadcast_event",
+            Self::Delay => "delay",
+            Self::RetryBackoff => "retry_backoff",
+            Self::RunOnce => "run_once",
+            Self::SimpleParallel => "simple_parallel",
             Self::Action => "action",
             Self::TryAction => "try_action",
             Self::AsyncAction => "async_action",
@@ -234,6 +255,13 @@ impl Kind {
             "wait_for_broadcast_event" => Self::WaitForBroadcastEvent,
             "wait_for_key_change" => Self::WaitForKeyChange,
             "on_change" => Self::OnChange,
+            "on_condition_change" => Self::OnConditionChange,
+            "on_event" => Self::OnEvent,
+            "on_broadcast_event" => Self::OnBroadcastEvent,
+            "delay" => Self::Delay,
+            "retry_backoff" => Self::RetryBackoff,
+            "run_once" => Self::RunOnce,
+            "simple_parallel" => Self::SimpleParallel,
             "action" => Self::Action,
             "try_action" => Self::TryAction,
             "async_action" => Self::AsyncAction,

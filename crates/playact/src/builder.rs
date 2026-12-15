@@ -16,14 +16,15 @@ use crate::blackboard::Key;
 use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::{
     IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
-    ReactiveSequence, Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector,
-    WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
+    ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold, UtilityChild,
+    UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::context::Context;
 use crate::contract::{KeySpec, SubtreeContract};
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, OnChange, Probability, Repeat,
-    Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, Delay, Guard, Inverter, Limiter, OnBroadcastEvent,
+    OnChange, OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce,
+    Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
@@ -687,6 +688,15 @@ where
         self.push_node(Box::new(WeightedRandomSelector::new(children, seed)))
     }
 
+    /// Appends a simple parallel composite (main child + optional background).
+    pub fn simple_parallel(
+        self,
+        main: BoxedNode<W>,
+        background: Option<BoxedNode<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(SimpleParallel::new(main, background)))
+    }
+
     /// Opens a random sequence node with memory.
     pub fn random_sequence<S2>(
         self,
@@ -1008,6 +1018,80 @@ where
         f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
     ) -> BehaviorTreeBuilder<W, S::Next> {
         self.decorator(f, move |child| Box::new(Throttle::new(window, max, child)))
+    }
+
+    /// Aborts the running child when a predicate value changes; see
+    /// [`OnConditionChange`].
+    pub fn on_condition_change<F>(
+        self,
+        predicate: F,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
+    {
+        self.decorator(f, move |child| {
+            Box::new(OnConditionChange::new(predicate, child))
+        })
+    }
+
+    /// Aborts the running child when an event queue receives an event.
+    pub fn on_event<T>(
+        self,
+        key: EventKey<T>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.decorator(f, move |child| Box::new(OnEvent::new(key, child)))
+    }
+
+    /// Aborts the running child when a broadcast event arrives.
+    pub fn on_broadcast_event<T>(
+        self,
+        key: BroadcastEventKey<T>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.decorator(f, move |child| Box::new(OnBroadcastEvent::new(key, child)))
+    }
+
+    /// Delays the first tick of the child by a virtual-time duration.
+    pub fn delay(
+        self,
+        duration: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| Box::new(Delay::new(duration, child)))
+    }
+
+    /// Retries failed children with exponential virtual-time backoff.
+    pub fn retry_backoff(
+        self,
+        max_attempts: core::num::NonZeroUsize,
+        initial_delay: Duration,
+        max_delay: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(RetryBackoff::new(
+                max_attempts,
+                initial_delay,
+                max_delay,
+                child,
+            ))
+        })
+    }
+
+    /// Runs the child once and caches its terminal status until reset.
+    pub fn run_once(
+        self,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, |child| Box::new(RunOnce::new(child)))
     }
 
     /// Aborts the running child when `key` changes; see [`OnChange`].

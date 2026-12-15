@@ -197,16 +197,17 @@ pub use command::CommandBuffer;
 pub use compare::{Compare, CompareKeys, CompareOp};
 pub use composite::{
     IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
-    ReactiveSequence, Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector,
-    WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
+    ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold, UtilityChild,
+    UtilityCurve, UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 #[cfg(feature = "config")]
 pub use config::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
 pub use context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK,
-    OnChange, Probability, Repeat, Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, Delay, Guard, Inverter, Limiter,
+    MAX_REPEAT_STEPS_PER_TICK, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Probability,
+    Repeat, Retry, RetryBackoff, RunOnce, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 pub use diff::{DiffEntry, DiffHistory, DiffNode, MovedNode, RenamedNode, TreeDiff};
 pub use error::BuildError;
@@ -297,18 +298,19 @@ pub mod prelude {
         AbortReason, Action, AlwaysFail, AlwaysRunning, AlwaysSucceed, BehaviorTree,
         BehaviorTreeBuilder, Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError,
         CommandBuffer, Compare, CompareKeys, CompareOp, CompiledExpr, Condition, Context, Cooldown,
-        DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EmitEvent, EventKey, EventQueue,
-        EventSubscription, ExprConvert, ExprError, ExprKeySpec, ExprSetValue, ExprType, ExprValue,
-        Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter, Log,
-        LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer,
+        DEFAULT_STEP_BUDGET, Delay, DiffEntry, DiffHistory, DiffNode, EmitEvent, EventKey,
+        EventQueue, EventSubscription, ExprConvert, ExprError, ExprKeySpec, ExprSetValue, ExprType,
+        ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
+        Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer,
         NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath,
-        Noop, OnChange, Parallel, Probability, PublishBroadcastEvent, Race, RandomSelector,
-        RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
-        RestoreError, Retry, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree,
-        Selector, Sequence, SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot,
-        Succeed, Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout,
-        TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure,
-        UntilSuccess, UtilityChild, UtilitySelector, Wait, WaitForBroadcastEvent, WaitForEvent,
+        Noop, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Parallel, Probability,
+        PublishBroadcastEvent, Race, RandomSelector, RandomSequence, ReactiveSelector,
+        ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry, RetryBackoff,
+        RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
+        SetValue, SimpleParallel, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed,
+        Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent,
+        Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure, UntilSuccess,
+        UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForBroadcastEvent, WaitForEvent,
         WaitForKeyChange, WaitUntil, WakeHint, WeightedChild, WeightedRandomSelector,
         WeightedRandomSequence, While, compile,
     };

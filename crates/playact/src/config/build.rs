@@ -8,13 +8,14 @@ use std::rc::Rc;
 
 use crate::composite::{
     IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
-    ReactiveSequence, Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector, WeightedRandomSequence,
+    ReactiveSequence, Selector, Sequence, SimpleParallel, Threshold, UtilityChild, UtilitySelector,
+    WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::contract::SubtreeContract;
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, Probability, Repeat, Retry,
-    Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, Delay, Guard, Inverter, Limiter, OnBroadcastEvent,
+    OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce, Throttle,
+    Timeout, UntilFailure, UntilSuccess, While,
 };
 use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
@@ -319,6 +320,21 @@ fn build_node<W: 'static>(
             let node = WeightedRandomSelector::new(weighted, *seed);
             Ok(Box::new(with_name(node, name)))
         }
+        SpecNode::SimpleParallel {
+            name,
+            main,
+            background,
+        } => {
+            let main = build_node(main, ctx, &format!("{path}.main"))?;
+            let background = match background {
+                Some(background) => {
+                    Some(build_node(background, ctx, &format!("{path}.background"))?)
+                }
+                None => None,
+            };
+            let node = SimpleParallel::new(main, background);
+            Ok(Box::new(with_name(node, name)))
+        }
         SpecNode::Parallel {
             name,
             success,
@@ -383,7 +399,14 @@ fn build_node<W: 'static>(
                     ctx,
                     &format!("{path}.branches[{index}].child"),
                 )?;
-                children.push(UtilityChild::new(score, child));
+                let mut utility = UtilityChild::new(score, child);
+                if let Some(curve) = branch.curve {
+                    utility = utility.with_curve(curve);
+                }
+                if branch.weight != 1.0 {
+                    utility = utility.with_weight(branch.weight);
+                }
+                children.push(utility);
             }
             let node = UtilitySelector::new(children).with_hysteresis(*hysteresis);
             Ok(Box::new(with_name(node, name)))
@@ -575,6 +598,59 @@ fn build_node<W: 'static>(
             ctx.registry
                 .build_watch(key, name.as_deref(), child)
                 .map_err(|error| error.at(path))
+        }
+        SpecNode::OnConditionChange {
+            name,
+            condition,
+            params,
+            child,
+        } => {
+            let predicate = ctx
+                .registry
+                .build_predicate(condition, params)
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = OnConditionChange::new(predicate, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::OnEvent { name, event, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_on_event(event, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
+        SpecNode::OnBroadcastEvent { name, event, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_on_broadcast_event(event, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
+        SpecNode::Delay {
+            name,
+            duration_ms,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = Delay::new(Duration::from_millis(*duration_ms), child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::RetryBackoff {
+            name,
+            max_attempts,
+            initial_delay_ms,
+            max_delay_ms,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let initial = Duration::from_millis(*initial_delay_ms);
+            let max = max_delay_ms.map_or(initial, Duration::from_millis);
+            let node = RetryBackoff::new(*max_attempts, initial, max, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::RunOnce { name, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = RunOnce::new(child);
+            Ok(Box::new(with_name(node, name)))
         }
         SpecNode::SetValue { name, key, value } => ctx
             .registry
@@ -999,10 +1075,15 @@ impl_named_node!(
     Race,
     MemParallel,
     UtilitySelector,
+    SimpleParallel,
     IfThenElse,
     Inverter,
     AlwaysSucceed,
     AlwaysFail,
+    OnConditionChange,
+    Delay,
+    RetryBackoff,
+    RunOnce,
     Repeat,
     Retry,
     UntilSuccess,
@@ -1022,3 +1103,15 @@ impl_named_node!(
     AlwaysRunning,
     Noop,
 );
+
+impl<W, T: Send + Sync + 'static> NamedNode for OnEvent<W, T> {
+    fn rename(self, name: String) -> Self {
+        self.with_name(name)
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> NamedNode for OnBroadcastEvent<W, T> {
+    fn rename(self, name: String) -> Self {
+        self.with_name(name)
+    }
+}
