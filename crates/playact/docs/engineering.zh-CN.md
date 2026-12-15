@@ -42,6 +42,14 @@
 移除粗粒度锁需要上下文级别的黑板句柄 API（用 guard 替代 `&mut Blackboard`），
 计划作为后续 minor 版本的破坏性变更处理。
 
+## 引擎 / ECS 集成评估
+
+引擎本身已经适合 ECS 集成：树是泛型于 `W` 的普通值，`tick` 是同步的，
+`CommandBuffer` 把决策与世界修改分离，`TickSchedule`/`TickScheduler` 提供 LOD
+与错峰更新，`ParallelRunner` 可并行 tick 相互独立的 `(tree, world)`。完整的
+Bevy/Godot/Unity 插件 crate 会把发布节奏绑定到引擎版本并固化某一种存储约定；
+建议保留通用集成接缝，在确定具体引擎目标后再补充薄的专用集成 crate。
+
 ## 异步与唤醒驱动
 
 `BehaviorTree::wake_hint()` 报告上一次 tick 是需要立即轮询、绝对时间 deadline，
