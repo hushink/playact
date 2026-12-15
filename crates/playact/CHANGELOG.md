@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *(ci)* restore cli dependency version and retry transient hot-reload parses
+- *(hot-reload)* retry transient parse failures while a file is being rewritten, covering slow writer scheduling
 
 ### Other
 

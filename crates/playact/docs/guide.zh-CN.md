@@ -11,21 +11,21 @@
 
 ```toml
 [dependencies]
-playact = "0.4"
+playact = "0.5"
 ```
 
 按需启用集成：
 
 ```toml
 [dependencies]
-playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.5", features = ["config", "hot-reload", "macros"] }
 ```
 
 默认构建使用 `std`，零第三方依赖。需要 `no_std + alloc` 核心时关闭默认 feature：
 
 ```toml
 [dependencies]
-playact = { version = "0.4", default-features = false }
+playact = { version = "0.5", default-features = false }
 ```
 
 最低 Rust 版本为 **1.95**（edition 2024）。完整 feature 列表及其控制的模块见

@@ -41,7 +41,7 @@
 //! With the default `std` feature disabled, the core engine builds on `alloc`:
 //!
 //! ```toml
-//! playact = { version = "0.4", default-features = false }
+//! playact = { version = "0.5", default-features = false }
 //! ```
 //!
 //! Trees, builders, blackboards, composites/decorators/leaves, command buffers,

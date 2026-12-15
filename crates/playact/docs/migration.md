@@ -1,9 +1,9 @@
-# Migration guide: shared blackboard and 0.4+ changes
+# Migration guide: shared blackboard and 0.5+ changes
 
 [简体中文](migration.zh-CN.md)
 
-This guide covers breaking changes introduced on the way to `playact` 0.4 and
-the current development line, with before/after examples. For the complete
+This guide covers breaking changes introduced in `playact` 0.5 and the current
+development line, with before/after examples. For the complete
 change list see the root [CHANGELOG](../../../CHANGELOG.md); for node and API
 details see the [API guide](api.md) and the [configuration reference](config.md).
 
@@ -159,7 +159,7 @@ let id = board.on_change_key(&HP, move |_change| {
    `BehaviorTree::tick_with_shared_blackboard` / `abort_with_shared_blackboard`
    or keep calling `SharedBlackboard::tick` / `abort`.
 
-## 2. 0.4+ behavior and API additions to review
+## 2. 0.5+ behavior and API additions to review
 
 These are additive or behavior clarifications worth checking during an upgrade:
 

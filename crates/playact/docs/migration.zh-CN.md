@@ -1,8 +1,8 @@
-# 迁移指南：共享黑板与 0.4+ 变更
+# 迁移指南：共享黑板与 0.5+ 变更
 
 [English](migration.md)
 
-本文说明迁移到 `playact` 0.4 以及当前开发线时需要处理的破坏性变更，并给出改造前后
+本文说明迁移到 `playact` 0.5 以及当前开发线时需要处理的破坏性变更，并给出改造前后
 示例。完整变更列表见根目录 [CHANGELOG](../../../CHANGELOG.md)；节点与 API 细节见
 [API 指南](api.zh-CN.md) 与[配置参考](config.zh-CN.md)。
 
@@ -151,7 +151,7 @@ let id = board.on_change_key(&HP, move |_change| {
    `BehaviorTree::tick_with_shared_blackboard` / `abort_with_shared_blackboard`，
    或继续调用 `SharedBlackboard::tick` / `abort`。
 
-## 2. 0.4+ 需要留意的行为与 API 新增
+## 2. 0.5+ 需要留意的行为与 API 新增
 
 以下变更是增量或行为澄清，但升级时值得检查：
 
