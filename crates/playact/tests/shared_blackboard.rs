@@ -296,6 +296,54 @@ fn on_change_and_abort_use_shared_context_access() {
 }
 
 #[test]
+fn services_and_nested_trees_use_shared_context() {
+    static SERVICE_KEY: Key<u32> = Key::new("test.shared.service");
+    static NESTED_KEY: Key<u32> = Key::new("test.shared.nested");
+
+    let shared = SharedBlackboard::new();
+    let mut tree = BehaviorTree::<()>::new(Box::new(Action::new("check", |ctx| {
+        if ctx.with_blackboard(|board| board.get(&SERVICE_KEY).copied()) == Some(3) {
+            Status::Success
+        } else {
+            Status::Failure
+        }
+    })));
+    tree.add_service(Box::new(SetValue::new("service", &SERVICE_KEY, 3_u32)));
+
+    let nested = BehaviorTree::<()>::new(Box::new(SetValue::new("nested", &NESTED_KEY, 9_u32)));
+    let mut outer = BehaviorTree::<()>::new(Box::new(nested));
+
+    let mut world = ();
+    assert_eq!(
+        shared.tick(&mut tree, &mut world, Time::ZERO),
+        Status::Success,
+        "service context must inherit shared board access"
+    );
+    assert_eq!(
+        shared.tick(&mut outer, &mut world, Time::ZERO),
+        Status::Success
+    );
+    assert_eq!(
+        shared.with(|board| board.get(&NESTED_KEY).copied()),
+        Some(9),
+        "nested tree nodes must inherit shared board access"
+    );
+}
+
+#[test]
+fn poisoned_shared_lock_is_recovered() {
+    static VALUE: Key<u32> = Key::new("test.shared.poison");
+
+    let shared = SharedBlackboard::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shared.with_mut(|_| panic!("poison the shared board"));
+    }));
+    assert!(result.is_err());
+    shared.with_mut(|board| board.set(&VALUE, 1_u32));
+    assert_eq!(shared.with(|board| board.get(&VALUE).copied()), Some(1));
+}
+
+#[test]
 fn broadcast_events_and_subtree_slots_work_in_shared_mode() {
     static BUS: BroadcastEventKey<u32> = BroadcastEventKey::new("test.shared.bus");
     static PHASE: Key<u32> = Key::new("test.shared.phase");
