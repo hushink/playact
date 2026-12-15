@@ -78,6 +78,12 @@ release branches.
     enforcement (`CompiledScript::execute_with_budget`), plus parser property
     tests. Snapshot comparison helpers `TreeSnapshot::diff` /
     `NodeIdSnapshot::diff` return `TreeSnapshotDiff` / `NodeIdSnapshotDiff`.
+  - Batch 7 runtime/tooling: `AsyncParallel::try_new` thresholds and
+    `async_parallel_with_thresholds`, `AsyncRace`, `AsyncTimeout`,
+    `OnAnyBroadcastEvent`, filtered blackboard listeners
+    (`Blackboard::on_change_where` / `on_change_key`), `#[derive(BlackboardState)]`
+    typed blackboard keys with `write_to` / `read_from`, and `bt!` unknown-node
+    typo suggestions with richer child-count diagnostics.
 - **Dynamicity, state, and replay**
   - `SubtreeSlot` caches inactive subtrees and snapshots its active key, state,
     and child state (built-in key codec plus `with_key_codec`).

@@ -17,7 +17,7 @@ use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::Switch;
 use crate::context::Context;
 use crate::contract::KeySpec;
-use crate::decorator::{OnBroadcastEvent, OnChange, OnEvent};
+use crate::decorator::{OnAnyBroadcastEvent, OnBroadcastEvent, OnChange, OnEvent};
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
 use crate::expr::{
@@ -188,6 +188,12 @@ trait BroadcastEventRegistration<W>: Send + Sync {
         value: &Value,
     ) -> Result<BoxedNode<W>, ConfigBuildError>;
     fn build_on_broadcast_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W>;
+    fn build_on_any_broadcast_event(
+        &self,
+        name: Option<&str>,
+        child: BoxedNode<W>,
+        others: &[&dyn BroadcastEventRegistration<W>],
+    ) -> Option<BoxedNode<W>>;
     fn build_wait_any(
         &self,
         name: Option<&str>,
@@ -241,6 +247,28 @@ where
             None => node,
         };
         Box::new(node)
+    }
+
+    fn build_on_any_broadcast_event(
+        &self,
+        name: Option<&str>,
+        child: BoxedNode<W>,
+        others: &[&dyn BroadcastEventRegistration<W>],
+    ) -> Option<BoxedNode<W>> {
+        let mut keys = Vec::with_capacity(others.len() + 1);
+        keys.push(self.key);
+        for other in others {
+            let other = other
+                .as_any()
+                .downcast_ref::<BroadcastEventRegistrationImpl<W, T>>()?;
+            keys.push(other.key);
+        }
+        let node = OnAnyBroadcastEvent::<W, T>::new(keys, child);
+        let node = match name {
+            Some(name) => node.with_name(name),
+            None => node,
+        };
+        Some(Box::new(node))
     }
 
     fn build_wait_any(
@@ -1342,6 +1370,14 @@ impl<W: 'static> NodeRegistry<W> {
                 &[NodeCategory::BroadcastEventKey],
             );
         }
+        if let Some(variant) = variant_mut(&mut schema, "on_any_broadcast_event") {
+            injection.items(
+                variant,
+                "events",
+                &broadcast_event_keys,
+                &[NodeCategory::BroadcastEventKey],
+            );
+        }
         injection.variant(
             &mut schema,
             "publish_broadcast_event",
@@ -2016,6 +2052,44 @@ impl<W: 'static> NodeRegistry<W> {
                 },
             )),
         }
+    }
+
+    pub(crate) fn build_on_any_broadcast_event(
+        &self,
+        keys: &[String],
+        name: Option<&str>,
+        child: BoxedNode<W>,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        if keys.is_empty() {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                message: String::from("on_any_broadcast_event requires at least one event"),
+            }));
+        }
+        let mut registrations: Vec<&Arc<dyn BroadcastEventRegistration<W>>> =
+            Vec::with_capacity(keys.len());
+        for key in keys {
+            let resolved = self.resolve_key_name(key);
+            let registration = self.broadcast_event_keys.get(&resolved).ok_or_else(|| {
+                ConfigBuildError::new(ConfigBuildErrorKind::UnknownBroadcastEventKey {
+                    key: key.clone(),
+                })
+            })?;
+            registrations.push(registration);
+        }
+        let first = Arc::clone(registrations[0]);
+        let others: Vec<&dyn BroadcastEventRegistration<W>> = registrations[1..]
+            .iter()
+            .map(|registration| registration.as_ref() as &dyn BroadcastEventRegistration<W>)
+            .collect();
+        first
+            .build_on_any_broadcast_event(name, child, &others)
+            .ok_or_else(|| {
+                ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                    message: String::from(
+                        "on_any_broadcast_event event keys must have the same value type",
+                    ),
+                })
+            })
     }
 
     pub(crate) fn build_wait_for_change(

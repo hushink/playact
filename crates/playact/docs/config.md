@@ -328,7 +328,9 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `simple_parallel` | `main` | `name`, `background` (`null`) | main child drives status; optional background child runs while main is `Running` |
 | `async_sequence` | - | `name`, `tasks` (`[]`) | runs registered async task starters in order |
 | `async_fallback` | - | `name`, `tasks` (`[]`) | tries registered async task starters until one succeeds |
-| `async_parallel` | - | `name`, `tasks` (`[]`) | runs registered async task starters concurrently; all must succeed |
+| `async_parallel` | - | `name`, `success` (`all`), `failure` (`any`), `tasks` (`[]`) | runs registered async task starters with accumulating thresholds |
+| `async_race` | - | `name`, `tasks` (`[]`) | first terminal task wins; remaining tasks are cancelled |
+| `async_timeout` | `duration_ms`, `task` | `name` | runs one registered task with a virtual-time timeout |
 
 Thresholds:
 
@@ -391,6 +393,7 @@ Compact examples:
 | `on_condition_change` | `condition`, `child` | `name`, `params` (`null`) | aborts a running child when a registered predicate's value changes |
 | `on_event` | `event`, `child` | `name` | aborts a running child when a registered event queue has an event |
 | `on_broadcast_event` | `event`, `child` | `name` | aborts a running child when a broadcast event arrives |
+| `on_any_broadcast_event` | `events`, `child` | `name` | aborts a running child when any listed broadcast event arrives |
 | `delay` | `duration_ms`, `child` | `name` | waits virtual time before the first child tick of an activation |
 | `retry_backoff` | `max_attempts`, `initial_delay_ms`, `child` | `name`, `max_delay_ms` (`initial_delay_ms`) | retries failures with exponential virtual-time backoff |
 | `run_once` | `child` | `name` | runs the child once and caches its terminal status until reset |
@@ -518,7 +521,7 @@ and fail if the budget is exhausted.
 | `condition` | `registry.condition::<P>(name, factory)`; also a predicate |
 | `try_action` | `registry.try_action::<P, E>(name, factory)` |
 | `async_action` | `registry.async_action::<P>(name, factory)` |
-| `async_sequence` / `async_fallback` / `async_parallel` step `task` | `registry.async_task::<P>(name, factory)` |
+| async composite step `task` | `registry.async_task::<P>(name, factory)` |
 | predicates in `guard` / `while` / `if_then_else` / `wait_until` | `registry.condition` or `registry.predicate::<P>` |
 | `utility_selector` branch `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
@@ -527,7 +530,7 @@ and fail if the budget is exhausted.
 | `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
 | `emit_command` | `registry.command_key::<C>(key)` (requires `Clone + Deserialize`) |
 | `wait_for_broadcast_event` / `wait_for_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)` (requires `Clone + Deserialize`; all queues in `wait_for_any_broadcast_event` must share `T`) |
-| `publish_broadcast_event` / `on_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `publish_broadcast_event` / `on_broadcast_event` / `on_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
 | `compare` | `registry.compare_key::<T>(key)` |
 | `compare_keys` | both keys registered with `registry.compare_key::<T>(key)` |
 | `on_change` / `wait_for_key_change` | `registry.watch_key::<T>(key)` |
@@ -542,8 +545,9 @@ and fail if the budget is exhausted.
 
 Key aliases are resolved at build time anywhere a key name is accepted (`switch`,
 `set_value`, `compare`, `wait_for_event`, `wait_for_any_event`, `emit_command`,
-`wait_for_any_broadcast_event`, broadcast/scheduled events, `scoped`, `contract`,
-and expression identifiers). An alias cannot shadow another key or alias name.
+`wait_for_any_broadcast_event`, `on_any_broadcast_event`, broadcast/scheduled
+events, `scoped`, `contract`, and expression identifiers). An alias cannot
+shadow another key or alias name.
 
 Factories receive typed params once per node and return that node's independent
 tick/condition/score closure. `condition` names are also predicates; use

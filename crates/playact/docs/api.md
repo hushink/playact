@@ -460,6 +460,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 | `EntryAction` | runs an action before the child's first tick in each activation; `Running` retries, `Failure` skips the child | lazy setup, one-time initialization |
 | `ExitAction` | runs an action when the child terminates or is aborted (its status is ignored) | cleanup, release locks/aim state |
 | `StatusMap` | remaps child Success/Failure/Running to configured statuses; a Running child mapped to terminal is aborted first | adapt status conventions, treat Running as Success/Failure |
+| `OnAnyBroadcastEvent(keys)` | aborts a running child when any of several broadcast channels receives an event | interrupt on multiple signals |
 
 `CooldownTrigger` is `Success` (default), `Failure`, or `Any`; builder helpers
 `cooldown_on_failure`, `cooldown_on_any`, and `cooldown_with_trigger` select the
@@ -623,10 +624,13 @@ it on abort/reset/drop. `tick` never blocks.
 | `AsyncTaskStarter::new(start)` | task starter used by async composites |
 | `AsyncSequence` | runs task starters in order; a failure stops the sequence |
 | `AsyncFallback` | tries task starters until one succeeds |
-| `AsyncParallel` | starts all starters, succeeds when all succeed, cancels the rest on first failure |
+| `AsyncParallel` | starts all starters, resolves by `success`/`failure` thresholds (default all/any); `try_new` validates thresholds |
+| `AsyncRace` | starts all starters, returns the first terminal result, cancels the rest |
+| `AsyncTimeout` | runs one starter with a virtual-time timeout; timeout cancels the task and returns Failure |
 
-Builder helpers `.async_sequence`, `.async_fallback`, and `.async_parallel` take
-`Vec<AsyncTaskStarter<W>>`. Each task is created on demand, polled once per
+Builder helpers `.async_sequence`, `.async_fallback`, `.async_parallel`,
+`.async_parallel_with_thresholds`, `.async_race`, and `.async_timeout` take
+`AsyncTaskStarter<W>` values. Each task is created on demand, polled once per
 tick, cancelled on abort/reset, and participates in snapshots when its
 `AsyncTask::save_state` / `load_state` are implemented.
 
@@ -1410,7 +1414,9 @@ changing the synchronous `Node::tick` contract.
 ### Blackboard observers and broadcast events
 
 - `Blackboard::on_change` registers a mutation listener returning a
-  `BlackboardListenerId`; `remove_listener` detaches it. `revision()` and
+  `BlackboardListenerId`; `remove_listener` detaches it. `on_change_where`
+  filters by a `BlackboardChange` predicate and `on_change_key` filters by
+  typed key (matching name and type; `Cleared` still matches). `revision()` and
   `key_version(&key)` support cheap change detection. `entries()` and
   `register_debug::<T>()` expose inspector-friendly snapshots.
 - `BroadcastEventKey` is a multi-subscriber event channel: `publish` appends an
@@ -1471,9 +1477,12 @@ changing the synchronous `Node::tick` contract.
   `.identified`, `.compare`, `.compare_keys`, `.expr_*`, `.emit_event`,
   `.emit_command`, `.wait_for_any_event`, `.after`, `.entry_action`,
   `.exit_action`, `.status_map`, `.delay`, `.retry_backoff`, `.run_once`,
-  `.async_sequence`, `.async_fallback`, `.async_parallel`, and `*_with_state`;
-  `bt!` covers all built-in nodes; `#[derive(BtNode)]` rejects structs lacking
-  inherent node methods at compile time.
+  `.async_sequence`, `.async_fallback`, `.async_parallel`,
+  `.async_parallel_with_thresholds`, `.async_race`, `.async_timeout`,
+  `.on_any_broadcast_event`, and `*_with_state`; `bt!` covers all built-in
+  nodes; `#[derive(BtNode)]` rejects structs lacking inherent node methods at
+  compile time; `#[derive(BlackboardState)]` generates typed keys plus
+  `write_to` / `read_from` for named-field structs.
 - CLI adds `playact run` (headless virtual-clock execution) and
   `playact replay` (trace comparison).
 
@@ -1487,10 +1496,10 @@ changing the synchronous `Node::tick` contract.
 | `builder` | `BehaviorTreeBuilder`, `BranchBuilder` |
 | `composite` | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector`, `UtilityCurve`, `Parallel`, `MemParallel`, `Race`, `After`, `SimpleParallel`, `IfThenElse`, `Switch`, `Threshold` |
 | `compare` / `expr` | `Compare`, `CompareKeys`, `CompareOp`, `CompiledExpr`, `CompiledScript`, `ExprSetValue`, `ExprScript`, `ExprValue`, `ExprType` |
-| `decorator` | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `Probability`, `While`, `Guard`, `Cooldown`, `CooldownTrigger`, `EntryAction`, `ExitAction`, `StatusMap`, `Timeout`, `Limiter`, `Throttle`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `Delay`, `RunOnce` |
+| `decorator` | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `Probability`, `While`, `Guard`, `Cooldown`, `CooldownTrigger`, `EntryAction`, `ExitAction`, `StatusMap`, `Timeout`, `Limiter`, `Throttle`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `OnAnyBroadcastEvent`, `Delay`, `RunOnce` |
 | `leaf` | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`, `WaitForAnyBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `EmitCommand`, `EmitCommandWith`, `PublishBroadcastEvent`, `TryAction`, `SetValue`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
 | `event` / `command` | `EventKey`, `BroadcastEventKey`, `EventSubscription`, `EventQueue`, `CommandBuffer` |
-| `async_action` / `shared` | `AsyncAction`, `AsyncSequence`, `AsyncFallback`, `AsyncParallel`, `AsyncTaskStarter`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard`, `SharedReadGuard`, `SharedWriteGuard` |
+| `async_action` / `shared` | `AsyncAction`, `AsyncSequence`, `AsyncFallback`, `AsyncParallel`, `AsyncRace`, `AsyncTimeout`, `AsyncTaskStarter`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard`, `SharedReadGuard`, `SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`, `TickScheduler`, `ParallelRunner`, `WakeSignal`, `WakeDriver`, `WakeHint`, `derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `TreeSnapshotDiff`, `NodeIdSnapshot`, `NodeIdSnapshotDiff`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |

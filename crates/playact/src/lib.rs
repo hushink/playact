@@ -191,8 +191,8 @@ pub mod wake;
 pub use async_action::TokioTask;
 #[cfg(feature = "std")]
 pub use async_action::{
-    AsyncAction, AsyncFallback, AsyncParallel, AsyncSequence, AsyncTask, AsyncTaskStarter,
-    CancellationToken, ThreadTask,
+    AsyncAction, AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncTask,
+    AsyncTaskStarter, AsyncTimeout, CancellationToken, ThreadTask,
 };
 pub use blackboard::{Blackboard, Key};
 pub use builder::{BehaviorTreeBuilder, BranchBuilder};
@@ -210,9 +210,9 @@ pub use context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, CooldownTrigger, Delay, EntryAction, ExitAction, Guard,
-    Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK, OnBroadcastEvent, OnChange, OnConditionChange,
-    OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce, StatusMap, Throttle, Timeout,
-    UntilFailure, UntilSuccess, While,
+    Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange,
+    OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce, StatusMap,
+    Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 pub use diff::{DiffEntry, DiffHistory, DiffNode, MovedNode, RenamedNode, TreeDiff};
 pub use error::BuildError;
@@ -276,7 +276,7 @@ pub use wake::{WakeDriver, WakeOutcome, WakeSignal};
 pub use trace::TracingTracer;
 
 #[cfg(feature = "macros")]
-pub use playact_macros::{BtNode, bt};
+pub use playact_macros::{BlackboardState, BtNode, bt};
 
 /// Compile-fail regression test: a `#[derive(BtNode)]` struct without an
 /// inherent `tick` method must fail to compile rather than recurse at runtime.
@@ -310,22 +310,23 @@ pub mod prelude {
         ExprSetValue, ExprType, ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key,
         KeySpec, Kind, Limiter, Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode,
         MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotDiff,
-        NodeIdSnapshotError, NodePath, Noop, OnBroadcastEvent, OnChange, OnConditionChange,
-        OnEvent, Parallel, Probability, PublishBroadcastEvent, Race, RandomSelector,
-        RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
-        RestoreError, Retry, RetryBackoff, RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec,
-        ScopedSubtree, Selector, Sequence, SetValue, SimpleParallel, Status, StatusMap,
-        SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed, Switch, Threshold, Throttle,
-        TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff,
-        TreeSnapshot, TreeSnapshotDiff, TryAction, UntilFailure, UntilSuccess, UtilityChild,
-        UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent, WaitForAnyEvent,
-        WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil, WakeHint, WeightedChild,
-        WeightedRandomSelector, WeightedRandomSequence, While, compile, compile_script,
+        NodeIdSnapshotError, NodePath, Noop, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange,
+        OnConditionChange, OnEvent, Parallel, Probability, PublishBroadcastEvent, Race,
+        RandomSelector, RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport,
+        RenamedNode, Repeat, RestoreError, Retry, RetryBackoff, RunOnce, SNAPSHOT_VERSION,
+        SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence, SetValue, SimpleParallel,
+        Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed, Switch,
+        Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer,
+        TreeDescription, TreeDiff, TreeSnapshot, TreeSnapshotDiff, TryAction, UntilFailure,
+        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent,
+        WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+        WakeHint, WeightedChild, WeightedRandomSelector, WeightedRandomSequence, While, compile,
+        compile_script,
     };
     #[cfg(feature = "std")]
     pub use crate::{
-        AsyncAction, AsyncFallback, AsyncParallel, AsyncSequence, AsyncStatsHandle,
-        AsyncStatsTracer, AsyncTask, AsyncTaskStarter, CancellationToken, NodeStats,
+        AsyncAction, AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncStatsHandle,
+        AsyncStatsTracer, AsyncTask, AsyncTaskStarter, AsyncTimeout, CancellationToken, NodeStats,
         ParallelRunner, SharedBlackboard, SharedReadGuard, SharedWriteGuard, StatsTracer,
         ThreadTask, WakeDriver, WakeOutcome, WakeSignal, tick_many,
     };
@@ -335,7 +336,7 @@ pub mod prelude {
         CheckpointError,
     };
     #[cfg(feature = "macros")]
-    pub use crate::{BtNode, bt};
+    pub use crate::{BlackboardState, BtNode, bt};
     #[cfg(feature = "config")]
     pub use crate::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
     #[cfg(feature = "remote-config")]

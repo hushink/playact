@@ -741,6 +741,16 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
+    /// Aborts the child when any listed registered broadcast event arrives.
+    OnAnyBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key names.
+        events: Vec<String>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
     /// Delays the first tick of the child by virtual time.
     Delay {
         /// Display name.
@@ -852,9 +862,34 @@ pub enum SpecNode {
         /// Display name.
         #[serde(default)]
         name: Option<String>,
+        /// Success threshold; defaults to `all`.
+        #[serde(default = "default_success_threshold")]
+        success: ThresholdSpec,
+        /// Failure threshold; defaults to `any`.
+        #[serde(default = "default_failure_threshold")]
+        failure: ThresholdSpec,
         /// Registered task steps.
         #[serde(default)]
         tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Async race returning the first terminal task result.
+    AsyncRace {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Runs one registered async task with a virtual-time timeout.
+    AsyncTimeout {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Timeout duration in milliseconds.
+        duration_ms: u64,
+        /// Registered task step.
+        task: AsyncTaskStepSpec,
     },
     /// Writes a fixed value to a registered typed key.
     SetValue {
@@ -1145,7 +1180,9 @@ impl SpecNode {
             }
             Self::AsyncSequence { .. }
             | Self::AsyncFallback { .. }
-            | Self::AsyncParallel { .. } => Vec::new(),
+            | Self::AsyncParallel { .. }
+            | Self::AsyncRace { .. }
+            | Self::AsyncTimeout { .. } => Vec::new(),
             Self::UtilitySelector { branches, .. } => branches
                 .iter()
                 .enumerate()
@@ -1187,6 +1224,7 @@ impl SpecNode {
             | Self::OnConditionChange { child, .. }
             | Self::OnEvent { child, .. }
             | Self::OnBroadcastEvent { child, .. }
+            | Self::OnAnyBroadcastEvent { child, .. }
             | Self::Delay { child, .. }
             | Self::RetryBackoff { child, .. }
             | Self::RunOnce { child, .. }

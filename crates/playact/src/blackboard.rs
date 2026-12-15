@@ -90,6 +90,13 @@ macro_rules! key {
 
 type SlotKey = (&'static str, TypeId);
 type Listener = Box<dyn FnMut(&BlackboardChange) + Send + Sync>;
+type ListenerFilter = Box<dyn Fn(&BlackboardChange) -> bool + Send + Sync>;
+
+struct ListenerEntry {
+    id: BlackboardListenerId,
+    filter: Option<ListenerFilter>,
+    callback: Listener,
+}
 
 struct Slot {
     key: SlotKey,
@@ -163,7 +170,7 @@ pub enum BlackboardChange {
 #[derive(Default)]
 pub struct Blackboard {
     slots: Vec<Slot>,
-    listeners: Vec<(BlackboardListenerId, Listener)>,
+    listeners: Vec<ListenerEntry>,
     next_listener_id: u64,
     revision: u64,
     slot_versions: Vec<(SlotKey, u64)>,
@@ -213,9 +220,26 @@ impl Blackboard {
     }
 
     fn notify(&mut self, change: &BlackboardChange) {
-        for (_, listener) in &mut self.listeners {
-            listener(change);
+        for entry in &mut self.listeners {
+            if entry.filter.as_ref().is_none_or(|filter| filter(change)) {
+                (entry.callback)(change);
+            }
         }
+    }
+
+    fn add_listener(
+        &mut self,
+        filter: Option<ListenerFilter>,
+        callback: Listener,
+    ) -> BlackboardListenerId {
+        self.next_listener_id += 1;
+        let id = BlackboardListenerId(self.next_listener_id);
+        self.listeners.push(ListenerEntry {
+            id,
+            filter,
+            callback,
+        });
+        id
     }
 
     /// Registers a listener invoked after every mutation of this blackboard.
@@ -227,18 +251,56 @@ impl Blackboard {
         &mut self,
         listener: impl FnMut(&BlackboardChange) + Send + Sync + 'static,
     ) -> BlackboardListenerId {
-        self.next_listener_id += 1;
-        let id = BlackboardListenerId(self.next_listener_id);
-        self.listeners.push((id, Box::new(listener)));
-        id
+        self.add_listener(None, Box::new(listener))
     }
 
-    /// Removes a listener previously registered with [`Blackboard::on_change`].
+    /// Registers a listener invoked only when the mutation matches `filter`.
+    ///
+    /// The filter runs synchronously with the same metadata as the callback and
+    /// only matching mutations invoke the callback. `BlackboardChange::Cleared`
+    /// is delivered to predicates that accept it.
+    pub fn on_change_where(
+        &mut self,
+        filter: impl Fn(&BlackboardChange) -> bool + Send + Sync + 'static,
+        listener: impl FnMut(&BlackboardChange) + Send + Sync + 'static,
+    ) -> BlackboardListenerId {
+        self.add_listener(Some(Box::new(filter)), Box::new(listener))
+    }
+
+    /// Registers a listener invoked only for mutations of the typed `key`.
+    ///
+    /// `Set` and `Removed` events match only when both the key name and value
+    /// type match; `Cleared` is delivered because it affects the key as well.
+    pub fn on_change_key<T: Send + Sync + 'static>(
+        &mut self,
+        key: &Key<T>,
+        listener: impl FnMut(&BlackboardChange) + Send + Sync + 'static,
+    ) -> BlackboardListenerId {
+        let key_name = key.name;
+        let type_name = type_name::<T>();
+        self.on_change_where(
+            move |change| match change {
+                BlackboardChange::Set {
+                    key: changed_key,
+                    type_name: changed_type,
+                }
+                | BlackboardChange::Removed {
+                    key: changed_key,
+                    type_name: changed_type,
+                } => *changed_key == key_name && *changed_type == type_name,
+                BlackboardChange::Cleared => true,
+            },
+            listener,
+        )
+    }
+
+    /// Removes a listener previously registered with [`Blackboard::on_change`],
+    /// [`Blackboard::on_change_where`], or [`Blackboard::on_change_key`].
     ///
     /// Returns whether the listener existed.
     pub fn remove_listener(&mut self, id: BlackboardListenerId) -> bool {
         let before = self.listeners.len();
-        self.listeners.retain(|(candidate, _)| *candidate != id);
+        self.listeners.retain(|entry| entry.id != id);
         self.listeners.len() != before
     }
 

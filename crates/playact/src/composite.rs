@@ -2574,7 +2574,7 @@ where
 
 // ==================== Parallel ====================
 
-fn validate_parallel_thresholds(
+pub(crate) fn validate_parallel_thresholds(
     success: Threshold,
     failure: Threshold,
     children: usize,

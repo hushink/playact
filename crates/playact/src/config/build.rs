@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::async_action::{AsyncFallback, AsyncParallel, AsyncSequence, AsyncTaskStarter};
+use crate::async_action::{
+    AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncTaskStarter, AsyncTimeout,
+};
 use crate::composite::{
     After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
     ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Threshold,
@@ -15,8 +17,8 @@ use crate::composite::{
 use crate::contract::SubtreeContract;
 use crate::decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Delay, EntryAction, ExitAction, Guard, Inverter, Limiter,
-    OnBroadcastEvent, OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff,
-    RunOnce, StatusMap, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    OnAnyBroadcastEvent, OnBroadcastEvent, OnConditionChange, OnEvent, Probability, Repeat, Retry,
+    RetryBackoff, RunOnce, StatusMap, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
@@ -642,6 +644,16 @@ fn build_node<W: 'static>(
                 .build_on_broadcast_event(event, name.as_deref(), child)
                 .map_err(|error| error.at(path))
         }
+        SpecNode::OnAnyBroadcastEvent {
+            name,
+            events,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_on_any_broadcast_event(events, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
         SpecNode::Delay {
             name,
             duration_ms,
@@ -725,9 +737,34 @@ fn build_node<W: 'static>(
             let steps = build_async_tasks(tasks, ctx, path)?;
             Ok(Box::new(with_name(AsyncFallback::new(steps), name)))
         }
-        SpecNode::AsyncParallel { name, tasks } => {
+        SpecNode::AsyncParallel {
+            name,
+            success,
+            failure,
+            tasks,
+        } => {
             let steps = build_async_tasks(tasks, ctx, path)?;
-            Ok(Box::new(with_name(AsyncParallel::new(steps), name)))
+            let node = AsyncParallel::try_new(steps, (*success).into(), (*failure).into())
+                .map_err(|error| {
+                    ConfigBuildError::new(ConfigBuildErrorKind::InvalidThreshold(error)).at(path)
+                })?;
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::AsyncRace { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncRace::new(steps), name)))
+        }
+        SpecNode::AsyncTimeout {
+            name,
+            duration_ms,
+            task,
+        } => {
+            let step = ctx
+                .registry
+                .build_async_task(&task.task, &task.params)
+                .map_err(|error| error.at(format!("{path}.task")))?;
+            let node = AsyncTimeout::new(Duration::from_millis(*duration_ms), step);
+            Ok(Box::new(with_name(node, name)))
         }
         SpecNode::SetValue { name, key, value } => ctx
             .registry
@@ -1177,6 +1214,8 @@ impl_named_node!(
     AsyncSequence,
     AsyncFallback,
     AsyncParallel,
+    AsyncRace,
+    AsyncTimeout,
     IfThenElse,
     Inverter,
     AlwaysSucceed,
@@ -1215,6 +1254,12 @@ impl<W, T: Send + Sync + 'static> NamedNode for OnEvent<W, T> {
 }
 
 impl<W, T: Clone + Send + Sync + 'static> NamedNode for OnBroadcastEvent<W, T> {
+    fn rename(self, name: String) -> Self {
+        self.with_name(name)
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> NamedNode for OnAnyBroadcastEvent<W, T> {
     fn rename(self, name: String) -> Self {
         self.with_name(name)
     }

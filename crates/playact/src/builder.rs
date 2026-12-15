@@ -12,7 +12,8 @@ use core::time::Duration;
 
 #[cfg(feature = "std")]
 use crate::async_action::{
-    AsyncAction, AsyncFallback, AsyncParallel, AsyncSequence, AsyncTask, AsyncTaskStarter,
+    AsyncAction, AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncTask,
+    AsyncTaskStarter, AsyncTimeout,
 };
 use crate::blackboard::Key;
 use crate::command::CommandBuffer;
@@ -26,8 +27,9 @@ use crate::context::Context;
 use crate::contract::{KeySpec, SubtreeContract};
 use crate::decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, CooldownTrigger, Delay, EntryAction, ExitAction, Guard,
-    Inverter, Limiter, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Probability, Repeat,
-    Retry, RetryBackoff, RunOnce, StatusMap, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    Inverter, Limiter, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent,
+    Probability, Repeat, Retry, RetryBackoff, RunOnce, StatusMap, Throttle, Timeout, UntilFailure,
+    UntilSuccess, While,
 };
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
@@ -310,6 +312,38 @@ where
         steps: Vec<AsyncTaskStarter<W>>,
     ) -> BehaviorTreeBuilder<W, S::Next> {
         self.push_node(Box::new(AsyncParallel::new(steps)))
+    }
+
+    /// Appends an async parallel with custom success and failure thresholds.
+    #[cfg(feature = "std")]
+    pub fn async_parallel_with_thresholds(
+        self,
+        success: Threshold,
+        failure: Threshold,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        match AsyncParallel::try_new(steps, success, failure) {
+            Ok(node) => self.push_node(Box::new(node)),
+            Err(error) => self
+                .push_node(Box::new(Noop::<W>::new()))
+                .set_error(Some(error)),
+        }
+    }
+
+    /// Appends an async race of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_race(self, steps: Vec<AsyncTaskStarter<W>>) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncRace::new(steps)))
+    }
+
+    /// Appends an async timeout around one task starter.
+    #[cfg(feature = "std")]
+    pub fn async_timeout(
+        self,
+        duration: Duration,
+        step: AsyncTaskStarter<W>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncTimeout::new(duration, step)))
     }
 
     /// Appends a read-only condition.
@@ -1240,6 +1274,21 @@ where
         T: Clone + Send + Sync + 'static,
     {
         self.decorator(f, move |child| Box::new(OnBroadcastEvent::new(key, child)))
+    }
+
+    /// Aborts the running child when an event arrives on any of several
+    /// broadcast channels.
+    pub fn on_any_broadcast_event<T>(
+        self,
+        keys: Vec<BroadcastEventKey<T>>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.decorator(f, move |child| {
+            Box::new(OnAnyBroadcastEvent::new(keys, child))
+        })
     }
 
     /// Delays the first tick of the child by a virtual-time duration.

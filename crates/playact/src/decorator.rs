@@ -2227,6 +2227,121 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnBroadcastEvent<W, T> {
     }
 }
 
+/// Aborts a running child when any of several broadcast event channels receives
+/// an event.
+///
+/// Subscriptions start at each channel's current tail on activation and do not
+/// consume events for other subscribers.
+pub struct OnAnyBroadcastEvent<W, T: Clone + Send + Sync + 'static> {
+    name: String,
+    keys: Vec<BroadcastEventKey<T>>,
+    subscriptions: Option<Vec<EventSubscription<T>>>,
+    child: BoxedNode<W>,
+    child_running: bool,
+}
+
+impl<W, T: Clone + Send + Sync + 'static> OnAnyBroadcastEvent<W, T> {
+    /// Creates the decorator for a list of broadcast event keys and child.
+    #[must_use]
+    pub fn new(keys: Vec<BroadcastEventKey<T>>, child: BoxedNode<W>) -> Self {
+        Self {
+            name: String::from("OnAnyBroadcastEvent"),
+            keys,
+            subscriptions: None,
+            child,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The watched broadcast event keys.
+    #[must_use]
+    pub fn keys(&self) -> &[BroadcastEventKey<T>] {
+        &self.keys
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnAnyBroadcastEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.subscriptions.is_none() {
+            self.subscriptions = Some(self.keys.iter().map(|key| key.subscribe(ctx)).collect());
+        }
+        let interrupted = self.child_running
+            && self.subscriptions.as_mut().is_some_and(|subscriptions| {
+                subscriptions
+                    .iter_mut()
+                    .any(|subscription| subscription.next(ctx).is_some())
+            });
+        if interrupted {
+            ctx.abort_child(0, &mut self.child, AbortReason::Changed);
+            self.child_running = false;
+            self.subscriptions = None;
+            return Status::Failure;
+        }
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.child_running = false;
+            self.subscriptions = None;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.child_running = false;
+        self.subscriptions = None;
+    }
+
+    fn reset(&mut self) {
+        self.child_running = false;
+        self.subscriptions = None;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::OnAnyBroadcastEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let names: Vec<&str> = self.keys.iter().map(BroadcastEventKey::name).collect();
+        alloc::vec![(String::from("events"), names.join(","))]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&self.child_running))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(child_running) = state::decode::<bool>(bytes) else {
+            return false;
+        };
+        self.child_running = child_running;
+        self.subscriptions = None;
+        true
+    }
+}
+
 // ==================== Delay / RetryBackoff / RunOnce ====================
 
 /// Waits a duration of virtual time before ticking the child.

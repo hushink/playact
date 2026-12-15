@@ -100,6 +100,8 @@ pub enum Kind {
     OnEvent,
     /// Aborts the child when a broadcast event channel receives an event.
     OnBroadcastEvent,
+    /// Aborts the child when any of several broadcast event channels receives an event.
+    OnAnyBroadcastEvent,
     /// Delays the first tick of the child.
     Delay,
     /// Retries failures with exponential virtual-time backoff.
@@ -124,8 +126,12 @@ pub enum Kind {
     AsyncSequence,
     /// Runs async task starters until one succeeds.
     AsyncFallback,
-    /// Runs async task starters concurrently until all succeed or one fails.
+    /// Runs async task starters concurrently with configurable thresholds.
     AsyncParallel,
+    /// Runs async task starters concurrently and returns the first terminal result.
+    AsyncRace,
+    /// Runs one async task starter with a virtual-time timeout.
+    AsyncTimeout,
     /// Typed blackboard value comparison.
     Compare,
     /// Comparison between two typed blackboard keys.
@@ -213,6 +219,7 @@ impl Kind {
             Self::OnConditionChange => "on_condition_change",
             Self::OnEvent => "on_event",
             Self::OnBroadcastEvent => "on_broadcast_event",
+            Self::OnAnyBroadcastEvent => "on_any_broadcast_event",
             Self::Delay => "delay",
             Self::RetryBackoff => "retry_backoff",
             Self::RunOnce => "run_once",
@@ -226,6 +233,8 @@ impl Kind {
             Self::AsyncSequence => "async_sequence",
             Self::AsyncFallback => "async_fallback",
             Self::AsyncParallel => "async_parallel",
+            Self::AsyncRace => "async_race",
+            Self::AsyncTimeout => "async_timeout",
             Self::Compare => "compare",
             Self::CompareKeys => "compare_keys",
             Self::Condition => "condition",
@@ -297,6 +306,7 @@ impl Kind {
             "on_condition_change" => Self::OnConditionChange,
             "on_event" => Self::OnEvent,
             "on_broadcast_event" => Self::OnBroadcastEvent,
+            "on_any_broadcast_event" => Self::OnAnyBroadcastEvent,
             "delay" => Self::Delay,
             "retry_backoff" => Self::RetryBackoff,
             "run_once" => Self::RunOnce,
@@ -310,6 +320,8 @@ impl Kind {
             "async_sequence" => Self::AsyncSequence,
             "async_fallback" => Self::AsyncFallback,
             "async_parallel" => Self::AsyncParallel,
+            "async_race" => Self::AsyncRace,
+            "async_timeout" => Self::AsyncTimeout,
             "compare" => Self::Compare,
             "compare_keys" => Self::CompareKeys,
             "condition" => Self::Condition,
