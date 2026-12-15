@@ -326,6 +326,9 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `random_sequence` | `seed` | `name`, `children` (`[]`) | deterministic shuffled sequence with memory |
 | `weighted_random_sequence` | `seed` | `name`, `weights` (`[]`), `children` (`[]`) | weighted shuffled sequence; weight `0` skips the child |
 | `simple_parallel` | `main` | `name`, `background` (`null`) | main child drives status; optional background child runs while main is `Running` |
+| `async_sequence` | - | `name`, `tasks` (`[]`) | runs registered async task starters in order |
+| `async_fallback` | - | `name`, `tasks` (`[]`) | tries registered async task starters until one succeeds |
+| `async_parallel` | - | `name`, `tasks` (`[]`) | runs registered async task starters concurrently; all must succeed |
 
 Thresholds:
 
@@ -348,6 +351,10 @@ value matches no branch; without it those cases return Failure.
 `utility_selector` branches accept an optional `curve` (`linear`, `quadratic`,
 `cubic`, `inverse_quadratic`, `smooth_step`) applied to the clamped score, and a
 `weight` multiplier (default `1.0`).
+
+Async composite `tasks` entries use `{"task": "registered_name", "params": ...}`
+where the task is registered with `NodeRegistry::async_task`; `params` defaults
+to `null` and is deserialized into the task's parameter type at build time.
 
 Compact examples:
 
@@ -430,6 +437,7 @@ Compact examples:
 | `wait_for_event` | `event` | `name` | consumes the registered event queue FIFO |
 | `wait_for_any_event` | `events` | `name` | consumes the first event from any listed registered queue (all same type) |
 | `wait_for_broadcast_event` | `event` | `name` | waits for a broadcast event on a registered broadcast key |
+| `wait_for_any_broadcast_event` | `events` | `name` | waits for an event on any listed broadcast key (all same type) |
 | `wait_for_key_change` | `key` | `name` | waits until a registered watched key version changes (wake-hint friendly) |
 | `emit_event` | `event`, `value` | `name` | pushes a typed value to a registered event queue |
 | `emit_command` | `key`, `value` | `name` | pushes a cloned command to a registered command buffer |
@@ -486,9 +494,11 @@ names registered with `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`
 
 Inline expressions support `true`/`false`, integers, floats, quoted strings,
 registered key identifiers, unary `!`/`-`, arithmetic `+ - * / %`, comparisons
-`== != < <= > >=`, short-circuit `&&`/`||`, and parentheses. Expressions are
-type-checked at build time; missing keys and runtime arithmetic errors make the
-condition evaluate to `false`.
+`== != < <= > >=`, short-circuit `&&`/`||`, parentheses, and built-in numeric
+functions `abs(x)`, `min(a, b, ...)`, `max(a, b, ...)`, `clamp(x, lower, upper)`,
+`floor(x)`, `ceil(x)`, and `round(x)`. Expressions are type-checked at build
+time; missing keys and runtime arithmetic errors make the condition evaluate to
+`false`.
 
 `expr_script` accepts statements of the form `key = expression;` separated by
 `;` (the trailing `;` is optional). Assignment targets and expression
@@ -505,6 +515,7 @@ conversion error returns `Failure` and stops the script.
 | `condition` | `registry.condition::<P>(name, factory)`; also a predicate |
 | `try_action` | `registry.try_action::<P, E>(name, factory)` |
 | `async_action` | `registry.async_action::<P>(name, factory)` |
+| `async_sequence` / `async_fallback` / `async_parallel` step `task` | `registry.async_task::<P>(name, factory)` |
 | predicates in `guard` / `while` / `if_then_else` / `wait_until` | `registry.condition` or `registry.predicate::<P>` |
 | `utility_selector` branch `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
@@ -512,7 +523,7 @@ conversion error returns `Failure` and stops the script.
 | `wait_for_event` / `wait_for_any_event` | `registry.event_key::<T>(key)` (requires `Clone + Deserialize`; all queues in `wait_for_any_event` must share `T`) |
 | `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
 | `emit_command` | `registry.command_key::<C>(key)` (requires `Clone + Deserialize`) |
-| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` (requires `Clone + Deserialize`) |
+| `wait_for_broadcast_event` / `wait_for_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)` (requires `Clone + Deserialize`; all queues in `wait_for_any_broadcast_event` must share `T`) |
 | `publish_broadcast_event` / `on_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
 | `compare` | `registry.compare_key::<T>(key)` |
 | `compare_keys` | both keys registered with `registry.compare_key::<T>(key)` |
@@ -528,8 +539,8 @@ conversion error returns `Failure` and stops the script.
 
 Key aliases are resolved at build time anywhere a key name is accepted (`switch`,
 `set_value`, `compare`, `wait_for_event`, `wait_for_any_event`, `emit_command`,
-broadcast/scheduled events, `scoped`, `contract`, and expression identifiers). An
-alias cannot shadow another key or alias name.
+`wait_for_any_broadcast_event`, broadcast/scheduled events, `scoped`, `contract`,
+and expression identifiers). An alias cannot shadow another key or alias name.
 
 Factories receive typed params once per node and return that node's independent
 tick/condition/score closure. `condition` names are also predicates; use
@@ -570,8 +581,8 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 - Parse errors are `ConfigError` with an optional path.
 - Build errors are `ConfigBuildError` with a path and a typed
   `ConfigBuildErrorKind` such as `UnknownAction`, `UnknownSwitchKey`,
-  `UnknownCommandKey`, `UnknownSubtreeTemplate`, `InvalidParams`,
-  `DuplicateNodeId`, or `DuplicateSwitchValue`.
+  `UnknownCommandKey`, `UnknownAsyncTask`, `UnknownSubtreeTemplate`,
+  `InvalidParams`, `DuplicateNodeId`, or `DuplicateSwitchValue`.
 - `TreeSpec::json_schema()` (feature `schema`) returns a JSON Schema for editor
   completion and external validation.
 - `NodeRegistry::json_schema()` (feature `schema`) returns the same schema with

@@ -14,6 +14,9 @@
 //! - comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (numbers may mix integer and
 //!   float; strings compare lexicographically);
 //! - logical operators: `&&`, `||` (short-circuiting);
+//! - built-in numeric functions: `abs(x)`, `min(a, b, ...)`,
+//!   `max(a, b, ...)`, `clamp(x, lower, upper)`, `floor(x)`, `ceil(x)`, and
+//!   `round(x)`;
 //! - grouping with parentheses.
 //!
 //! Missing blackboard keys and runtime errors (division by zero, integer
@@ -992,6 +995,7 @@ enum TokenKind {
     Ge,
     And,
     Or,
+    Comma,
     End,
 }
 
@@ -1136,6 +1140,13 @@ fn lex(source: &str) -> Result<Vec<Token>, ExprError> {
                 } else {
                     return Err(ExprError::at(start, "expected `||`"));
                 }
+            }
+            b',' => {
+                tokens.push(Token {
+                    kind: TokenKind::Comma,
+                    pos: start,
+                });
+                index += 1;
             }
             b'"' | b'\'' => {
                 let (value, next) = lex_string(source, index)?;
@@ -1285,6 +1296,49 @@ enum ParsedAst {
     Key(String, usize),
     Unary(UnaryOp, Box<ParsedAst>, usize),
     Binary(BinaryOp, Box<ParsedAst>, Box<ParsedAst>, usize),
+    Call {
+        name: String,
+        args: Vec<ParsedAst>,
+        pos: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builtin {
+    Abs,
+    Min,
+    Max,
+    Clamp,
+    Floor,
+    Ceil,
+    Round,
+}
+
+impl Builtin {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "abs" => Self::Abs,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "clamp" => Self::Clamp,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "round" => Self::Round,
+            _ => return None,
+        })
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Abs => "abs",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Clamp => "clamp",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Round => "round",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1466,7 +1520,41 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                Ok(ParsedAst::Key(name, token.pos))
+                if self.peek().kind != TokenKind::LParen {
+                    return Ok(ParsedAst::Key(name, token.pos));
+                }
+                self.bump();
+                self.enter(token.pos)?;
+                let mut args = Vec::new();
+                if self.peek().kind == TokenKind::RParen {
+                    self.bump();
+                } else {
+                    loop {
+                        args.push(self.parse_or()?);
+                        match self.peek().kind {
+                            TokenKind::Comma => {
+                                self.bump();
+                            }
+                            TokenKind::RParen => {
+                                self.bump();
+                                break;
+                            }
+                            _ => {
+                                let pos = self.peek().pos;
+                                return Err(ExprError::at(
+                                    pos,
+                                    format!("expected `,` or `)` in call to `{name}`"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                self.leave();
+                Ok(ParsedAst::Call {
+                    name,
+                    args,
+                    pos: token.pos,
+                })
             }
             TokenKind::LParen => {
                 self.bump();
@@ -1493,6 +1581,11 @@ enum BoundAst {
     Key(usize, usize),
     Unary(UnaryOp, Box<BoundAst>, usize),
     Binary(BinaryOp, Box<BoundAst>, Box<BoundAst>, usize),
+    Call {
+        func: Builtin,
+        args: Vec<BoundAst>,
+        pos: usize,
+    },
 }
 
 fn bind(
@@ -1535,6 +1628,19 @@ fn bind(
             Box::new(bind(right, keys, bindings, indexes)?),
             *pos,
         )),
+        ParsedAst::Call { name, args, pos } => {
+            let func = Builtin::from_name(name)
+                .ok_or_else(|| ExprError::at(*pos, format!("unknown function `{name}`")))?;
+            let mut bound_args = Vec::with_capacity(args.len());
+            for arg in args {
+                bound_args.push(bind(arg, keys, bindings, indexes)?);
+            }
+            Ok(BoundAst::Call {
+                func,
+                args: bound_args,
+                pos: *pos,
+            })
+        }
     }
 }
 
@@ -1573,6 +1679,70 @@ fn type_of(node: &BoundAst, bindings: &[KeyBinding]) -> Result<ExprType, ExprErr
             let left_type = type_of(left, bindings)?;
             let right_type = type_of(right, bindings)?;
             type_of_binary(*op, left_type, right_type, *pos)
+        }
+        BoundAst::Call { func, args, pos } => {
+            let mut arg_types = Vec::with_capacity(args.len());
+            for arg in args {
+                arg_types.push(type_of(arg, bindings)?);
+            }
+            type_of_builtin(*func, &arg_types, *pos)
+        }
+    }
+}
+
+fn is_numeric(ty: ExprType) -> bool {
+    matches!(ty, ExprType::Int | ExprType::Float)
+}
+
+fn numeric_builtin_type(name: &str, types: &[ExprType], pos: usize) -> Result<ExprType, ExprError> {
+    if types.iter().any(|ty| !is_numeric(*ty)) {
+        return Err(ExprError::at(pos, format!("`{name}` requires numbers")));
+    }
+    if types.contains(&ExprType::Float) {
+        Ok(ExprType::Float)
+    } else {
+        Ok(ExprType::Int)
+    }
+}
+
+fn type_of_builtin(func: Builtin, args: &[ExprType], pos: usize) -> Result<ExprType, ExprError> {
+    let name = func.name();
+    match func {
+        Builtin::Abs | Builtin::Floor | Builtin::Ceil | Builtin::Round => {
+            if args.len() != 1 {
+                return Err(ExprError::at(
+                    pos,
+                    format!("`{name}` expects 1 argument, found {}", args.len()),
+                ));
+            }
+            if !is_numeric(args[0]) {
+                return Err(ExprError::at(
+                    pos,
+                    format!("`{name}` requires a number, found {}", args[0]),
+                ));
+            }
+            Ok(args[0])
+        }
+        Builtin::Min | Builtin::Max => {
+            if args.len() < 2 {
+                return Err(ExprError::at(
+                    pos,
+                    format!(
+                        "`{name}` expects at least 2 arguments, found {}",
+                        args.len()
+                    ),
+                ));
+            }
+            numeric_builtin_type(name, args, pos)
+        }
+        Builtin::Clamp => {
+            if args.len() != 3 {
+                return Err(ExprError::at(
+                    pos,
+                    format!("`clamp` expects 3 arguments, found {}", args.len()),
+                ));
+            }
+            numeric_builtin_type(name, args, pos)
         }
     }
 }
@@ -1687,6 +1857,13 @@ fn eval_node(
             let left = eval_node(left, bindings, board)?;
             let right = eval_node(right, bindings, board)?;
             eval_binary(*op, left, right, *pos)
+        }
+        BoundAst::Call { func, args, pos } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(eval_node(arg, bindings, board)?);
+            }
+            eval_builtin(*func, values, *pos)
         }
     }
 }
@@ -1806,6 +1983,169 @@ fn eval_arithmetic(
             };
             if value.is_finite() {
                 Ok(ExprValue::Float(value))
+            } else {
+                Err(ExprError::at(pos, "arithmetic result is not finite"))
+            }
+        }
+    }
+}
+
+fn abs_f64(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+fn floor_f64(value: f64) -> f64 {
+    const INTEGER_LIMIT: f64 = 4_503_599_627_370_496.0;
+    if value >= INTEGER_LIMIT || value <= -INTEGER_LIMIT {
+        return value;
+    }
+    let truncated = value as i64 as f64;
+    if truncated > value {
+        truncated - 1.0
+    } else {
+        truncated
+    }
+}
+
+fn ceil_f64(value: f64) -> f64 {
+    -floor_f64(-value)
+}
+
+fn round_f64(value: f64) -> f64 {
+    let floored = floor_f64(value);
+    let fraction = value - floored;
+    if fraction > 0.5 || (fraction == 0.5 && value >= 0.0) {
+        floored + 1.0
+    } else {
+        floored
+    }
+}
+
+fn eval_builtin(func: Builtin, args: Vec<ExprValue>, pos: usize) -> Result<ExprValue, ExprError> {
+    match func {
+        Builtin::Abs => match args.into_iter().next() {
+            Some(ExprValue::Int(value)) => value
+                .checked_abs()
+                .map(ExprValue::Int)
+                .ok_or_else(|| ExprError::at(pos, "integer overflow")),
+            Some(ExprValue::Float(value)) => {
+                if !value.is_finite() {
+                    return Err(ExprError::at(pos, "`abs` requires finite numbers"));
+                }
+                Ok(ExprValue::Float(abs_f64(value)))
+            }
+            _ => Err(ExprError::at(pos, "`abs` requires a number")),
+        },
+        Builtin::Floor | Builtin::Ceil | Builtin::Round => match args.into_iter().next() {
+            Some(ExprValue::Int(value)) => Ok(ExprValue::Int(value)),
+            Some(ExprValue::Float(value)) => {
+                if !value.is_finite() {
+                    return Err(ExprError::at(
+                        pos,
+                        format!("`{}` requires finite numbers", func.name()),
+                    ));
+                }
+                let result = match func {
+                    Builtin::Floor => floor_f64(value),
+                    Builtin::Ceil => ceil_f64(value),
+                    Builtin::Round => round_f64(value),
+                    _ => unreachable!(),
+                };
+                if result.is_finite() {
+                    Ok(ExprValue::Float(result))
+                } else {
+                    Err(ExprError::at(pos, "arithmetic result is not finite"))
+                }
+            }
+            _ => Err(ExprError::at(
+                pos,
+                format!("`{}` requires a number", func.name()),
+            )),
+        },
+        Builtin::Min | Builtin::Max => {
+            if args.iter().all(|value| matches!(value, ExprValue::Int(_))) {
+                let mut values = args.into_iter().map(|value| match value {
+                    ExprValue::Int(value) => value,
+                    _ => unreachable!(),
+                });
+                let Some(mut result) = values.next() else {
+                    return Err(ExprError::at(pos, "numeric function requires arguments"));
+                };
+                for value in values {
+                    result = if func == Builtin::Min {
+                        result.min(value)
+                    } else {
+                        result.max(value)
+                    };
+                }
+                return Ok(ExprValue::Int(result));
+            }
+            let mut result: Option<f64> = None;
+            for value in &args {
+                let Some(number) = as_f64(value) else {
+                    return Err(ExprError::at(pos, "numeric function requires numbers"));
+                };
+                if !number.is_finite() {
+                    return Err(ExprError::at(
+                        pos,
+                        "numeric function requires finite numbers",
+                    ));
+                }
+                result = Some(match result {
+                    Some(current) if func == Builtin::Min => current.min(number),
+                    Some(current) => current.max(number),
+                    None => number,
+                });
+            }
+            let Some(result) = result else {
+                return Err(ExprError::at(pos, "numeric function requires arguments"));
+            };
+            if result.is_finite() {
+                Ok(ExprValue::Float(result))
+            } else {
+                Err(ExprError::at(pos, "arithmetic result is not finite"))
+            }
+        }
+        Builtin::Clamp => {
+            let mut args = args.into_iter();
+            let (Some(value), Some(lower), Some(upper)) = (args.next(), args.next(), args.next())
+            else {
+                return Err(ExprError::at(pos, "`clamp` expects 3 arguments"));
+            };
+            if let (ExprValue::Int(value), ExprValue::Int(lower), ExprValue::Int(upper)) =
+                (&value, &lower, &upper)
+            {
+                if lower > upper {
+                    return Err(ExprError::at(
+                        pos,
+                        "`clamp` lower bound exceeds upper bound",
+                    ));
+                }
+                return Ok(ExprValue::Int((*value).clamp(*lower, *upper)));
+            }
+            let (Some(value), Some(lower), Some(upper)) =
+                (as_f64(&value), as_f64(&lower), as_f64(&upper))
+            else {
+                return Err(ExprError::at(pos, "`clamp` requires numbers"));
+            };
+            if !value.is_finite() || !lower.is_finite() || !upper.is_finite() {
+                return Err(ExprError::at(pos, "`clamp` requires finite numbers"));
+            }
+            if lower > upper {
+                return Err(ExprError::at(
+                    pos,
+                    "`clamp` lower bound exceeds upper bound",
+                ));
+            }
+            let result = if value < lower {
+                lower
+            } else if value > upper {
+                upper
+            } else {
+                value
+            };
+            if result.is_finite() {
+                Ok(ExprValue::Float(result))
             } else {
                 Err(ExprError::at(pos, "arithmetic result is not finite"))
             }

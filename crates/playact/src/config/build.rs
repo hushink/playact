@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::async_action::{AsyncFallback, AsyncParallel, AsyncSequence, AsyncTaskStarter};
 use crate::composite::{
     After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
     ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Threshold,
@@ -575,6 +576,10 @@ fn build_node<W: 'static>(
             .registry
             .build_broadcast_event(event, name.as_deref())
             .map_err(|error| error.at(path)),
+        SpecNode::WaitForAnyBroadcastEvent { name, events } => ctx
+            .registry
+            .build_wait_for_any_broadcast_event(events, name.as_deref())
+            .map_err(|error| error.at(path)),
         SpecNode::WaitForKeyChange { name, key } => ctx
             .registry
             .build_wait_for_change(key, name.as_deref())
@@ -711,6 +716,18 @@ fn build_node<W: 'static>(
                 node = node.map_running((*status).into());
             }
             Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::AsyncSequence { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncSequence::new(steps), name)))
+        }
+        SpecNode::AsyncFallback { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncFallback::new(steps), name)))
+        }
+        SpecNode::AsyncParallel { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncParallel::new(steps), name)))
         }
         SpecNode::SetValue { name, key, value } => ctx
             .registry
@@ -1034,6 +1051,22 @@ fn child_path(path: &str) -> String {
     format!("{path}.child")
 }
 
+fn build_async_tasks<W: 'static>(
+    tasks: &[super::AsyncTaskStepSpec],
+    ctx: &BuildCtx<'_, W>,
+    path: &str,
+) -> Result<Vec<AsyncTaskStarter<W>>, ConfigBuildError> {
+    tasks
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            ctx.registry
+                .build_async_task(&step.task, &step.params)
+                .map_err(|error| error.at(format!("{path}.tasks[{index}]")))
+        })
+        .collect()
+}
+
 fn scoped_mapping_error(error: crate::error::BuildError) -> ConfigBuildError {
     match error {
         crate::error::BuildError::KeyTypeMismatch { source, target } => {
@@ -1141,6 +1174,9 @@ impl_named_node!(
     MemParallel,
     UtilitySelector,
     SimpleParallel,
+    AsyncSequence,
+    AsyncFallback,
+    AsyncParallel,
     IfThenElse,
     Inverter,
     AlwaysSucceed,

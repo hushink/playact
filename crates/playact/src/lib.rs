@@ -226,9 +226,9 @@ pub use hot_reload::{HotReloadError, TreeWatcher};
 #[cfg(feature = "inspector")]
 pub use inspector::{Inspector, InspectorServer};
 pub use leaf::{
-    Action, AlwaysRunning, Condition, EmitCommand, EmitEvent, Fail, Log, LogLevel, Noop,
-    PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyEvent,
-    WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+    Action, AlwaysRunning, Condition, EmitCommand, EmitCommandWith, EmitEvent, Fail, Log, LogLevel,
+    Noop, PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyBroadcastEvent,
+    WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
 };
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 #[cfg(feature = "std")]
@@ -305,21 +305,22 @@ pub mod prelude {
         BehaviorTreeBuilder, Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError,
         CommandBuffer, Compare, CompareKeys, CompareOp, CompiledExpr, CompiledScript, Condition,
         Context, Cooldown, CooldownTrigger, DEFAULT_STEP_BUDGET, Delay, DiffEntry, DiffHistory,
-        DiffNode, EmitCommand, EmitEvent, EntryAction, EventKey, EventQueue, EventSubscription,
-        ExitAction, ExprConvert, ExprError, ExprKeySpec, ExprScript, ExprSetValue, ExprType,
-        ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
-        Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer,
-        NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath,
-        Noop, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Parallel, Probability,
-        PublishBroadcastEvent, Race, RandomSelector, RandomSequence, ReactiveSelector,
+        DiffNode, EmitCommand, EmitCommandWith, EmitEvent, EntryAction, EventKey, EventQueue,
+        EventSubscription, ExitAction, ExprConvert, ExprError, ExprKeySpec, ExprScript,
+        ExprSetValue, ExprType, ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key,
+        KeySpec, Kind, Limiter, Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode,
+        MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError,
+        NodePath, Noop, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Parallel,
+        Probability, PublishBroadcastEvent, Race, RandomSelector, RandomSequence, ReactiveSelector,
         ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry, RetryBackoff,
         RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
         SetValue, SimpleParallel, Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot,
         Succeed, Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout,
         TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure,
-        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyEvent,
-        WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil, WakeHint, WeightedChild,
-        WeightedRandomSelector, WeightedRandomSequence, While, compile, compile_script,
+        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent,
+        WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+        WakeHint, WeightedChild, WeightedRandomSelector, WeightedRandomSequence, While, compile,
+        compile_script,
     };
     #[cfg(feature = "std")]
     pub use crate::{

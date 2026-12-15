@@ -33,9 +33,9 @@ use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
 use crate::expr::{CompiledExpr, CompiledScript, ExprConvert, ExprScript, ExprSetValue};
 use crate::leaf::{
-    Action, AlwaysRunning, Condition, EmitCommand, EmitEvent, Fail, Log, LogLevel, Noop,
-    PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyEvent,
-    WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+    Action, AlwaysRunning, Condition, EmitCommand, EmitCommandWith, EmitEvent, Fail, Log, LogLevel,
+    Noop, PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyBroadcastEvent,
+    WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
 };
 use crate::node::{BoxedNode, IdentifiedNode, NodeId};
 use crate::scope::{ScopedKeySpec, ScopedSubtree};
@@ -389,6 +389,21 @@ where
         self.push_node(Box::new(EmitCommand::new(name, key, command)))
     }
 
+    /// Appends a leaf that generates a command from the context on every tick
+    /// and pushes it to a typed blackboard command buffer.
+    pub fn emit_command_with<C, F>(
+        self,
+        name: impl Into<String>,
+        key: &Key<CommandBuffer<C>>,
+        make: F,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        C: Send + Sync + 'static,
+        F: for<'a> FnMut(&mut Context<'a, W>) -> C + Send + 'static,
+    {
+        self.push_node(Box::new(EmitCommandWith::new(name, key, make)))
+    }
+
     /// Appends a leaf that publishes a value to a broadcast event channel.
     pub fn publish_broadcast_event<T>(
         self,
@@ -411,6 +426,18 @@ where
         T: Clone + Send + Sync + 'static,
     {
         self.push_node(Box::new(WaitForBroadcastEvent::new(key)))
+    }
+
+    /// Appends a leaf that waits for the next event on any of several broadcast
+    /// channels.
+    pub fn wait_for_any_broadcast_event<T>(
+        self,
+        keys: Vec<BroadcastEventKey<T>>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForAnyBroadcastEvent::new(keys)))
     }
 
     /// Appends a leaf that writes a fixed value to the blackboard on every

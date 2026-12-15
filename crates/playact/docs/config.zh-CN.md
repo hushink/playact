@@ -287,6 +287,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `random_sequence` | `seed` | `name`、`children`（`[]`） | 带记忆的确定性随机顺序 sequence |
 | `weighted_random_sequence` | `seed` | `name`、`weights`（`[]`）、`children`（`[]`） | 加权随机顺序 sequence；权重 `0` 跳过该子节点 |
 | `simple_parallel` | `main` | `name`、`background`（`null`） | 主节点决定结果；可选后台子节点在主节点 `Running` 期间运行 |
+| `async_sequence` | - | `name`、`tasks`（`[]`） | 顺序运行已注册的异步任务启动器 |
+| `async_fallback` | - | `name`、`tasks`（`[]`） | 依次尝试已注册异步任务直到某个成功 |
+| `async_parallel` | - | `name`、`tasks`（`[]`） | 并发运行已注册异步任务；全部成功才成功 |
 
 阈值写法：
 
@@ -308,6 +311,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 `utility_selector` 分支支持可选 `curve`（`linear`、`quadratic`、`cubic`、
 `inverse_quadratic`、`smooth_step`，作用于钳制到 `[0,1]` 的分数）与 `weight`
 乘数（默认 `1.0`）。
+
+异步组合节点的 `tasks` 条目使用 `{"task": "注册名", "params": ...}`，任务通过
+`NodeRegistry::async_task` 注册；`params` 默认 `null`，构建期反序列化为任务的参数类型。
 
 紧凑示例：
 
@@ -390,6 +396,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `wait_for_event` | `event` | `name` | FIFO 消费注册事件队列 |
 | `wait_for_any_event` | `events` | `name` | 消费所列注册队列中第一个非空队列的事件（类型必须一致） |
 | `wait_for_broadcast_event` | `event` | `name` | 等待注册广播 key 上的广播事件 |
+| `wait_for_any_broadcast_event` | `events` | `name` | 等待所列任一注册广播 key 上的事件（类型必须一致） |
 | `wait_for_key_change` | `key` | `name` | 等待注册监视 key 的版本变化（支持 wake hint） |
 | `emit_event` | `event`、`value` | `name` | 向注册事件队列推送类型化值 |
 | `emit_command` | `key`、`value` | `name` | 向注册命令缓冲推入克隆命令 |
@@ -444,7 +451,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 注册（被重映射的 key 也需要 `scoped_key` 注册）。
 
 内联表达式支持 `true`/`false`、整数、浮点、带引号字符串、已注册 key 标识符、
-一元 `!`/`-`、算术 `+ - * / %`、比较 `== != < <= > >=`、短路 `&&`/`||` 与括号。
+一元 `!`/`-`、算术 `+ - * / %`、比较 `== != < <= > >=`、短路 `&&`/`||`、括号，
+以及内置数值函数 `abs(x)`、`min(a, b, ...)`、`max(a, b, ...)`、
+`clamp(x, lower, upper)`、`floor(x)`、`ceil(x)`、`round(x)`。
 表达式在构建期完成类型检查；缺失 key 或运行时算术错误会让条件求值为 `false`。
 
 `expr_script` 接受以 `;` 分隔的 `key = expression;` 语句（末尾 `;` 可省略）。
@@ -460,6 +469,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `condition` | `registry.condition::<P>(name, factory)`；同时作为 predicate |
 | `try_action` | `registry.try_action::<P, E>(name, factory)` |
 | `async_action` | `registry.async_action::<P>(name, factory)` |
+| `async_sequence` / `async_fallback` / `async_parallel` 的 `task` | `registry.async_task::<P>(name, factory)` |
 | `guard` / `while` / `if_then_else` / `wait_until` 的谓词 | `registry.condition` 或 `registry.predicate::<P>` |
 | `utility_selector` 分支的 `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
@@ -467,7 +477,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `wait_for_event` / `wait_for_any_event` | `registry.event_key::<T>(key)`（需要 `Clone + Deserialize`；`wait_for_any_event` 中所有队列必须同为 `T`） |
 | `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
 | `emit_command` | `registry.command_key::<C>(key)`（需要 `Clone + Deserialize`） |
-| `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)`（需要 `Clone + Deserialize`） |
+| `wait_for_broadcast_event` / `wait_for_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)`（需要 `Clone + Deserialize`；`wait_for_any_broadcast_event` 中所有通道必须同为 `T`） |
 | `publish_broadcast_event` / `on_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
 | `compare` | `registry.compare_key::<T>(key)` |
 | `compare_keys` | 两个 key 都用 `registry.compare_key::<T>(key)` 注册 |
@@ -482,8 +492,9 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `custom` | `registry.custom::<P>(kind, factory)` |
 
 key 别名会在构建期解析到所有接受 key 名称的位置（`switch`、`set_value`、
-`compare`、`wait_for_event`、`wait_for_any_event`、`emit_command`、广播/定时事件、
-`scoped`、`contract` 与表达式标识符）。别名不能覆盖已有 key 或其他别名。
+`compare`、`wait_for_event`、`wait_for_any_event`、`emit_command`、
+`wait_for_any_broadcast_event`、广播/定时事件、`scoped`、`contract` 与表达式标识符）。
+别名不能覆盖已有 key 或其他别名。
 
 Factory 每个节点接收一次类型化参数，并返回该节点独立的 tick/condition/score 闭包。
 `condition` 名称同时注册为谓词；不需要 condition 叶子时使用 `predicate`。
@@ -519,8 +530,8 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 
 - 解析错误为 `ConfigError`，带可选路径。
 - 构建错误为 `ConfigBuildError`，带路径与类型化的 `ConfigBuildErrorKind`，例如
-  `UnknownAction`、`UnknownSwitchKey`、`UnknownCommandKey`、`UnknownSubtreeTemplate`、
-  `InvalidParams`、`DuplicateNodeId`。
+  `UnknownAction`、`UnknownSwitchKey`、`UnknownCommandKey`、`UnknownAsyncTask`、
+  `UnknownSubtreeTemplate`、`InvalidParams`、`DuplicateNodeId`。
 - `TreeSpec::json_schema()`（`schema` feature）返回 JSON Schema，供编辑器补全与
   外部校验使用。
 - `NodeRegistry::json_schema()`（`schema` feature）在相同 schema 中把已注册的

@@ -464,7 +464,9 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 | `WaitUntil<W>` | `WaitUntil::new(name, predicate)` / `.wait_until(...)` | 轮询谓词 |
 | `WaitForEvent<W, T>` | `WaitForEvent::new(EventKey<T>)` / `.wait_for_event(...)` | FIFO 消费事件 |
 | `WaitForAnyEvent<W, T>` | `WaitForAnyEvent::new(Vec<EventKey<T>>)` / `.wait_for_any_event(...)` | 按 key 顺序消费第一个非空队列 |
+| `WaitForAnyBroadcastEvent<W, T>` | `WaitForAnyBroadcastEvent::new(Vec<BroadcastEventKey<T>>)` / `.wait_for_any_broadcast_event(...)` | 等待多个广播通道中的任一事件，命中后重新订阅 |
 | `EmitCommand<W, C>` | `EmitCommand::new(name, &Key<CommandBuffer<C>>, command)` / `.emit_command(...)` | 每帧向命令缓冲推入克隆命令 |
+| `EmitCommandWith<W, C>` | `EmitCommandWith::new(name, &Key<CommandBuffer<C>>, make)` / `.emit_command_with(...)` | 每帧根据 context 生成并推入命令 |
 | `ExprScript<W>` | `ExprScript::new(name, CompiledScript)` / `.expr_script(...)` | 在单个事务中顺序执行 `key = expr;` 赋值 |
 | `TryAction<W, E>` | `TryAction::new(name, fallible_tick)` / `.try_action(...)` | `Err` -> trace error + Failure |
 | `SetValue<W, T>` | `SetValue::new(name, &Key<T>, value)` / `.set_value(...)` | 每帧写值 |
@@ -942,6 +944,7 @@ let mut tree = spec.build(&registry)?;
 | `switch_key(key)` / `set_value_key(key)` / `event_key(key)` | 供配置引用的类型化 key |
 | `compare_key(key)` / `expr_key(key)` / `watch_key(key)` / `broadcast_event_key(key)` | 供比较/表达式/监视/广播事件使用的类型化 key |
 | `command_key(key)` | 供 `emit_command` 使用的类型化 `Key<CommandBuffer<C>>` |
+| `async_task::<P>(name, factory)` | 供配置化 `async_sequence` / `async_fallback` / `async_parallel` 步骤使用的异步任务启动器 |
 | `contract_key(key)` / `scoped_key(key)` | 供 `contract` / `scoped` 边界使用的 key；scoped 值需实现 `Clone` |
 
 Factory 形状为 `Fn(P) -> TickClosure`。外层 factory 每个节点执行一次，因此实例之间闭包状态隔离。
@@ -953,7 +956,8 @@ Factory 形状为 `Fn(P) -> TickClosure`。外层 factory 每个节点执行一�
 `random_selector`、`weighted_random_selector`、`random_sequence`、
 `weighted_random_sequence`、`parallel`、`mem_parallel`、`race`、`after`、
 `simple_parallel`、`switch`、`utility_selector`、`if_then_else`、`compare`、
-`compare_keys`、`expr_if_then_else`。
+`compare_keys`、`expr_if_then_else`、`async_sequence`、`async_fallback`、
+`async_parallel`。
 
 装饰：`inverter`、`always_succeed`、`always_fail`、`repeat`、`retry`、
 `until_success`、`until_failure`、`probability`、`while`、`guard`、`expr_guard`、
@@ -963,11 +967,11 @@ Factory 形状为 `Fn(P) -> TickClosure`。外层 factory 每个节点执行一�
 `retry_backoff`、`run_once`。
 
 叶子：`wait`、`wait_until`、`wait_for_event`、`wait_for_any_event`、
-`wait_for_broadcast_event`、`wait_for_key_change`、`emit_event`、`emit_command`、
-`publish_broadcast_event`、`set_value`、`compare`、`compare_keys`、
-`expr_condition`、`expr_wait_until`、`expr_set_value`、`expr_script`、`log`、
-`succeed`、`fail`、`always_running`、`noop`、`action`、`condition`、`try_action`、
-`async_action`。
+`wait_for_broadcast_event`、`wait_for_any_broadcast_event`、`wait_for_key_change`、
+`emit_event`、`emit_command`、`publish_broadcast_event`、`set_value`、`compare`、
+`compare_keys`、`expr_condition`、`expr_wait_until`、`expr_set_value`、
+`expr_script`、`log`、`succeed`、`fail`、`always_running`、`noop`、`action`、
+`condition`、`try_action`、`async_action`。
 
 结构：`include`、`subtree`、`custom`、`identified`、`scoped`、`contract`。
 
@@ -1310,6 +1314,7 @@ shared.tick(&mut goblin_b, &mut world, time);
 - `Compare` / `CompareOp` 将类型化黑板 key 与固定值比较。
 - `playact::expr` 针对已注册的类型化 key 编译内联表达式（如
   `hp < 30 && target_visible`），构建期完成类型检查并在需要时求值。
+  内置数值函数包括 `abs`、`min`、`max`、`clamp`、`floor`、`ceil`、`round`。
   `compile_script` 将有序的 `key = expression;` 赋值编译为 `CompiledScript`；
   `ExprScript` 在单个黑板写事务中顺序执行全部语句。配置层提供 `compare`、
   `expr_*` 节点与 `expr_script`。
@@ -1327,7 +1332,9 @@ shared.tick(&mut goblin_b, &mut world, time);
   `BroadcastEventKey::publish` 都会通知黑板上安装的 wake notifier。
 - `OnChange` 在监视 key 的版本变化时 abort 运行中的子节点。
 - `WaitForAnyEvent` 在一组 `EventKey<T>` 中按顺序消费第一个非空队列的事件；
-  `EmitCommand` 向黑板中的类型化 `CommandBuffer<C>` 推入克隆命令。
+  `WaitForAnyBroadcastEvent` 对广播通道提供同样的多路等待。`EmitCommand` 向黑板中的
+  类型化 `CommandBuffer<C>` 推入克隆命令，`EmitCommandWith` 则通过闭包每帧从
+  context 生成命令。
 
 ### 调度、确定性与唤醒
 
@@ -1381,7 +1388,7 @@ shared.tick(&mut goblin_b, &mut world, time);
 | `composite` | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`、`UtilityCurve`、`Parallel`、`MemParallel`、`Race`、`After`、`SimpleParallel`、`IfThenElse`、`Switch`、`Threshold` |
 | `compare` / `expr` | `Compare`、`CompareKeys`、`CompareOp`、`CompiledExpr`、`CompiledScript`、`ExprSetValue`、`ExprScript`、`ExprValue`、`ExprType` |
 | `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`CooldownTrigger`、`EntryAction`、`ExitAction`、`StatusMap`、`Timeout`、`Limiter`、`Throttle`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`Delay`、`RunOnce` |
-| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、`WaitForBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`EmitCommand`、`PublishBroadcastEvent`、`TryAction`、`SetValue`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
+| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、`WaitForBroadcastEvent`、`WaitForAnyBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`EmitCommand`、`EmitCommandWith`、`PublishBroadcastEvent`、`TryAction`、`SetValue`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
 | `event` / `command` | `EventKey`、`BroadcastEventKey`、`EventSubscription`、`EventQueue`、`CommandBuffer` |
 | `async_action` / `shared` | `AsyncAction`、`AsyncSequence`、`AsyncFallback`、`AsyncParallel`、`AsyncTaskStarter`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard`、`SharedReadGuard`、`SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |

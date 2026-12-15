@@ -63,6 +63,10 @@ release branches.
     `CompiledScript` for ordered `key = expression;` scripts in one blackboard
     transaction. Async composites `AsyncSequence`, `AsyncFallback`, and
     `AsyncParallel` compose `AsyncTaskStarter`s and participate in snapshots.
+  - Batch 4 enhancements: `NodeRegistry::async_task` and configuration nodes
+    `async_sequence` / `async_fallback` / `async_parallel` with typed task
+    params; `WaitForAnyBroadcastEvent`; closure-driven `EmitCommandWith`; and
+    expression builtins `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`.
 - **Dynamicity, state, and replay**
   - `SubtreeSlot` caches inactive subtrees and snapshots its active key, state,
     and child state (built-in key codec plus `with_key_codec`).

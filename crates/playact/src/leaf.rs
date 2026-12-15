@@ -546,6 +546,85 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for WaitForBroadcastEvent<W, T
     }
 }
 
+/// Waits for the next event on any of several broadcast event channels.
+///
+/// The first tick subscribes to each channel at its current tail. Each later
+/// tick probes the subscriptions in key order; the first channel with an unread
+/// event returns `Success` and the node re-arms on the next activation.
+pub struct WaitForAnyBroadcastEvent<W, T: Clone + Send + Sync + 'static> {
+    name: String,
+    keys: Vec<BroadcastEventKey<T>>,
+    subscriptions: Option<Vec<EventSubscription<T>>>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Clone + Send + Sync + 'static> WaitForAnyBroadcastEvent<W, T> {
+    /// Creates the node for a list of broadcast event keys.
+    #[must_use]
+    pub fn new(keys: Vec<BroadcastEventKey<T>>) -> Self {
+        Self {
+            name: String::from("WaitForAnyBroadcastEvent"),
+            keys,
+            subscriptions: None,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The broadcast event keys waited on.
+    #[must_use]
+    pub fn keys(&self) -> &[BroadcastEventKey<T>] {
+        &self.keys
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for WaitForAnyBroadcastEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.subscriptions.is_none() {
+            self.subscriptions = Some(self.keys.iter().map(|key| key.subscribe(ctx)).collect());
+        }
+        let received = self.subscriptions.as_mut().is_some_and(|subscriptions| {
+            subscriptions
+                .iter_mut()
+                .any(|subscription| subscription.next(ctx).is_some())
+        });
+        if received {
+            self.subscriptions = None;
+            Status::Success
+        } else {
+            ctx.wake_on_event();
+            Status::Running
+        }
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.subscriptions = None;
+    }
+
+    fn reset(&mut self) {
+        self.subscriptions = None;
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::WaitForAnyBroadcastEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let names: Vec<&str> = self.keys.iter().map(BroadcastEventKey::name).collect();
+        alloc::vec![(String::from("events"), names.join(","))]
+    }
+}
+
 /// An action whose failure carries a user-defined error.
 ///
 /// On `Err`, the error is reported through the installed [`crate::Tracer`] and
@@ -810,6 +889,75 @@ impl<W, C: Clone + Send + Sync + 'static> Node<W> for EmitCommand<W, C> {
 
     fn kind(&self) -> Kind {
         Kind::EmitCommand
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
+    }
+}
+
+type CommandFactory<W, C> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) -> C + Send>;
+
+/// Leaf that generates a command from the context and appends it to a typed
+/// [`CommandBuffer`].
+///
+/// Unlike [`EmitCommand`], the command is produced by a closure on every tick,
+/// so it can depend on the world or blackboard. The buffer is stored in a typed
+/// blackboard key and created on first use; each tick pushes one generated
+/// command and returns `Success`.
+pub struct EmitCommandWith<W, C: Send + Sync + 'static> {
+    name: String,
+    key: Key<CommandBuffer<C>>,
+    make: CommandFactory<W, C>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, C: Send + Sync + 'static> EmitCommandWith<W, C> {
+    /// Creates the leaf from a command buffer key and a command generator.
+    #[must_use]
+    pub fn new<F>(name: impl Into<String>, key: &Key<CommandBuffer<C>>, make: F) -> Self
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> C + Send + 'static,
+    {
+        Self {
+            name: name.into(),
+            key: *key,
+            make: Box::new(make),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The blackboard key storing the command buffer.
+    #[must_use]
+    pub fn key(&self) -> &Key<CommandBuffer<C>> {
+        &self.key
+    }
+}
+
+impl<W, C: Send + Sync + 'static> Node<W> for EmitCommandWith<W, C> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let command = (self.make)(ctx);
+        ctx.with_blackboard_mut(|board| {
+            board
+                .get_or_insert_with(&self.key, CommandBuffer::new)
+                .push(command);
+        });
+        Status::Success
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::EmitCommandWith
     }
 
     fn details(&self) -> Vec<(String, String)> {

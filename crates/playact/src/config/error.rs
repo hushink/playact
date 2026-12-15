@@ -194,6 +194,11 @@ pub enum ConfigBuildErrorKind {
         /// Action name.
         name: String,
     },
+    /// Unregistered async task starter name.
+    UnknownAsyncTask {
+        /// Task name.
+        name: String,
+    },
     /// The same stable `NodeId` appears more than once in the built tree.
     DuplicateNodeId {
         /// Duplicate identity.
@@ -285,6 +290,7 @@ impl fmt::Display for ConfigBuildErrorKind {
             Self::UnknownScore { name } => write!(f, "unknown utility score `{name}`"),
             Self::UnknownTryAction { name } => write!(f, "unknown fallible action `{name}`"),
             Self::UnknownAsyncAction { name } => write!(f, "unknown async action `{name}`"),
+            Self::UnknownAsyncTask { name } => write!(f, "unknown async task `{name}`"),
             Self::DuplicateNodeId { id, path } => {
                 write!(f, "duplicate node id `{id}` at {path}")
             }

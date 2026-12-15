@@ -10,7 +10,7 @@ use serde_json::Value;
 #[cfg(feature = "schema")]
 use serde_json::json;
 
-use crate::async_action::{AsyncAction, AsyncTask};
+use crate::async_action::{AsyncAction, AsyncTask, AsyncTaskStarter};
 use crate::blackboard::Key;
 use crate::command::CommandBuffer;
 use crate::compare::{Compare, CompareKeys, CompareOp};
@@ -26,7 +26,8 @@ use crate::expr::{
 };
 use crate::leaf::{
     Action, Condition, EmitCommand, EmitEvent, PublishBroadcastEvent, SetValue, TryAction,
-    WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
+    WaitForAnyBroadcastEvent, WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent,
+    WaitForKeyChange,
 };
 use crate::node::BoxedNode;
 use crate::scope::ScopedKeySpec;
@@ -179,6 +180,7 @@ where
 }
 
 trait BroadcastEventRegistration<W>: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
     fn build_wait(&self, name: Option<&str>) -> BoxedNode<W>;
     fn build_publish(
         &self,
@@ -186,6 +188,11 @@ trait BroadcastEventRegistration<W>: Send + Sync {
         value: &Value,
     ) -> Result<BoxedNode<W>, ConfigBuildError>;
     fn build_on_broadcast_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W>;
+    fn build_wait_any(
+        &self,
+        name: Option<&str>,
+        others: &[&dyn BroadcastEventRegistration<W>],
+    ) -> Option<BoxedNode<W>>;
 }
 
 struct BroadcastEventRegistrationImpl<W, T: Clone + Send + Sync + 'static> {
@@ -197,6 +204,10 @@ impl<W: 'static, T> BroadcastEventRegistration<W> for BroadcastEventRegistration
 where
     T: Clone + DeserializeOwned + Send + Sync + 'static,
 {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
     fn build_wait(&self, name: Option<&str>) -> BoxedNode<W> {
         let node = WaitForBroadcastEvent::<W, T>::new(self.key);
         let node = match name {
@@ -231,7 +242,49 @@ where
         };
         Box::new(node)
     }
+
+    fn build_wait_any(
+        &self,
+        name: Option<&str>,
+        others: &[&dyn BroadcastEventRegistration<W>],
+    ) -> Option<BoxedNode<W>> {
+        let mut keys = Vec::with_capacity(others.len() + 1);
+        keys.push(self.key);
+        for other in others {
+            let other = other
+                .as_any()
+                .downcast_ref::<BroadcastEventRegistrationImpl<W, T>>()?;
+            keys.push(other.key);
+        }
+        let node = WaitForAnyBroadcastEvent::<W, T>::new(keys);
+        let node = match name {
+            Some(name) => node.with_name(name),
+            None => node,
+        };
+        Some(Box::new(node))
+    }
 }
+
+/// Factory trait for async task starters registered with
+/// [`NodeRegistry::async_task`].
+#[doc(hidden)]
+pub trait AsyncTaskStarterFactory<W, P>: Send + Sync + 'static {
+    /// Creates an independent task starter for one configured step.
+    fn make(&self, params: P) -> AsyncTaskStarter<W>;
+}
+
+impl<W, P, F, S> AsyncTaskStarterFactory<W, P> for F
+where
+    F: Fn(P) -> S + Send + Sync + 'static,
+    S: for<'a> FnMut(&mut Context<'a, W>) -> Box<dyn AsyncTask> + Send + 'static,
+{
+    fn make(&self, params: P) -> AsyncTaskStarter<W> {
+        AsyncTaskStarter::new(self(params))
+    }
+}
+
+type AsyncTaskFactory<W> =
+    Box<dyn Fn(&Value) -> Result<AsyncTaskStarter<W>, ConfigBuildError> + Send + Sync>;
 
 trait WatchRegistration<W>: Send + Sync {
     fn build_watch(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W>;
@@ -364,6 +417,8 @@ pub enum NodeCategory {
     EventKey,
     /// Key registered with [`NodeRegistry::command_key`].
     CommandKey,
+    /// Async task starter registered with [`NodeRegistry::async_task`].
+    AsyncTask,
     /// Key registered with [`NodeRegistry::scoped_key`].
     ScopedKey,
     /// Key registered with [`NodeRegistry::contract_key`].
@@ -390,6 +445,7 @@ impl NodeCategory {
             Self::WatchKey => "watch key",
             Self::EventKey => "event key",
             Self::CommandKey => "command key",
+            Self::AsyncTask => "async task",
             Self::ScopedKey => "scoped key",
             Self::ContractKey => "contract key",
         }
@@ -406,6 +462,7 @@ impl NodeCategory {
                 | Self::Score
                 | Self::Custom
                 | Self::Subtree
+                | Self::AsyncTask
         )
     }
 }
@@ -540,6 +597,7 @@ pub struct NodeRegistry<W: 'static> {
     scores: HashMap<String, ScoreFactory<W>>,
     try_actions: HashMap<String, ErasedTryActionFactory<W>>,
     async_actions: HashMap<String, ErasedAsyncActionFactory<W>>,
+    async_tasks: HashMap<String, AsyncTaskFactory<W>>,
     custom: HashMap<String, Factory<W>>,
     subtrees: HashMap<String, SubtreeBuilder<W>>,
     #[cfg(feature = "schema")]
@@ -569,6 +627,7 @@ impl<W: 'static> NodeRegistry<W> {
             scores: HashMap::new(),
             try_actions: HashMap::new(),
             async_actions: HashMap::new(),
+            async_tasks: HashMap::new(),
             custom: HashMap::new(),
             subtrees: HashMap::new(),
             #[cfg(feature = "schema")]
@@ -796,6 +855,7 @@ impl<W: 'static> NodeRegistry<W> {
             || self.scoped_keys.contains_key(&alias)
             || self.expr_keys.contains_key(&alias)
             || self.broadcast_event_keys.contains_key(&alias)
+            || self.async_tasks.contains_key(&alias)
             || self.watch_keys.contains_key(&alias)
         {
             return Err(RegistryError::Duplicate {
@@ -1028,6 +1088,29 @@ impl<W: 'static> NodeRegistry<W> {
         Ok(())
     }
 
+    /// Registers an async task starter for async composite configurations.
+    ///
+    /// The outer factory receives typed parameters once per configured step and
+    /// returns a task starter closure with the same shape as the start closure
+    /// of [`NodeRegistry::async_action`].
+    pub fn async_task<P>(
+        &mut self,
+        name: impl Into<String>,
+        factory: impl AsyncTaskStarterFactory<W, P>,
+    ) -> Result<(), RegistryError>
+    where
+        P: DeserializeOwned + Send + 'static,
+    {
+        let name = name.into();
+        ensure_name_available(&self.async_tasks, "async task", &name)?;
+        let erased: AsyncTaskFactory<W> = Box::new(move |params| {
+            let params: P = parse_params(params)?;
+            Ok(factory.make(params))
+        });
+        self.async_tasks.insert(name, erased);
+        Ok(())
+    }
+
     /// Registers a custom node factory.
     ///
     /// The factory receives typed params and the already recursively built
@@ -1105,6 +1188,7 @@ impl<W: 'static> NodeRegistry<W> {
         let event_keys = sorted_names(&self.event_keys);
         let command_keys = sorted_names(&self.command_keys);
         let broadcast_event_keys = sorted_names(&self.broadcast_event_keys);
+        let async_tasks = sorted_names(&self.async_tasks);
         let watch_keys = sorted_names(&self.watch_keys);
         let scoped_keys = sorted_names(&self.scoped_keys);
         let contract_keys = sorted_names(&self.contract_keys);
@@ -1250,6 +1334,14 @@ impl<W: 'static> NodeRegistry<W> {
             &broadcast_event_keys,
             &[NodeCategory::BroadcastEventKey],
         );
+        if let Some(variant) = variant_mut(&mut schema, "wait_for_any_broadcast_event") {
+            injection.items(
+                variant,
+                "events",
+                &broadcast_event_keys,
+                &[NodeCategory::BroadcastEventKey],
+            );
+        }
         injection.variant(
             &mut schema,
             "publish_broadcast_event",
@@ -1313,6 +1405,9 @@ impl<W: 'static> NodeRegistry<W> {
         if let Some(branch) = schema.pointer_mut("/$defs/UtilityBranchSpec") {
             injection.field(branch, "score", &scores, &[NodeCategory::Score]);
         }
+        if let Some(step) = schema.pointer_mut("/$defs/AsyncTaskStepSpec") {
+            injection.field(step, "task", &async_tasks, &[NodeCategory::AsyncTask]);
+        }
         injection.finish(&mut schema);
         schema
     }
@@ -1342,6 +1437,7 @@ impl<W: 'static> NodeRegistry<W> {
             ("Expression keys", "Details", NodeCategory::ExprKey),
             ("Event keys", "Details", NodeCategory::EventKey),
             ("Command keys", "Details", NodeCategory::CommandKey),
+            ("Async tasks", "Parameters", NodeCategory::AsyncTask),
             (
                 "Broadcast event keys",
                 "Details",
@@ -1565,6 +1661,7 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::ExprKey => self.expr_keys.contains_key(name),
             NodeCategory::EventKey => self.event_keys.contains_key(name),
             NodeCategory::CommandKey => self.command_keys.contains_key(name),
+            NodeCategory::AsyncTask => self.async_tasks.contains_key(name),
             NodeCategory::BroadcastEventKey => self.broadcast_event_keys.contains_key(name),
             NodeCategory::WatchKey => self.watch_keys.contains_key(name),
             NodeCategory::ScopedKey => self.scoped_keys.contains_key(name),
@@ -1598,6 +1695,7 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::ExprKey => sorted_names(&self.expr_keys),
             NodeCategory::EventKey => sorted_names(&self.event_keys),
             NodeCategory::CommandKey => sorted_names(&self.command_keys),
+            NodeCategory::AsyncTask => sorted_names(&self.async_tasks),
             NodeCategory::BroadcastEventKey => sorted_names(&self.broadcast_event_keys),
             NodeCategory::WatchKey => sorted_names(&self.watch_keys),
             NodeCategory::ScopedKey => sorted_names(&self.scoped_keys),
@@ -1750,6 +1848,56 @@ impl<W: 'static> NodeRegistry<W> {
                 ),
             })
         })
+    }
+
+    pub(crate) fn build_wait_for_any_broadcast_event(
+        &self,
+        keys: &[String],
+        name: Option<&str>,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        if keys.is_empty() {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                message: String::from("wait_for_any_broadcast_event requires at least one event"),
+            }));
+        }
+        let mut registrations: Vec<&Arc<dyn BroadcastEventRegistration<W>>> =
+            Vec::with_capacity(keys.len());
+        for key in keys {
+            let resolved = self.resolve_key_name(key);
+            let registration = self.broadcast_event_keys.get(&resolved).ok_or_else(|| {
+                ConfigBuildError::new(ConfigBuildErrorKind::UnknownBroadcastEventKey {
+                    key: key.clone(),
+                })
+            })?;
+            registrations.push(registration);
+        }
+        let first = Arc::clone(registrations[0]);
+        let others: Vec<&dyn BroadcastEventRegistration<W>> = registrations[1..]
+            .iter()
+            .map(|registration| registration.as_ref() as &dyn BroadcastEventRegistration<W>)
+            .collect();
+        first.build_wait_any(name, &others).ok_or_else(|| {
+            ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                message: String::from(
+                    "wait_for_any_broadcast_event event keys must have the same value type",
+                ),
+            })
+        })
+    }
+
+    pub(crate) fn build_async_task(
+        &self,
+        name: &str,
+        params: &Value,
+    ) -> Result<AsyncTaskStarter<W>, ConfigBuildError> {
+        match self.async_tasks.get(name) {
+            Some(factory) => factory(params),
+            None => Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::UnknownAsyncTask {
+                    name: name.to_string(),
+                },
+            )),
+        }
     }
 
     pub(crate) fn build_emit_command(

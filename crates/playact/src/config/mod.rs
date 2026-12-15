@@ -617,6 +617,14 @@ pub enum SpecNode {
         /// Registered broadcast event key name.
         event: String,
     },
+    /// Waits for the next event from any of several registered broadcast keys.
+    WaitForAnyBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key names.
+        events: Vec<String>,
+    },
     /// Waits until a registered watched key changes.
     WaitForKeyChange {
         /// Display name.
@@ -821,6 +829,33 @@ pub enum SpecNode {
         #[serde(default)]
         background: Option<Box<SpecNode>>,
     },
+    /// Async sequence of registered task starters.
+    AsyncSequence {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Async fallback of registered task starters.
+    AsyncFallback {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Async parallel of registered task starters.
+    AsyncParallel {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
     /// Writes a fixed value to a registered typed key.
     SetValue {
         /// Display name.
@@ -973,6 +1008,18 @@ pub enum SpecNode {
     },
 }
 
+/// One async task step in an async composite configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AsyncTaskStepSpec {
+    /// Registered async task name.
+    pub task: String,
+    /// Task parameters.
+    #[serde(default)]
+    pub params: Value,
+}
+
 /// One parent/child key name mapping for a scoped subtree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1096,6 +1143,9 @@ impl SpecNode {
                 }
                 entries
             }
+            Self::AsyncSequence { .. }
+            | Self::AsyncFallback { .. }
+            | Self::AsyncParallel { .. } => Vec::new(),
             Self::UtilitySelector { branches, .. } => branches
                 .iter()
                 .enumerate()
@@ -1148,6 +1198,7 @@ impl SpecNode {
             | Self::WaitForEvent { .. }
             | Self::WaitForAnyEvent { .. }
             | Self::WaitForBroadcastEvent { .. }
+            | Self::WaitForAnyBroadcastEvent { .. }
             | Self::WaitForKeyChange { .. }
             | Self::EmitEvent { .. }
             | Self::EmitCommand { .. }

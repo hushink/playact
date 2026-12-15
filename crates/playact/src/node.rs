@@ -88,6 +88,8 @@ pub enum Kind {
     WaitForAnyEvent,
     /// Waits for the next event on a broadcast event channel.
     WaitForBroadcastEvent,
+    /// Waits for the next event on any of several broadcast event channels.
+    WaitForAnyBroadcastEvent,
     /// Waits until a watched blackboard key changes.
     WaitForKeyChange,
     /// Aborts the child when a watched blackboard key changes.
@@ -138,6 +140,8 @@ pub enum Kind {
     ExprScript,
     /// Appends a command to a typed command buffer.
     EmitCommand,
+    /// Generates and appends a command from a closure.
+    EmitCommandWith,
     /// Appends a value to a queue event key.
     EmitEvent,
     /// Publishes a value to a broadcast event key.
@@ -203,6 +207,7 @@ impl Kind {
             Self::WaitForEvent => "wait_for_event",
             Self::WaitForAnyEvent => "wait_for_any_event",
             Self::WaitForBroadcastEvent => "wait_for_broadcast_event",
+            Self::WaitForAnyBroadcastEvent => "wait_for_any_broadcast_event",
             Self::WaitForKeyChange => "wait_for_key_change",
             Self::OnChange => "on_change",
             Self::OnConditionChange => "on_condition_change",
@@ -228,6 +233,7 @@ impl Kind {
             Self::ExprSetValue => "expr_set_value",
             Self::ExprScript => "expr_script",
             Self::EmitCommand => "emit_command",
+            Self::EmitCommandWith => "emit_command_with",
             Self::EmitEvent => "emit_event",
             Self::PublishBroadcastEvent => "publish_broadcast_event",
             Self::Log => "log",
@@ -285,6 +291,7 @@ impl Kind {
             "wait_for_event" => Self::WaitForEvent,
             "wait_for_any_event" => Self::WaitForAnyEvent,
             "wait_for_broadcast_event" => Self::WaitForBroadcastEvent,
+            "wait_for_any_broadcast_event" => Self::WaitForAnyBroadcastEvent,
             "wait_for_key_change" => Self::WaitForKeyChange,
             "on_change" => Self::OnChange,
             "on_condition_change" => Self::OnConditionChange,
@@ -310,6 +317,7 @@ impl Kind {
             "expr_set_value" => Self::ExprSetValue,
             "expr_script" => Self::ExprScript,
             "emit_command" => Self::EmitCommand,
+            "emit_command_with" => Self::EmitCommandWith,
             "emit_event" => Self::EmitEvent,
             "publish_broadcast_event" => Self::PublishBroadcastEvent,
             "log" => Self::Log,

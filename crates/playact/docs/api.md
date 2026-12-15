@@ -487,7 +487,9 @@ All time-based decorators use virtual `Time`, so tests advance time explicitly.
 | `WaitUntil<W>` | `WaitUntil::new(name, predicate)` / `.wait_until(...)` | polls a predicate |
 | `WaitForEvent<W, T>` | `WaitForEvent::new(EventKey<T>)` / `.wait_for_event(...)` | consumes events FIFO |
 | `WaitForAnyEvent<W, T>` | `WaitForAnyEvent::new(Vec<EventKey<T>>)` / `.wait_for_any_event(...)` | consumes the first available queue in key order |
+| `WaitForAnyBroadcastEvent<W, T>` | `WaitForAnyBroadcastEvent::new(Vec<BroadcastEventKey<T>>)` / `.wait_for_any_broadcast_event(...)` | waits on several broadcast channels and re-arms after an event |
 | `EmitCommand<W, C>` | `EmitCommand::new(name, &Key<CommandBuffer<C>>, command)` / `.emit_command(...)` | pushes a cloned command every tick |
+| `EmitCommandWith<W, C>` | `EmitCommandWith::new(name, &Key<CommandBuffer<C>>, make)` / `.emit_command_with(...)` | generates and pushes a command from the context every tick |
 | `ExprScript<W>` | `ExprScript::new(name, CompiledScript)` / `.expr_script(...)` | executes ordered `key = expr;` assignments in one transaction |
 | `TryAction<W, E>` | `TryAction::new(name, fallible_tick)` / `.try_action(...)` | `Err` -> trace error + Failure |
 | `SetValue<W, T>` | `SetValue::new(name, &Key<T>, value)` / `.set_value(...)` | writes every tick |
@@ -984,6 +986,7 @@ let mut tree = spec.build(&registry)?;
 | `switch_key(key)` / `set_value_key(key)` / `event_key(key)` | typed keys referenced by config |
 | `compare_key(key)` / `expr_key(key)` / `watch_key(key)` / `broadcast_event_key(key)` | typed keys for compare/expressions/watches/broadcast events |
 | `command_key(key)` | typed `Key<CommandBuffer<C>>` for `emit_command` |
+| `async_task::<P>(name, factory)` | async task starter for configured `async_sequence` / `async_fallback` / `async_parallel` steps |
 | `contract_key(key)` / `scoped_key(key)` | typed keys for `contract` / `scoped` boundaries; scoped values must be `Clone` |
 
 Factory shape: `Fn(P) -> TickClosure`. The outer factory runs once per node, so
@@ -996,7 +999,8 @@ Composites: `sequence`, `reactive_sequence`, `selector`, `reactive_selector`,
 `random_selector`, `weighted_random_selector`, `random_sequence`,
 `weighted_random_sequence`, `parallel`, `mem_parallel`, `race`, `after`,
 `simple_parallel`, `switch`, `utility_selector`, `if_then_else`, `compare`,
-`compare_keys`, `expr_if_then_else`.
+`compare_keys`, `expr_if_then_else`, `async_sequence`, `async_fallback`,
+`async_parallel`.
 
 Decorators: `inverter`, `always_succeed`, `always_fail`, `repeat`, `retry`,
 `until_success`, `until_failure`, `probability`, `while`, `guard`, `expr_guard`,
@@ -1006,8 +1010,9 @@ Decorators: `inverter`, `always_succeed`, `always_fail`, `repeat`, `retry`,
 `retry_backoff`, `run_once`.
 
 Leaves: `wait`, `wait_until`, `wait_for_event`, `wait_for_any_event`,
-`wait_for_broadcast_event`, `wait_for_key_change`, `emit_event`,
-`emit_command`, `publish_broadcast_event`, `set_value`, `compare`,
+`wait_for_broadcast_event`, `wait_for_any_broadcast_event`,
+`wait_for_key_change`, `emit_event`, `emit_command`,
+`publish_broadcast_event`, `set_value`, `compare`,
 `compare_keys`, `expr_condition`, `expr_wait_until`, `expr_set_value`,
 `expr_script`, `log`, `succeed`, `fail`, `always_running`, `noop`, `action`,
 `condition`, `try_action`, `async_action`.
@@ -1379,10 +1384,11 @@ changing the synchronous `Node::tick` contract.
 - `Compare` / `CompareOp` compare a typed blackboard key with a fixed value.
 - `playact::expr` compiles inline expressions (`hp < 30 && target_visible`)
   against registered typed keys, type-checks them once, and evaluates them on
-  demand. `compile_script` compiles ordered `key = expression;` assignments into
-  `CompiledScript`; `ExprScript` executes all statements in one blackboard
-  transaction. Configuration exposes `compare`, the `expr_*` node variants, and
-  `expr_script`.
+  demand. Built-in numeric functions cover `abs`, `min`, `max`, `clamp`, `floor`,
+  `ceil`, and `round`. `compile_script` compiles ordered `key = expression;`
+  assignments into `CompiledScript`; `ExprScript` executes all statements in one
+  blackboard transaction. Configuration exposes `compare`, the `expr_*` node
+  variants, and `expr_script`.
 - `NodeRegistry::compare_key`, `expr_key`, `key_alias` register expression/comparison
   keys and short configuration aliases.
 
@@ -1399,8 +1405,10 @@ changing the synchronous `Node::tick` contract.
   any installed blackboard wake notifier.
 - `OnChange` aborts a running child when a watched key's version changes.
 - `WaitForAnyEvent` consumes the oldest event from the first non-empty queue in
-  a list of `EventKey<T>` values; `EmitCommand` pushes cloned commands into a
-  typed blackboard `CommandBuffer<C>`.
+  a list of `EventKey<T>` values; `WaitForAnyBroadcastEvent` does the same for
+  broadcast channels. `EmitCommand` pushes cloned commands into a typed
+  blackboard `CommandBuffer<C>`, while `EmitCommandWith` generates each command
+  from the context through a closure.
 
 ### Scheduling, determinism, and wakeups
 
@@ -1461,7 +1469,7 @@ changing the synchronous `Node::tick` contract.
 | `composite` | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector`, `UtilityCurve`, `Parallel`, `MemParallel`, `Race`, `After`, `SimpleParallel`, `IfThenElse`, `Switch`, `Threshold` |
 | `compare` / `expr` | `Compare`, `CompareKeys`, `CompareOp`, `CompiledExpr`, `CompiledScript`, `ExprSetValue`, `ExprScript`, `ExprValue`, `ExprType` |
 | `decorator` | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `Probability`, `While`, `Guard`, `Cooldown`, `CooldownTrigger`, `EntryAction`, `ExitAction`, `StatusMap`, `Timeout`, `Limiter`, `Throttle`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `Delay`, `RunOnce` |
-| `leaf` | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `EmitCommand`, `PublishBroadcastEvent`, `TryAction`, `SetValue`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
+| `leaf` | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`, `WaitForAnyBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `EmitCommand`, `EmitCommandWith`, `PublishBroadcastEvent`, `TryAction`, `SetValue`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
 | `event` / `command` | `EventKey`, `BroadcastEventKey`, `EventSubscription`, `EventQueue`, `CommandBuffer` |
 | `async_action` / `shared` | `AsyncAction`, `AsyncSequence`, `AsyncFallback`, `AsyncParallel`, `AsyncTaskStarter`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard`, `SharedReadGuard`, `SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |

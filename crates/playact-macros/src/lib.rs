@@ -119,8 +119,10 @@ impl Parse for Node {
 /// `async_parallel(steps)`, `condition(name, closure)`, `wait(duration)`,
 /// `wait_until(name, predicate)`, `wait_for_event(key)`,
 /// `wait_for_any_event(keys)`, `wait_for_broadcast_event(key)`,
+/// `wait_for_any_broadcast_event(keys)`,
 /// `wait_for_key_change(key)`, `emit_event(name, key, event)`,
-/// `emit_command(name, key, command)`, `set_value(name, key, value)`,
+/// `emit_command(name, key, command)`, `emit_command_with(name, key, closure)`,
+/// `set_value(name, key, value)`,
 /// `expr_condition(name, expr)`, `expr_wait_until(name, expr)`,
 /// `expr_set_value(name, key, expr)`, `expr_script(name, script)`,
 /// `compare(name, key, op, value)`, `compare_keys(name, left, right, op)`,
@@ -216,6 +218,7 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "wait_until"
         | "wait_for_event"
         | "wait_for_any_event"
+        | "wait_for_any_broadcast_event"
         | "wait_for_broadcast_event"
         | "wait_for_key_change"
         | "switch"
@@ -227,6 +230,7 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "compare_keys"
         | "emit_event"
         | "emit_command"
+        | "emit_command_with"
         | "publish_broadcast_event"
         | "log"
         | "log_with_level"
