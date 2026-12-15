@@ -6,7 +6,6 @@
 //! by `Key<T>`.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId, type_name};
 use core::fmt;
@@ -89,6 +88,16 @@ macro_rules! key {
 type SlotKey = (&'static str, TypeId);
 type Listener = Box<dyn FnMut(&BlackboardChange) + Send>;
 
+struct Slot {
+    key: SlotKey,
+    value: Box<dyn Any + Send>,
+}
+
+fn same_slot(left: SlotKey, right: SlotKey) -> bool {
+    left.1 == right.1
+        && (core::ptr::eq(left.0.as_ptr(), right.0.as_ptr()) || left.0 == right.0)
+}
+
 /// Identifies a blackboard change listener registered with
 /// [`Blackboard::on_change`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,17 +130,19 @@ pub enum BlackboardChange {
 /// across ticks; the same blackboard lets different nodes pass targets, caches,
 /// commands, and so on.
 ///
-/// The board also tracks a monotonic revision and a per-key version
-/// ([`Blackboard::key_version`]) so observer nodes can detect changes without
-/// cloning or comparing values. Listeners registered with
+/// Slots are stored in a compact contiguous array (blackboards usually hold a
+/// handful of keys), so overwriting an existing key reuses its heap box and
+/// does not allocate. The board also tracks a monotonic revision and a per-key
+/// version ([`Blackboard::key_version`]) so observer nodes can detect changes
+/// without cloning or comparing values. Listeners registered with
 /// [`Blackboard::on_change`] are invoked synchronously after each mutation.
 #[derive(Default)]
 pub struct Blackboard {
-    slots: BTreeMap<SlotKey, Box<dyn Any + Send>>,
+    slots: Vec<Slot>,
     listeners: Vec<(BlackboardListenerId, Listener)>,
     next_listener_id: u64,
     revision: u64,
-    slot_versions: BTreeMap<SlotKey, u64>,
+    slot_versions: Vec<(SlotKey, u64)>,
     clear_revision: u64,
 }
 
@@ -142,20 +153,33 @@ impl Blackboard {
         Self::default()
     }
 
-    /// Preallocate slot capacity.
-    ///
-    /// The core implementation uses a `BTreeMap`; the capacity argument is kept
-    /// only for API compatibility and is ignored. Blackboards usually hold few
-    /// slots, so no preallocation is done.
+    /// Create an empty blackboard with preallocated slot capacity.
     #[must_use]
-    pub fn with_capacity(_capacity: usize) -> Self {
-        Self::new()
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(capacity),
+            slot_versions: Vec::with_capacity(capacity),
+            ..Self::default()
+        }
+    }
+
+    fn find_slot(&self, slot: SlotKey) -> Option<usize> {
+        self.slots.iter().position(|entry| same_slot(entry.key, slot))
+    }
+
+    fn find_version(&self, slot: SlotKey) -> Option<usize> {
+        self.slot_versions
+            .iter()
+            .position(|(key, _)| same_slot(*key, slot))
     }
 
     fn bump(&mut self, slot: SlotKey) -> u64 {
         self.revision += 1;
         let revision = self.revision;
-        self.slot_versions.insert(slot, revision);
+        match self.find_version(slot) {
+            Some(index) => self.slot_versions[index].1 = revision,
+            None => self.slot_versions.push((slot, revision)),
+        }
         revision
     }
 
@@ -206,21 +230,27 @@ impl Blackboard {
     #[must_use]
     pub fn key_version<T: Send + 'static>(&self, key: &Key<T>) -> u64 {
         let slot = (key.name, TypeId::of::<T>());
-        self.slot_versions
-            .get(&slot)
-            .copied()
-            .unwrap_or(0)
+        self.find_version(slot)
+            .map_or(0, |index| self.slot_versions[index].1)
             .max(self.clear_revision)
     }
 
     /// Write a value, returning the old value if any.
     pub fn set<T: Send + 'static>(&mut self, key: &Key<T>, value: T) -> Option<T> {
         let slot = (key.name, TypeId::of::<T>());
-        let old = self
-            .slots
-            .insert(slot, Box::new(value))
-            .and_then(|old| old.downcast::<T>().ok())
-            .map(|old| *old);
+        let old = if let Some(index) = self.find_slot(slot) {
+            let current = self.slots[index]
+                .value
+                .downcast_mut::<T>()
+                .expect("playact blackboard slot type invariant violated");
+            Some(core::mem::replace(current, value))
+        } else {
+            self.slots.push(Slot {
+                key: slot,
+                value: Box::new(value),
+            });
+            None
+        };
         self.bump(slot);
         self.notify(&BlackboardChange::Set {
             key: key.name,
@@ -232,21 +262,25 @@ impl Blackboard {
     /// Read a value.
     #[must_use]
     pub fn get<T: Send + 'static>(&self, key: &Key<T>) -> Option<&T> {
-        self.slots.get(&(key.name, TypeId::of::<T>())).map(|slot| {
-            slot.downcast_ref::<T>()
-                .expect("playact blackboard slot type invariant violated")
-        })
+        let index = self.find_slot((key.name, TypeId::of::<T>()))?;
+        Some(
+            self.slots[index]
+                .value
+                .downcast_ref::<T>()
+                .expect("playact blackboard slot type invariant violated"),
+        )
     }
 
     /// Read a value mutably.
     #[must_use]
     pub fn get_mut<T: Send + 'static>(&mut self, key: &Key<T>) -> Option<&mut T> {
-        self.slots
-            .get_mut(&(key.name, TypeId::of::<T>()))
-            .map(|slot| {
-                slot.downcast_mut::<T>()
-                    .expect("playact blackboard slot type invariant violated")
-            })
+        let index = self.find_slot((key.name, TypeId::of::<T>()))?;
+        Some(
+            self.slots[index]
+                .value
+                .downcast_mut::<T>()
+                .expect("playact blackboard slot type invariant violated"),
+        )
     }
 
     /// Read a value or insert one.
@@ -259,48 +293,52 @@ impl Blackboard {
         f: impl FnOnce() -> T,
     ) -> &mut T {
         let slot = (key.name, TypeId::of::<T>());
-        if !self.slots.contains_key(&slot) {
-            self.slots.insert(slot, Box::new(f()));
-            self.bump(slot);
-            self.notify(&BlackboardChange::Set {
-                key: key.name,
-                type_name: type_name::<T>(),
-            });
-        }
-        self.slots
-            .get_mut(&slot)
-            .and_then(|slot| slot.downcast_mut::<T>())
+        let index = match self.find_slot(slot) {
+            Some(index) => index,
+            None => {
+                self.slots.push(Slot {
+                    key: slot,
+                    value: Box::new(f()),
+                });
+                self.bump(slot);
+                self.notify(&BlackboardChange::Set {
+                    key: key.name,
+                    type_name: type_name::<T>(),
+                });
+                self.slots.len() - 1
+            }
+        };
+        self.slots[index]
+            .value
+            .downcast_mut::<T>()
             .expect("playact blackboard slot type invariant violated")
     }
 
     /// Whether the key exists.
     #[must_use]
     pub fn contains<T: Send + 'static>(&self, key: &Key<T>) -> bool {
-        self.slots.contains_key(&(key.name, TypeId::of::<T>()))
+        self.find_slot((key.name, TypeId::of::<T>())).is_some()
     }
 
     /// Remove and return a value.
     pub fn remove<T: Send + 'static>(&mut self, key: &Key<T>) -> Option<T> {
         let slot = (key.name, TypeId::of::<T>());
-        let removed = self
-            .slots
-            .remove(&slot)
-            .and_then(|slot| slot.downcast::<T>().ok())
-            .map(|value| *value);
-        if removed.is_some() {
-            self.bump(slot);
-            self.notify(&BlackboardChange::Removed {
-                key: key.name,
-                type_name: type_name::<T>(),
-            });
-        }
+        let index = self.find_slot(slot)?;
+        let entry = self.slots.remove(index);
+        let removed = entry.value.downcast::<T>().ok().map(|value| *value);
+        self.bump(slot);
+        self.notify(&BlackboardChange::Removed {
+            key: key.name,
+            type_name: type_name::<T>(),
+        });
         removed
     }
 
     /// Remove the given key, discarding any old value.
     pub fn clear_key<T: Send + 'static>(&mut self, key: &Key<T>) {
         let slot = (key.name, TypeId::of::<T>());
-        if self.slots.remove(&slot).is_some() {
+        if let Some(index) = self.find_slot(slot) {
+            self.slots.remove(index);
             self.bump(slot);
             self.notify(&BlackboardChange::Removed {
                 key: key.name,

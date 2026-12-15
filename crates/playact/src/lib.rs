@@ -119,6 +119,9 @@ pub mod hot_reload;
 pub mod inspector;
 pub mod leaf;
 pub mod node;
+#[cfg(feature = "std")]
+pub mod parallel;
+pub mod schedule;
 #[cfg(feature = "blackboard-serde")]
 pub mod persistence;
 pub mod reload;
@@ -172,6 +175,9 @@ pub use leaf::{
     Action, Condition, SetValue, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil,
 };
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
+#[cfg(feature = "std")]
+pub use parallel::{ParallelRunner, tick_many};
+pub use schedule::{TickSchedule, TickScheduler};
 #[cfg(feature = "blackboard-serde")]
 pub use persistence::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError};
 pub use reload::ReloadReport;
@@ -226,7 +232,7 @@ pub mod prelude {
         Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
         Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
         MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,
-        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race,
+        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race, TickSchedule, TickScheduler,
         RandomSelector, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
         RestoreError, Retry, SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
         SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
