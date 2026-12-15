@@ -241,7 +241,7 @@ pub use schedule::{TickSchedule, TickScheduler};
 pub use schemars;
 pub use scope::{ScopedKeySpec, ScopedSubtree};
 #[cfg(feature = "std")]
-pub use shared::SharedBlackboard;
+pub use shared::{SharedBlackboard, SharedReadGuard, SharedWriteGuard};
 pub use snapshot::{
     NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError, RestoreError, SNAPSHOT_VERSION,
     TreeSnapshot,
@@ -307,8 +307,8 @@ pub mod prelude {
     #[cfg(feature = "std")]
     pub use crate::{
         AsyncAction, AsyncStatsHandle, AsyncStatsTracer, AsyncTask, CancellationToken, NodeStats,
-        ParallelRunner, SharedBlackboard, StatsTracer, ThreadTask, WakeDriver, WakeOutcome,
-        WakeSignal, tick_many,
+        ParallelRunner, SharedBlackboard, SharedReadGuard, SharedWriteGuard, StatsTracer,
+        ThreadTask, WakeDriver, WakeOutcome, WakeSignal, tick_many,
     };
     #[cfg(feature = "blackboard-serde")]
     pub use crate::{

@@ -187,7 +187,11 @@ and Throttle use it exclusively, so tests are deterministic and do not sleep.
 ## 2. Typed blackboard
 
 `Blackboard` stores values by type and static key name. A key mismatch is a
-compile error, not a runtime downcast.
+compile error, not a runtime downcast. Keys are `Copy + Send + Sync + 'static`,
+and stored values must implement `Send + Sync` so the board can be shared behind
+a `SharedBlackboard`. Local trees access it directly via `ctx.blackboard()` /
+`ctx.blackboard_ref()`; nodes on a shared board use
+`ctx.with_blackboard` / `ctx.with_blackboard_mut`.
 
 ```rust
 use playact::{Blackboard, Key};
@@ -252,7 +256,8 @@ let status = tree.tick(&mut world, Time::from_millis(0, 16));
 |---|---|
 | `new(root)`, `with_name(name)`, `name()` | construction and naming |
 | `tick(&mut world, time) -> Status` | run one frame with the internal blackboard |
-| `tick_with_blackboard(&mut world, time, &mut board)` | run with an external blackboard |
+| `tick_with_blackboard(&mut world, time, &mut board)` | run with an external local blackboard |
+| `tick_with_shared_blackboard(&mut world, time, &shared)` | run with a `SharedBlackboard` (per-access read/write locks) |
 | `abort(&mut world, time)` | abandon a Running tree; calls `abort` then `reset` |
 | `abort_with_blackboard(...)` | same with an external blackboard |
 | `reset()` | clear node state without calling `abort` |
@@ -1287,11 +1292,20 @@ plain `Fn(&Context<W>) -> f32`; NaN is treated as lowest.
 
 ### D. Multi-agent shared blackboard
 
-Use `SharedBlackboard` to share typed state between trees. Each `tick` locks the
-board for the duration of that tree's tick; `try_lock` exposes contention.
+Use `SharedBlackboard` to share typed state between trees. Ticks no longer hold
+the board lock for the whole tick: nodes use `ctx.with_blackboard` for concurrent
+read locks and `ctx.with_blackboard_mut` for exclusive write transactions.
+Multiple agents can execute non-board work and read closures concurrently.
+Reentrant access to the same board from an active closure or guard panics.
 
 ```rust
 let shared = SharedBlackboard::new();
+let mut goblin_a = BehaviorTree::new(Box::new(Action::<World>::new("sense", |ctx| {
+    ctx.with_blackboard_mut(|board| {
+        board.set(&TARGET, 1);
+    });
+    Status::Success
+})));
 shared.tick(&mut goblin_a, &mut world, time);
 shared.tick(&mut goblin_b, &mut world, time);
 ```
@@ -1348,8 +1362,9 @@ changing the synchronous `Node::tick` contract.
 
 - `TickSchedule` / `TickScheduler` model LOD and staggered tick intervals;
   `ParallelRunner` and `tick_many` tick independent `(tree, world)` pairs on
-  scoped worker threads. Trees sharing a `SharedBlackboard` remain serialized
-  by that board's lock.
+  scoped worker threads. Trees sharing a `SharedBlackboard` can also run
+  concurrently: the board uses a read/write lock held only around each node's
+  `with_blackboard`/`with_blackboard_mut` closure, not for the whole tick.
 - `BehaviorTree::reseed` / `with_seed` and `random::derive_seed` provide
   deterministic per-instance randomness; `Node::reseed` lets custom nodes
   propagate it.
@@ -1400,7 +1415,7 @@ changing the synchronous `Node::tick` contract.
 | `decorator` | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`, `UntilFailure`, `Probability`, `While`, `Guard`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `OnChange` |
 | `leaf` | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForBroadcastEvent`, `TryAction`, `SetValue` |
 | `event` / `command` | `EventKey`, `BroadcastEventKey`, `EventSubscription`, `EventQueue`, `CommandBuffer` |
-| `async_action` / `shared` | `AsyncAction`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard` |
+| `async_action` / `shared` | `AsyncAction`, `AsyncTask`, `ThreadTask`, `TokioTask`, `SharedBlackboard`, `SharedReadGuard`, `SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`, `TickScheduler`, `ParallelRunner`, `WakeSignal`, `WakeDriver`, `WakeHint`, `derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `NodeIdSnapshot`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |

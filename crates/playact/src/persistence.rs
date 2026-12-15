@@ -36,13 +36,13 @@ trait KeyCodec: Send + Sync {
     fn decode(&self, board: &mut Blackboard, value: &Value) -> Result<(), BlackboardCodecError>;
 }
 
-struct TypedKeyCodec<T: Send + 'static> {
+struct TypedKeyCodec<T: Send + Sync + 'static> {
     key: Key<T>,
 }
 
 impl<T> KeyCodec for TypedKeyCodec<T>
 where
-    T: Serialize + DeserializeOwned + Send + 'static,
+    T: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     fn encode(&self, board: &Blackboard) -> Result<Option<Value>, BlackboardCodecError> {
         let Some(value) = board.get(&self.key) else {
@@ -99,7 +99,7 @@ impl BlackboardCodec {
     /// Returns an error when the same key name is registered twice.
     pub fn register<T>(&mut self, key: &Key<T>) -> Result<&mut Self, BlackboardCodecError>
     where
-        T: Serialize + DeserializeOwned + Send + 'static,
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
         if self.keys.contains_key(key.name()) {
             return Err(BlackboardCodecError::DuplicateKey(String::from(key.name())));

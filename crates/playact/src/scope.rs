@@ -35,7 +35,7 @@ pub trait ScopedKeySpec: Send + Sync {
     fn remove(&self, board: &mut Blackboard);
 }
 
-impl<T: Clone + Send + 'static> ScopedKeySpec for Key<T> {
+impl<T: Clone + Send + Sync + 'static> ScopedKeySpec for Key<T> {
     fn name(&self) -> &'static str {
         Key::name(*self)
     }
@@ -217,7 +217,7 @@ impl<W> ScopedSubtree<W> {
 impl<W> Node<W> for ScopedSubtree<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if !self.active {
-            self.activate(ctx.blackboard());
+            ctx.with_blackboard_mut(|board| self.activate(board));
         }
 
         let status = {
@@ -226,7 +226,7 @@ impl<W> Node<W> for ScopedSubtree<W> {
         };
 
         if !status.is_running() {
-            self.copy_outputs(ctx.blackboard());
+            ctx.with_blackboard_mut(|board| self.copy_outputs(board));
             self.active = false;
         }
         status
@@ -243,7 +243,7 @@ impl<W> Node<W> for ScopedSubtree<W> {
             // abandoned. A node that already reached a terminal status owns no
             // outputs of a live activation, so abort must not destroy values
             // that another node may have written meanwhile.
-            Self::clear_outputs(ctx.blackboard(), &self.outputs);
+            ctx.with_blackboard_mut(|board| Self::clear_outputs(board, &self.outputs));
         }
     }
 

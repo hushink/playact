@@ -1588,7 +1588,7 @@ impl<W> Node<W> for IfThenElse<W> {
 /// The default branch is stored as an extra child after the keyed branches, so
 /// it shows up in `children()`, descriptions and snapshots like any other
 /// child.
-pub struct Switch<W, K: Clone + PartialEq + Send + 'static> {
+pub struct Switch<W, K: Clone + PartialEq + Send + Sync + 'static> {
     name: String,
     key: Key<K>,
     keys: Vec<K>,
@@ -1598,7 +1598,7 @@ pub struct Switch<W, K: Clone + PartialEq + Send + 'static> {
 
 impl<W, K> Switch<W, K>
 where
-    K: Clone + PartialEq + Send + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
 {
     /// Creates a switch from typed branch keys and child nodes.
     ///
@@ -1682,14 +1682,15 @@ where
 
 impl<W, K> Node<W> for Switch<W, K>
 where
-    K: Clone + PartialEq + Send + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
 {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        let selected = ctx
-            .blackboard_ref()
-            .get(&self.key)
-            .and_then(|value| self.keys.iter().position(|key| key == value))
-            .or_else(|| self.default_index());
+        let selected = ctx.with_blackboard(|board| {
+            board
+                .get(&self.key)
+                .and_then(|value| self.keys.iter().position(|key| key == value))
+                .or_else(|| self.default_index())
+        });
 
         if selected != self.active {
             if let Some(index) = self.active.take() {

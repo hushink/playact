@@ -205,16 +205,18 @@ fn push_command(ctx: &mut Context<'_, World>, command: Command) {
 }
 ```
 
-`Key` is `Copy`, `Send`, and `'static`; there is no runtime string-keyed lookup.
-Two keys with the same name and type share a slot. Wrap names with the `key!`
-macro to namespace them by module:
+`Key` is `Copy`, `Send`, `Sync`, and `'static`; blackboard values must be
+`Send + Sync`. There is no runtime string-keyed lookup. Two keys with the same
+name and type share a slot. Wrap names with the `key!` macro to namespace them
+by module:
 
 ```rust
 static TARGET: Key<u32> = playact::key!("target");
 ```
 
-For state shared by several trees or threads, use `SharedBlackboard` with
-`tick_with_blackboard`; each tree keeps its own node state.
+For state shared by several trees or threads, use `SharedBlackboard`; each tree
+keeps its own node state. Trees ticked on a shared board access it through
+`ctx.with_blackboard` / `ctx.with_blackboard_mut`.
 
 ## 6. Time and stateful nodes
 

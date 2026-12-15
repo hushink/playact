@@ -18,6 +18,8 @@ fn prelude_exports_runtime_extensions() {
     let _ = size_of::<WakeSignal>();
     let _ = size_of::<WakeDriver>();
     let _ = size_of::<WakeOutcome>();
+    let _ = size_of::<SharedReadGuard<'static>>();
+    let _ = size_of::<SharedWriteGuard<'static>>();
     let _ = size_of::<Checkpoint>();
     let _ = size_of::<CheckpointError>();
     let _ = size_of::<Scenario<u32>>();

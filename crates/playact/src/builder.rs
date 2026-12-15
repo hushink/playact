@@ -306,7 +306,7 @@ where
     /// Appends a leaf that waits for the next event of a typed event queue.
     pub fn wait_for_event<T>(self, key: EventKey<T>) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: Send + 'static,
+        T: Send + Sync + 'static,
     {
         self.push_node(Box::new(WaitForEvent::new(key)))
     }
@@ -317,7 +317,7 @@ where
         key: BroadcastEventKey<T>,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: Clone + Send + 'static,
+        T: Clone + Send + Sync + 'static,
     {
         self.push_node(Box::new(WaitForBroadcastEvent::new(key)))
     }
@@ -331,7 +331,7 @@ where
         value: T,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: Clone + Send + 'static,
+        T: Clone + Send + Sync + 'static,
     {
         self.push_node(Box::new(SetValue::<W, T>::new(name, key, value)))
     }
@@ -349,7 +349,7 @@ where
         expected: T,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: PartialOrd + Send + 'static,
+        T: PartialOrd + Send + Sync + 'static,
     {
         self.push_node(Box::new(Compare::new(name, key, op, expected)))
     }
@@ -579,7 +579,7 @@ where
         branches: Vec<(K, BoxedNode<W>)>,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        K: Clone + PartialEq + Send + 'static,
+        K: Clone + PartialEq + Send + Sync + 'static,
     {
         match Switch::try_new(name, key, branches) {
             Ok(node) => self.push_node(Box::new(node)),
@@ -599,7 +599,7 @@ where
         default: BoxedNode<W>,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        K: Clone + PartialEq + Send + 'static,
+        K: Clone + PartialEq + Send + Sync + 'static,
     {
         match Switch::try_new(name, key, branches) {
             Ok(node) => self.push_node(Box::new(node.with_default(default))),
@@ -792,7 +792,7 @@ where
         f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: Send + 'static,
+        T: Send + Sync + 'static,
     {
         let key = *key;
         self.decorator(f, move |child| {

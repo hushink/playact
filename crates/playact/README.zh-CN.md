@@ -403,23 +403,35 @@ reset；嵌套树同样运行自己的服务。
 
 ## 共享黑板
 
-`SharedBlackboard` 基于 `Arc<Mutex<Blackboard>>`，用于多树/多线程共享：
+`SharedBlackboard` 基于 `Arc<RwLock<Blackboard>>`，用于多树/多线程共享。tick 只在
+节点执行黑板闭包期间加锁，而不是持有整个 tick，因此多棵树可以并行执行非黑板逻辑
+与只读闭包：
 
 ```rust
 let shared = SharedBlackboard::new();
-shared.tick(&mut tree_a, &mut world, time);
-shared.tick(&mut tree_b, &mut world, time);
+let writer = BehaviorTree::new(Box::new(Action::<()>::new("write", |ctx| {
+    ctx.with_blackboard_mut(|board| {
+        board.set(&TARGET, 7);
+    });
+    Status::Success
+})));
+shared.tick(&mut writer, &mut world, time);
 
 shared.with(|board| board.get(&TARGET).copied());
 shared.with_mut(|board| board.set(&TARGET, 7));
 ```
 
-> [!WARNING]
-> `tick` 在整棵树 tick 期间持有锁。节点内部请使用 `ctx.blackboard()` /
-> `ctx.blackboard_ref()`，不要再 lock 同一个 `SharedBlackboard`，否则会死锁。
+> [!IMPORTANT]
+> 运行在共享黑板上的节点必须使用 `ctx.with_blackboard(|board| ...)` 与
+> `ctx.with_blackboard_mut(|board| ...)`；裸 `ctx.blackboard()` /
+> `ctx.blackboard_ref()` 仅用于本地黑板，在共享模式下会 panic。黑板闭包应保持
+> 简短，不要在闭包内 tick 子节点，也不要在已进入的闭包/guard 中再次访问同一
+> 共享黑板（重入会 panic）。所有黑板值必须满足 `Send + Sync`。
 
-提供 `lock()`、`try_lock()`、`with()`、`with_mut()` 与 `into_inner()`；锁中毒会
-自动取回内部数据。
+`with()` 获取共享读锁（允许多个并发读者）；`with_mut()` 获取独占写锁，使一次闭包
+内的多 key 修改构成原子事务。`lock()` / `read_lock()` 及其 `try_*` 版本返回
+`SharedWriteGuard` / `SharedReadGuard`；唯一持有时 `into_inner()` 可取回黑板。
+锁中毒会自动取回内部数据。
 
 ## 可观测性
 
@@ -1051,8 +1063,10 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 
 - `Node<W>: Send`、`BehaviorTree<W>: Send`；不要求 `Sync`。
 - `W` 不必 `Send`/`Sync`；树只在 tick 期间借用 `&mut W`。
-- 黑板值要求 `Send + 'static`。
-- `SharedBlackboard` 用互斥锁串行化多树 tick。
+- 黑板值要求 `Send + Sync + 'static`，保证 `Blackboard` 可安全共享；本地黑板保持
+  无锁快路径。
+- `SharedBlackboard` 只围绕每次 `with_blackboard` / `with_blackboard_mut` 闭包
+  加读写锁，不持有整个 tick。
 - 热重载回调只在后台线程发送事件；重建与 tick 在调用线程执行。
 - 远程配置请求在调用线程同步执行。
 - 异步任务在 tick 线程 poll；线程/远程取消是协作式的（Tokio 任务会被 abort）。

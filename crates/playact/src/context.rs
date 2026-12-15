@@ -6,9 +6,20 @@ use core::time::Duration;
 
 use crate::blackboard::Blackboard;
 use crate::node::{BoxedNode, Kind, NodeId};
+#[cfg(feature = "std")]
+use crate::shared::SharedBlackboard;
 use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, TraceEvent, Tracer};
+
+/// Storage used by a [`Context`] for blackboard access.
+pub(crate) enum BoardAccess<'a> {
+    /// A tree-owned or scoped local blackboard (lock-free fast path).
+    Local(&'a mut Blackboard),
+    /// A [`SharedBlackboard`] accessed through its read/write lock.
+    #[cfg(feature = "std")]
+    Shared(&'a SharedBlackboard),
+}
 
 /// Default number of node work units a tree may consume in one tick.
 ///
@@ -200,7 +211,7 @@ impl WakeState<'_> {
 /// abort/reset propagation.
 pub struct Context<'a, W> {
     world: &'a mut W,
-    blackboard: &'a mut Blackboard,
+    board: BoardAccess<'a>,
     time: Time,
     trace: TraceState<'a>,
     step_budget: StepBudget<'a>,
@@ -214,7 +225,7 @@ impl<'a, W> Context<'a, W> {
     pub fn new(world: &'a mut W, blackboard: &'a mut Blackboard, time: Time) -> Self {
         Self {
             world,
-            blackboard,
+            board: BoardAccess::Local(blackboard),
             time,
             trace: TraceState::new(None),
             step_budget: StepBudget::Owned(DEFAULT_STEP_BUDGET),
@@ -240,14 +251,47 @@ impl<'a, W> Context<'a, W> {
         tracer: Option<&'a mut (dyn Tracer + Send)>,
         step_budget: usize,
     ) -> Self {
+        Self::with_tracer_and_board(
+            world,
+            BoardAccess::Local(blackboard),
+            time,
+            tracer,
+            step_budget,
+        )
+    }
+
+    pub(crate) fn with_tracer_and_board(
+        world: &'a mut W,
+        board: BoardAccess<'a>,
+        time: Time,
+        tracer: Option<&'a mut (dyn Tracer + Send)>,
+        step_budget: usize,
+    ) -> Self {
         Self {
             world,
-            blackboard,
+            board,
             time,
             trace: TraceState::new(tracer),
             step_budget: StepBudget::Owned(step_budget),
             wake: WakeState::Owned(WakeTracker::clean()),
         }
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn with_tracer_and_shared(
+        world: &'a mut W,
+        shared: &'a SharedBlackboard,
+        time: Time,
+        tracer: Option<&'a mut (dyn Tracer + Send)>,
+        step_budget: usize,
+    ) -> Self {
+        Self::with_tracer_and_board(
+            world,
+            BoardAccess::Shared(shared),
+            time,
+            tracer,
+            step_budget,
+        )
     }
 
     /// Consumes one step from the shared per-tick budget.
@@ -299,15 +343,73 @@ impl<'a, W> Context<'a, W> {
         self.world
     }
 
-    /// Mutable access to the blackboard.
+    /// Mutable access to the local blackboard.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this context runs on a [`crate::SharedBlackboard`]; use
+    /// [`Context::with_blackboard_mut`] there so access goes through the shared
+    /// lock.
     pub fn blackboard(&mut self) -> &mut Blackboard {
-        self.blackboard
+        match &mut self.board {
+            BoardAccess::Local(board) => board,
+            #[cfg(feature = "std")]
+            BoardAccess::Shared(_) => panic!(
+                "Context::blackboard() is unavailable with SharedBlackboard; \
+                 use Context::with_blackboard_mut(|board| ...) instead"
+            ),
+        }
     }
 
-    /// Read-only access to the blackboard.
+    /// Read-only access to the local blackboard.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this context runs on a [`crate::SharedBlackboard`]; use
+    /// [`Context::with_blackboard`] there so access goes through the shared
+    /// lock.
     #[must_use]
     pub fn blackboard_ref(&self) -> &Blackboard {
-        self.blackboard
+        match &self.board {
+            BoardAccess::Local(board) => board,
+            #[cfg(feature = "std")]
+            BoardAccess::Shared(_) => panic!(
+                "Context::blackboard_ref() is unavailable with SharedBlackboard; \
+                 use Context::with_blackboard(|board| ...) instead"
+            ),
+        }
+    }
+
+    /// Runs `f` with read access to the blackboard.
+    ///
+    /// For local trees this directly borrows the tree's blackboard. For
+    /// [`crate::SharedBlackboard`] contexts it acquires a shared read lock for
+    /// the duration of `f`, so multiple read closures may run concurrently on
+    /// different threads. Keep `f` short and do not call `tick_child`,
+    /// `abort_child`, or another board access on the same shared board from
+    /// inside `f`.
+    pub fn with_blackboard<R>(&self, f: impl FnOnce(&Blackboard) -> R) -> R {
+        match &self.board {
+            BoardAccess::Local(board) => f(board),
+            #[cfg(feature = "std")]
+            BoardAccess::Shared(shared) => shared.with(f),
+        }
+    }
+
+    /// Runs `f` with mutable access to the blackboard.
+    ///
+    /// For local trees this directly borrows the tree's blackboard. For
+    /// [`crate::SharedBlackboard`] contexts it acquires the exclusive write
+    /// lock for the duration of `f`, so all updates inside one call form one
+    /// atomic transaction with respect to other trees. Keep `f` short and do
+    /// not call `tick_child`, `abort_child`, or another board access on the same
+    /// shared board from inside `f`.
+    pub fn with_blackboard_mut<R>(&mut self, f: impl FnOnce(&mut Blackboard) -> R) -> R {
+        match &mut self.board {
+            BoardAccess::Local(board) => f(board),
+            #[cfg(feature = "std")]
+            BoardAccess::Shared(shared) => shared.with_mut(f),
+        }
     }
 
     /// The current time.
@@ -532,12 +634,17 @@ impl<'a, W> Context<'a, W> {
     {
         let Self {
             world,
-            blackboard,
+            board,
             time,
             trace,
             step_budget,
             wake,
         } = self;
+        let child_board = match board {
+            BoardAccess::Local(board) => BoardAccess::Local(board),
+            #[cfg(feature = "std")]
+            BoardAccess::Shared(shared) => BoardAccess::Shared(shared),
+        };
         let step_budget = step_budget.borrow_mut();
         let wake = wake.borrow_mut();
         let tracer: Option<&'b mut (dyn Tracer + Send)> = trace.tracer_mut();
@@ -547,7 +654,7 @@ impl<'a, W> Context<'a, W> {
             .extend([crate::trace::SERVICE_PATH_PREFIX, service_index]);
         Context {
             world: &mut **world,
-            blackboard,
+            board: child_board,
             time: *time,
             trace: child_trace,
             step_budget: StepBudget::Borrowed(step_budget),
@@ -577,7 +684,7 @@ impl<'a, W> Context<'a, W> {
         child_trace.current_id = parent_id;
         Context {
             world: &mut **world,
-            blackboard,
+            board: BoardAccess::Local(blackboard),
             time: *time,
             trace: child_trace,
             step_budget: StepBudget::Borrowed(step_budget),

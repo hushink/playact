@@ -357,13 +357,13 @@ impl<W> Node<W> for WaitUntil<W> {
 ///
 /// The event is consumed in FIFO order. Use [`crate::EventKey::push`] from an
 /// action or service to publish events.
-pub struct WaitForEvent<W, T: Send + 'static> {
+pub struct WaitForEvent<W, T: Send + Sync + 'static> {
     name: String,
     key: EventKey<T>,
     _marker: PhantomData<fn() -> W>,
 }
 
-impl<W, T: Send + 'static> WaitForEvent<W, T> {
+impl<W, T: Send + Sync + 'static> WaitForEvent<W, T> {
     /// Creates the node for the given event key.
     #[must_use]
     pub fn new(key: EventKey<T>) -> Self {
@@ -382,7 +382,7 @@ impl<W, T: Send + 'static> WaitForEvent<W, T> {
     }
 }
 
-impl<W, T: Send + 'static> Node<W> for WaitForEvent<W, T> {
+impl<W, T: Send + Sync + 'static> Node<W> for WaitForEvent<W, T> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if self.key.pop(ctx).is_some() {
             Status::Success
@@ -411,14 +411,14 @@ impl<W, T: Send + 'static> Node<W> for WaitForEvent<W, T> {
 /// probes the subscription, returning `Success` and re-arming after an event
 /// arrives. Unlike [`WaitForEvent`], multiple waiters observe the same event
 /// without consuming it from one another.
-pub struct WaitForBroadcastEvent<W, T: Clone + Send + 'static> {
+pub struct WaitForBroadcastEvent<W, T: Clone + Send + Sync + 'static> {
     name: String,
     key: BroadcastEventKey<T>,
     subscription: Option<EventSubscription<T>>,
     _marker: PhantomData<fn() -> W>,
 }
 
-impl<W, T: Clone + Send + 'static> WaitForBroadcastEvent<W, T> {
+impl<W, T: Clone + Send + Sync + 'static> WaitForBroadcastEvent<W, T> {
     /// Creates the node for the given broadcast event key.
     #[must_use]
     pub fn new(key: BroadcastEventKey<T>) -> Self {
@@ -444,7 +444,7 @@ impl<W, T: Clone + Send + 'static> WaitForBroadcastEvent<W, T> {
     }
 }
 
-impl<W, T: Clone + Send + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if self.subscription.is_none() {
             self.subscription = Some(self.key.subscribe(ctx));
@@ -577,14 +577,14 @@ where
 /// It writes on every tick and returns `Success`, so it also keeps the value
 /// up to date inside loops such as `Repeat`; `T` must be `Clone`. `reset` does
 /// not clear values already written to the blackboard.
-pub struct SetValue<W, T: Send + 'static> {
+pub struct SetValue<W, T: Send + Sync + 'static> {
     name: String,
     key: Key<T>,
     value: T,
     _marker: PhantomData<fn() -> W>,
 }
 
-impl<W, T: Send + 'static> SetValue<W, T> {
+impl<W, T: Send + Sync + 'static> SetValue<W, T> {
     /// Creates the node from a key and a fixed value.
     #[must_use]
     pub fn new(name: impl Into<String>, key: &Key<T>, value: T) -> Self {
@@ -604,9 +604,11 @@ impl<W, T: Send + 'static> SetValue<W, T> {
     }
 }
 
-impl<W, T: Clone + Send + 'static> Node<W> for SetValue<W, T> {
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for SetValue<W, T> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        ctx.blackboard().set(&self.key, self.value.clone());
+        ctx.with_blackboard_mut(|board| {
+            board.set(&self.key, self.value.clone());
+        });
         Status::Success
     }
 

@@ -21,12 +21,12 @@ use core::marker::PhantomData;
 /// static TARGET: playact::Key<u32> = playact::key!("target");
 /// ```
 #[must_use]
-pub struct Key<T: Send + 'static> {
+pub struct Key<T: Send + Sync + 'static> {
     name: &'static str,
     _ty: PhantomData<fn() -> T>,
 }
 
-impl<T: Send + 'static> Key<T> {
+impl<T: Send + Sync + 'static> Key<T> {
     /// Construct from a `'static` string. Pair it with the `key!` macro to get
     /// namespacing.
     pub const fn new(name: &'static str) -> Self {
@@ -42,15 +42,15 @@ impl<T: Send + 'static> Key<T> {
     }
 }
 
-impl<T: Send + 'static> Clone for Key<T> {
+impl<T: Send + Sync + 'static> Clone for Key<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T: Send + 'static> Copy for Key<T> {}
+impl<T: Send + Sync + 'static> Copy for Key<T> {}
 
-impl<T: Send + 'static> fmt::Debug for Key<T> {
+impl<T: Send + Sync + 'static> fmt::Debug for Key<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Key")
             .field("name", &self.name)
@@ -59,15 +59,15 @@ impl<T: Send + 'static> fmt::Debug for Key<T> {
     }
 }
 
-impl<T: Send + 'static> PartialEq for Key<T> {
+impl<T: Send + Sync + 'static> PartialEq for Key<T> {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
     }
 }
 
-impl<T: Send + 'static> Eq for Key<T> {}
+impl<T: Send + Sync + 'static> Eq for Key<T> {}
 
-impl<T: Send + 'static> Hash for Key<T> {
+impl<T: Send + Sync + 'static> Hash for Key<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.hash(state);
     }
@@ -89,12 +89,12 @@ macro_rules! key {
 }
 
 type SlotKey = (&'static str, TypeId);
-type Listener = Box<dyn FnMut(&BlackboardChange) + Send>;
+type Listener = Box<dyn FnMut(&BlackboardChange) + Send + Sync>;
 
 struct Slot {
     key: SlotKey,
     type_name: &'static str,
-    value: Box<dyn Any + Send>,
+    value: Box<dyn Any + Send + Sync>,
 }
 
 fn format_debug<T: fmt::Debug + 'static>(value: &dyn Any) -> Option<String> {
@@ -152,10 +152,14 @@ pub enum BlackboardChange {
 ///
 /// Slots are stored in a compact contiguous array (blackboards usually hold a
 /// handful of keys), so overwriting an existing key reuses its heap box and
-/// does not allocate. The board also tracks a monotonic revision and a per-key
-/// version ([`Blackboard::key_version`]) so observer nodes can detect changes
-/// without cloning or comparing values. Listeners registered with
-/// [`Blackboard::on_change`] are invoked synchronously after each mutation.
+/// does not allocate. Keys and stored values must be `Send + Sync`; a local
+/// blackboard stays lock-free, while a [`crate::SharedBlackboard`] protects
+/// access with a read/write lock. The board also tracks a monotonic revision
+/// and a per-key version ([`Blackboard::key_version`]) so observer nodes can
+/// detect changes without cloning or comparing values. Listeners registered
+/// with [`Blackboard::on_change`] are invoked synchronously after each
+/// mutation; on a shared board they run while the write lock is held and must
+/// not re-enter the same shared board.
 #[derive(Default)]
 pub struct Blackboard {
     slots: Vec<Slot>,
@@ -220,7 +224,7 @@ impl Blackboard {
     /// blackboard directly (which would conflict with the active mutation).
     pub fn on_change(
         &mut self,
-        listener: impl FnMut(&BlackboardChange) + Send + 'static,
+        listener: impl FnMut(&BlackboardChange) + Send + Sync + 'static,
     ) -> BlackboardListenerId {
         self.next_listener_id += 1;
         let id = BlackboardListenerId(self.next_listener_id);
@@ -252,7 +256,7 @@ impl Blackboard {
     /// cloning the stored value, which makes it suitable for change detection
     /// in long-lived nodes.
     #[must_use]
-    pub fn key_version<T: Send + 'static>(&self, key: &Key<T>) -> u64 {
+    pub fn key_version<T: Send + Sync + 'static>(&self, key: &Key<T>) -> u64 {
         let slot = (key.name, TypeId::of::<T>());
         self.find_version(slot)
             .map_or(0, |index| self.slot_versions[index].1)
@@ -260,7 +264,7 @@ impl Blackboard {
     }
 
     /// Write a value, returning the old value if any.
-    pub fn set<T: Send + 'static>(&mut self, key: &Key<T>, value: T) -> Option<T> {
+    pub fn set<T: Send + Sync + 'static>(&mut self, key: &Key<T>, value: T) -> Option<T> {
         let slot = (key.name, TypeId::of::<T>());
         let old = if let Some(index) = self.find_slot(slot) {
             let current = self.slots[index]
@@ -286,7 +290,7 @@ impl Blackboard {
 
     /// Read a value.
     #[must_use]
-    pub fn get<T: Send + 'static>(&self, key: &Key<T>) -> Option<&T> {
+    pub fn get<T: Send + Sync + 'static>(&self, key: &Key<T>) -> Option<&T> {
         let index = self.find_slot((key.name, TypeId::of::<T>()))?;
         Some(
             self.slots[index]
@@ -298,7 +302,7 @@ impl Blackboard {
 
     /// Read a value mutably.
     #[must_use]
-    pub fn get_mut<T: Send + 'static>(&mut self, key: &Key<T>) -> Option<&mut T> {
+    pub fn get_mut<T: Send + Sync + 'static>(&mut self, key: &Key<T>) -> Option<&mut T> {
         let index = self.find_slot((key.name, TypeId::of::<T>()))?;
         Some(
             self.slots[index]
@@ -312,7 +316,7 @@ impl Blackboard {
     ///
     /// An insertion mutates the board and notifies listeners; returning an
     /// already-present slot does not.
-    pub fn get_or_insert_with<T: Send + 'static>(
+    pub fn get_or_insert_with<T: Send + Sync + 'static>(
         &mut self,
         key: &Key<T>,
         f: impl FnOnce() -> T,
@@ -342,12 +346,12 @@ impl Blackboard {
 
     /// Whether the key exists.
     #[must_use]
-    pub fn contains<T: Send + 'static>(&self, key: &Key<T>) -> bool {
+    pub fn contains<T: Send + Sync + 'static>(&self, key: &Key<T>) -> bool {
         self.find_slot((key.name, TypeId::of::<T>())).is_some()
     }
 
     /// Remove and return a value.
-    pub fn remove<T: Send + 'static>(&mut self, key: &Key<T>) -> Option<T> {
+    pub fn remove<T: Send + Sync + 'static>(&mut self, key: &Key<T>) -> Option<T> {
         let slot = (key.name, TypeId::of::<T>());
         let index = self.find_slot(slot)?;
         let entry = self.slots.remove(index);
@@ -361,7 +365,7 @@ impl Blackboard {
     }
 
     /// Remove the given key, discarding any old value.
-    pub fn clear_key<T: Send + 'static>(&mut self, key: &Key<T>) {
+    pub fn clear_key<T: Send + Sync + 'static>(&mut self, key: &Key<T>) {
         let slot = (key.name, TypeId::of::<T>());
         if let Some(index) = self.find_slot(slot) {
             self.slots.remove(index);

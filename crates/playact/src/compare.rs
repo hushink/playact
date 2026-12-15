@@ -89,7 +89,7 @@ impl CompareOp {
 ///
 /// The node never mutates the blackboard. A missing key is treated as a failed
 /// comparison (`Failure`).
-pub struct Compare<W, T: Send + 'static> {
+pub struct Compare<W, T: Send + Sync + 'static> {
     name: String,
     key: Key<T>,
     op: CompareOp,
@@ -97,7 +97,7 @@ pub struct Compare<W, T: Send + 'static> {
     _marker: PhantomData<fn() -> W>,
 }
 
-impl<W, T: Send + 'static> Compare<W, T> {
+impl<W, T: Send + Sync + 'static> Compare<W, T> {
     /// Creates a comparison node; the default display name is `Compare`.
     #[must_use]
     pub fn new(name: impl Into<String>, key: &Key<T>, op: CompareOp, expected: T) -> Self {
@@ -138,12 +138,18 @@ impl<W, T: Send + 'static> Compare<W, T> {
 
 impl<W, T> Node<W> for Compare<W, T>
 where
-    T: PartialOrd + Send + 'static,
+    T: PartialOrd + Send + Sync + 'static,
 {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        match ctx.blackboard_ref().get(&self.key) {
-            Some(actual) if self.op.matches(actual, &self.expected) => Status::Success,
-            _ => Status::Failure,
+        let matched = ctx.with_blackboard(|board| {
+            board
+                .get(&self.key)
+                .is_some_and(|actual| self.op.matches(actual, &self.expected))
+        });
+        if matched {
+            Status::Success
+        } else {
+            Status::Failure
         }
     }
 

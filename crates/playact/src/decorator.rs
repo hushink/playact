@@ -1692,7 +1692,7 @@ impl<W> Node<W> for Throttle<W> {
 ///
 /// The observer detects writes/removals of the key, including writing the same
 /// value again.
-pub struct OnChange<W, T: Send + 'static> {
+pub struct OnChange<W, T: Send + Sync + 'static> {
     name: String,
     key: Key<T>,
     child: BoxedNode<W>,
@@ -1700,7 +1700,7 @@ pub struct OnChange<W, T: Send + 'static> {
     child_running: bool,
 }
 
-impl<W, T: Send + 'static> OnChange<W, T> {
+impl<W, T: Send + Sync + 'static> OnChange<W, T> {
     /// Creates the decorator for `key` around `child`; the default name is
     /// `OnChange`.
     #[must_use]
@@ -1728,9 +1728,9 @@ impl<W, T: Send + 'static> OnChange<W, T> {
     }
 }
 
-impl<W, T: Send + 'static> Node<W> for OnChange<W, T> {
+impl<W, T: Send + Sync + 'static> Node<W> for OnChange<W, T> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        let version = ctx.blackboard_ref().key_version(&self.key);
+        let version = ctx.with_blackboard(|board| board.key_version(&self.key));
         if self.last_version.is_none() {
             self.last_version = Some(version);
         } else if self.last_version != Some(version) {

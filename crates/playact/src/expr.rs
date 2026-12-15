@@ -123,7 +123,7 @@ impl fmt::Display for ExprError {
 impl core::error::Error for ExprError {}
 
 /// Conversion from a typed blackboard value into an expression value.
-pub trait ExprConvert: Send + 'static {
+pub trait ExprConvert: Send + Sync + 'static {
     /// The expression type exposed for this value.
     fn expr_type() -> ExprType;
 
@@ -231,7 +231,7 @@ pub trait ExprKeySpec: Send + Sync {
     fn value(&self, board: &Blackboard) -> Option<ExprValue>;
 }
 
-impl<T: ExprConvert + Send + 'static> ExprKeySpec for Key<T> {
+impl<T: ExprConvert + Send + Sync + 'static> ExprKeySpec for Key<T> {
     fn name(&self) -> &str {
         Key::name(*self)
     }

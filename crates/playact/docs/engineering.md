@@ -35,21 +35,32 @@ practical minimum; CI pins the MSRV toolchain so such changes fail visibly.
 
 ## Shared blackboard concurrency
 
-`SharedBlackboard::tick` currently holds one mutex for the whole tree tick.
-This is a deliberate consequence of the node API: `Context::blackboard()`
-returns `&mut Blackboard` and `Blackboard::get` returns references into stored
-values, so per-key locking cannot be introduced while keeping those signatures
-and `#![forbid(unsafe_code)]`.
+`SharedBlackboard` wraps `Arc<RwLock<Blackboard>>`. A tree tick no longer holds
+the board lock for the whole tick. Instead, local boards keep the lock-free
+`&mut Blackboard` fast path (`ctx.blackboard()` / `ctx.blackboard_ref()`), while
+shared boards require node access through `ctx.with_blackboard` (shared read
+lock) and `ctx.with_blackboard_mut` (exclusive write lock). Lock duration is the
+closure duration, so non-board work and read closures from multiple trees run
+concurrently; write closures serialize as atomic multi-key transactions. Raw
+`ctx.blackboard()` / `ctx.blackboard_ref()` panic in shared mode instead of
+silently bypassing the lock.
 
-Mitigations available today:
+Trade-offs of this design:
 
-- Use `ParallelRunner` for independent trees with per-tree blackboards.
-- Keep hot, parallel AI paths off a shared board; synchronize snapshots or
-  command buffers between threads instead.
-
-Removing the coarse lock would require a context-level board handle API
-(guards instead of `&mut Blackboard`), planned as a breaking change for a
-future minor release.
+- The shared lock is still board-wide (not per-key), so writers to unrelated
+  keys serialize; it targets long-tick and read-heavy overlap rather than
+  fully sharded write scaling.
+- Blackboard values must be `Send + Sync` (and listeners `Send + Sync`) so
+  `Blackboard` is `Sync` for concurrent readers; this is a breaking API change.
+- Nodes must keep board closures short, never tick children inside them, and
+  never re-enter the same shared board from an active closure or guard;
+  reentrant access panics via a thread-local guard instead of deadlocking.
+- Built-in blackboard nodes, events, scoped subtrees, contracts, `SubtreeSlot`,
+  config expressions, services, and abort paths use the closure API. Custom
+  node closures running on a shared board must migrate to it.
+- `ParallelRunner` remains the choice for fully independent trees with separate
+  blackboards; `SharedBlackboard::tick` can run trees concurrently without an
+  outer whole-tick lock.
 
 ## Engine / ECS integration assessment
 

@@ -152,7 +152,7 @@ fn decode_builtin_key<K: 'static>(bytes: &[u8]) -> Option<K> {
 /// automatically; other key types can implement a codec with
 /// [`SubtreeSlot::with_key_codec`]. Without a codec, an active slot using an
 /// unsupported key type reports no snapshot state.
-pub struct SubtreeSlot<W, K: Send + 'static> {
+pub struct SubtreeSlot<W, K: Send + Sync + 'static> {
     name: String,
     key: Key<K>,
     factory: SlotFactory<W, K>,
@@ -166,7 +166,7 @@ pub struct SubtreeSlot<W, K: Send + 'static> {
 
 impl<W, K> SubtreeSlot<W, K>
 where
-    K: Clone + PartialEq + Send + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
 {
     /// Constructs from a display name, a key, and a factory.
     pub fn new(
@@ -343,10 +343,10 @@ where
 
 impl<W, K> Node<W> for SubtreeSlot<W, K>
 where
-    K: Clone + PartialEq + Send + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
 {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        let Some(desired) = ctx.blackboard_ref().get(&self.key).cloned() else {
+        let Some(desired) = ctx.with_blackboard(|board| board.get(&self.key).cloned()) else {
             self.drop_active(ctx);
             return Status::Failure;
         };

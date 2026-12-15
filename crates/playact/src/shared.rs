@@ -1,20 +1,29 @@
 //! A blackboard that can be shared across behavior trees and threads.
 //!
-//! [`SharedBlackboard`] is a thin wrapper around `Arc<Mutex<Blackboard>>`. A call
-//! to [`SharedBlackboard::tick`] holds the lock for the entire tree tick, so:
-//! - multiple trees can share typed-key data;
-//! - do not lock the same `SharedBlackboard` again inside actions/conditions;
-//!   use `ctx.blackboard()` / `ctx.blackboard_ref()` instead. A reentrant
-//!   `lock`/`with`/`with_mut` during this thread's `tick` panics with a
+//! [`SharedBlackboard`] wraps `Arc<RwLock<Blackboard>>`. [`SharedBlackboard::tick`]
+//! no longer holds the board lock for the whole tick: nodes access the board
+//! through [`Context::with_blackboard`](crate::Context::with_blackboard) and
+//! [`Context::with_blackboard_mut`](crate::Context::with_blackboard_mut), which
+//! hold a read or write lock only for the duration of the closure. Multiple
+//! trees can therefore execute non-board work and read-only board closures
+//! concurrently, while write closures are serialized per board.
+//!
+//! Rules:
+//! - board closures should be short and must not tick children or re-enter the
+//!   same shared board; reentrant access on the same thread panics with a
 //!   diagnostic instead of deadlocking;
-//! - ticks from multiple threads are serialized by the blackboard lock.
+//! - raw `ctx.blackboard()` / `ctx.blackboard_ref()` are only valid on local
+//!   boards; using them in a shared tick panics;
+//! - all values in a shared blackboard must be `Send + Sync` (the `Blackboard`
+//!   API enforces this bound on every key).
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 thread_local! {
-    /// `SharedBlackboard` addresses whose lock is held by the current thread
-    /// through `with`/`with_mut`/`tick`/`abort`.
+    /// `SharedBlackboard` addresses currently entered by this thread through
+    /// closures or guards.
     static ACTIVE_BOARDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -31,12 +40,35 @@ impl Drop for ReentryGuard {
     }
 }
 
+fn board_is_active(id: usize) -> bool {
+    ACTIVE_BOARDS.with(|active| active.borrow().contains(&id))
+}
+
+fn ensure_board_not_active(id: usize) {
+    if board_is_active(id) {
+        panic!(
+            "SharedBlackboard is already locked on this thread; do not re-enter the same \
+             shared blackboard from an active board closure or guard"
+        );
+    }
+}
+
+fn enter_board(id: usize) -> ReentryGuard {
+    ACTIVE_BOARDS.with(|active| active.borrow_mut().push(id));
+    ReentryGuard(id)
+}
+
 use crate::blackboard::Blackboard;
 use crate::status::Status;
 use crate::time::Time;
 use crate::tree::BehaviorTree;
 
 /// A cloneable blackboard that can be shared across threads.
+///
+/// Read closures ([`SharedBlackboard::with`]) may run concurrently; write
+/// closures ([`SharedBlackboard::with_mut`]) and [`SharedBlackboard::lock`] are
+/// exclusive. Tree ticks acquire the lock only around each board access, never
+/// for the whole tick.
 ///
 /// # Example
 ///
@@ -48,11 +80,13 @@ use crate::tree::BehaviorTree;
 /// let shared = SharedBlackboard::new();
 ///
 /// let mut writer = BehaviorTree::new(Box::new(Action::<()>::new("write", |ctx| {
-///     ctx.blackboard().set(&HP, 10);
+///     ctx.with_blackboard_mut(|board| {
+///         board.set(&HP, 10);
+///     });
 ///     Status::Success
 /// })));
 /// let mut reader = BehaviorTree::new(Box::new(Condition::<()>::new("read", |ctx| {
-///     ctx.blackboard_ref().get(&HP) == Some(&10)
+///     ctx.with_blackboard(|board| board.get(&HP) == Some(&10))
 /// })));
 ///
 /// let mut world = ();
@@ -61,7 +95,7 @@ use crate::tree::BehaviorTree;
 /// ```
 #[derive(Clone, Default)]
 pub struct SharedBlackboard {
-    board: Arc<Mutex<Blackboard>>,
+    board: Arc<RwLock<Blackboard>>,
 }
 
 impl SharedBlackboard {
@@ -75,7 +109,7 @@ impl SharedBlackboard {
     #[must_use]
     pub fn from_board(board: Blackboard) -> Self {
         Self {
-            board: Arc::new(Mutex::new(board)),
+            board: Arc::new(RwLock::new(board)),
         }
     }
 
@@ -83,87 +117,148 @@ impl SharedBlackboard {
         Arc::as_ptr(&self.board) as usize
     }
 
-    fn ensure_not_reentrant(&self) {
-        let id = self.id();
-        if ACTIVE_BOARDS.with(|active| active.borrow().contains(&id)) {
-            panic!(
-                "SharedBlackboard is already locked on this thread; a node must use \
-                 ctx.blackboard()/ctx.blackboard_ref() instead of locking the shared board again"
-            );
-        }
-    }
-
-    fn enter(&self) -> ReentryGuard {
-        let id = self.id();
-        ACTIVE_BOARDS.with(|active| active.borrow_mut().push(id));
-        ReentryGuard(id)
-    }
-
-    /// Lock the blackboard. If the lock is poisoned, the inner data is recovered
-    /// and used.
+    /// Run a closure with read-only access while holding the shared read lock.
+    ///
+    /// Multiple `with` closures may execute concurrently on different threads.
     ///
     /// # Panics
     ///
-    /// Panics when called from inside this thread's
-    /// [`tick`](SharedBlackboard::tick), [`abort`](SharedBlackboard::abort),
-    /// [`with`](SharedBlackboard::with), or [`with_mut`](SharedBlackboard::with_mut)
-    /// on the same board; that reentrant lock would otherwise deadlock.
-    pub fn lock(&self) -> MutexGuard<'_, Blackboard> {
-        self.ensure_not_reentrant();
-        self.board
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    /// Panics when called reentrantly on the same thread while this board is
+    /// already entered through a closure or guard.
+    pub fn with<R>(&self, f: impl FnOnce(&Blackboard) -> R) -> R {
+        ensure_board_not_active(self.id());
+        let guard = self
+            .board
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _reentry = enter_board(self.id());
+        f(&guard)
     }
 
-    /// Try to lock the blackboard; returns `None` when the lock is already held.
+    /// Run a closure with mutable access while holding the exclusive write lock.
     ///
-    /// As with [`SharedBlackboard::lock`], a poisoned lock recovers the inner
-    /// data and keeps using it.
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, Blackboard>> {
-        match self.board.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
+    /// All mutations inside one closure are one atomic transaction with respect
+    /// to other trees.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called reentrantly on the same thread while this board is
+    /// already entered through a closure or guard.
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut Blackboard) -> R) -> R {
+        ensure_board_not_active(self.id());
+        let mut guard = self
+            .board
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _reentry = enter_board(self.id());
+        f(&mut guard)
+    }
+
+    /// Acquire the exclusive write guard.
+    ///
+    /// If the lock is poisoned, the inner data is recovered and used.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called reentrantly on the same thread while this board is
+    /// already entered through a closure or guard.
+    pub fn lock(&self) -> SharedWriteGuard<'_> {
+        ensure_board_not_active(self.id());
+        let guard = self
+            .board
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let reentry = enter_board(self.id());
+        SharedWriteGuard {
+            guard,
+            _reentry: reentry,
+        }
+    }
+
+    /// Try to acquire the exclusive write guard.
+    ///
+    /// Returns `None` when another thread holds the lock, when this board is
+    /// already entered on the current thread, or when a writer is active. A
+    /// poisoned lock recovers the inner data.
+    pub fn try_lock(&self) -> Option<SharedWriteGuard<'_>> {
+        if board_is_active(self.id()) {
+            return None;
+        }
+        match self.board.try_write() {
+            Ok(guard) => Some(SharedWriteGuard {
+                guard,
+                _reentry: enter_board(self.id()),
+            }),
+            Err(TryLockError::Poisoned(poison)) => Some(SharedWriteGuard {
+                guard: poison.into_inner(),
+                _reentry: enter_board(self.id()),
+            }),
             Err(TryLockError::WouldBlock) => None,
         }
     }
 
-    /// Run a closure with read-only access while holding the lock.
-    pub fn with<R>(&self, f: impl FnOnce(&Blackboard) -> R) -> R {
-        let board = self.lock();
-        let _guard = self.enter();
-        f(&board)
+    /// Acquire a shared read guard.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called reentrantly on the same thread while this board is
+    /// already entered through a closure or guard.
+    pub fn read_lock(&self) -> SharedReadGuard<'_> {
+        ensure_board_not_active(self.id());
+        let guard = self
+            .board
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let reentry = enter_board(self.id());
+        SharedReadGuard {
+            guard,
+            _reentry: reentry,
+        }
     }
 
-    /// Run a closure with mutable access while holding the lock.
-    pub fn with_mut<R>(&self, f: impl FnOnce(&mut Blackboard) -> R) -> R {
-        let mut board = self.lock();
-        let _guard = self.enter();
-        f(&mut board)
+    /// Try to acquire a shared read guard.
+    ///
+    /// Returns `None` when an exclusive writer is active or this board is
+    /// already entered on the current thread. A poisoned lock recovers the
+    /// inner data.
+    pub fn try_read_lock(&self) -> Option<SharedReadGuard<'_>> {
+        if board_is_active(self.id()) {
+            return None;
+        }
+        match self.board.try_read() {
+            Ok(guard) => Some(SharedReadGuard {
+                guard,
+                _reentry: enter_board(self.id()),
+            }),
+            Err(TryLockError::Poisoned(poison)) => Some(SharedReadGuard {
+                guard: poison.into_inner(),
+                _reentry: enter_board(self.id()),
+            }),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Tick a tree with the shared blackboard.
     ///
-    /// The lock covers the whole tick; the tree's own blackboard is not used for
-    /// this tick.
+    /// The board is locked only while a node executes a
+    /// `with_blackboard`/`with_blackboard_mut` closure, not for the whole tick.
+    /// The tree's own blackboard is not used for this tick.
     pub fn tick<W>(&self, tree: &mut BehaviorTree<W>, world: &mut W, time: Time) -> Status {
-        let mut board = self.lock();
-        let _guard = self.enter();
-        tree.tick_with_blackboard(world, time, &mut board)
+        tree.tick_with_shared_blackboard(world, time, self)
     }
 
     /// Abort a tree with the shared blackboard.
+    ///
+    /// Uses the same per-access lock semantics as [`SharedBlackboard::tick`].
     pub fn abort<W>(&self, tree: &mut BehaviorTree<W>, world: &mut W, time: Time) {
-        let mut board = self.lock();
-        let _guard = self.enter();
-        tree.abort_with_blackboard(world, time, &mut board);
+        tree.abort_with_shared_blackboard(world, time, self);
     }
 
     /// Recover the blackboard if this is the only remaining reference.
     #[must_use]
     pub fn into_inner(self) -> Option<Blackboard> {
-        Arc::try_unwrap(self.board).ok().map(|mutex| {
-            mutex
-                .into_inner()
+        Arc::try_unwrap(self.board).ok().map(|lock| {
+            lock.into_inner()
                 .unwrap_or_else(|poison| poison.into_inner())
         })
     }
@@ -172,6 +267,58 @@ impl SharedBlackboard {
 impl core::fmt::Debug for SharedBlackboard {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SharedBlackboard").finish_non_exhaustive()
+    }
+}
+
+/// Exclusive write guard returned by [`SharedBlackboard::lock`] and
+/// [`SharedBlackboard::try_lock`].
+pub struct SharedWriteGuard<'a> {
+    guard: RwLockWriteGuard<'a, Blackboard>,
+    _reentry: ReentryGuard,
+}
+
+impl Deref for SharedWriteGuard<'_> {
+    type Target = Blackboard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SharedWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl core::fmt::Debug for SharedWriteGuard<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedWriteGuard")
+            .field("board", &*self.guard)
+            .finish()
+    }
+}
+
+/// Shared read guard returned by [`SharedBlackboard::read_lock`] and
+/// [`SharedBlackboard::try_read_lock`].
+pub struct SharedReadGuard<'a> {
+    guard: RwLockReadGuard<'a, Blackboard>,
+    _reentry: ReentryGuard,
+}
+
+impl Deref for SharedReadGuard<'_> {
+    type Target = Blackboard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::fmt::Debug for SharedReadGuard<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedReadGuard")
+            .field("board", &*self.guard)
+            .finish()
     }
 }
 
@@ -191,11 +338,13 @@ mod tests {
         let shared = SharedBlackboard::new();
 
         let mut writer = BehaviorTree::new(Box::new(Action::<()>::new("write", |ctx| {
-            ctx.blackboard().set(&SHARED_VALUE, 42);
+            ctx.with_blackboard_mut(|board| {
+                board.set(&SHARED_VALUE, 42);
+            });
             Status::Success
         })));
         let mut reader = BehaviorTree::new(Box::new(Condition::<()>::new("read", |ctx| {
-            ctx.blackboard_ref().get(&SHARED_VALUE).copied() == Some(42)
+            ctx.with_blackboard(|board| board.get(&SHARED_VALUE).copied() == Some(42))
         })));
 
         let mut world = ();
@@ -240,30 +389,40 @@ mod tests {
     }
 
     #[test]
-    fn reentrant_lock_inside_tick_panics_instead_of_deadlocking() {
+    fn locking_shared_board_inside_tick_does_not_deadlock() {
         let shared = SharedBlackboard::new();
         let node_shared = shared.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
 
         std::thread::spawn(move || {
-            let mut tree = BehaviorTree::new(Box::new(Action::<()>::new("reenter", move |_ctx| {
-                node_shared.with(|_| {});
-                Status::Success
-            })));
+            let mut tree =
+                BehaviorTree::new(Box::new(Action::<()>::new("lock_inside", move |_ctx| {
+                    node_shared.with(|_| {});
+                    Status::Success
+                })));
             let mut world = ();
-            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                shared.tick(&mut tree, &mut world, Time::ZERO)
-            }))
-            .is_err();
-            let _ = sender.send(panicked);
+            let status = shared.tick(&mut tree, &mut world, Time::ZERO);
+            let _ = sender.send(status);
         });
 
-        let panicked = receiver
+        let status = receiver
             .recv_timeout(std::time::Duration::from_millis(500))
-            .expect(
-                "a reentrant lock must panic with a diagnostic instead of deadlocking the tick",
-            );
-        assert!(panicked, "the reentrant lock must panic");
+            .expect("tick must not hold the board lock for the whole tick");
+        assert_eq!(status, Status::Success);
+    }
+
+    #[test]
+    fn reentrant_access_inside_active_board_closure_panics() {
+        let shared = SharedBlackboard::new();
+        let nested = shared.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.with_mut(|_| {
+                // Calling any access method on the same board from inside an
+                // active board closure must panic instead of deadlocking.
+                nested.with(|_| {});
+            });
+        }));
+        assert!(result.is_err(), "reentrant access must panic");
     }
 
     #[test]

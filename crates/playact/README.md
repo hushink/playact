@@ -417,24 +417,38 @@ services; nested trees run their own services.
 
 ## Shared blackboard
 
-`SharedBlackboard` is `Arc<Mutex<Blackboard>>` for multiple trees or threads:
+`SharedBlackboard` is `Arc<RwLock<Blackboard>>` for multiple trees or threads.
+Ticks acquire the lock only around each node's board closure, not for the whole
+tick, so multiple trees can execute non-board work and read closures
+concurrently:
 
 ```rust
 let shared = SharedBlackboard::new();
-shared.tick(&mut tree_a, &mut world, time);
-shared.tick(&mut tree_b, &mut world, time);
+let writer = BehaviorTree::new(Box::new(Action::<()>::new("write", |ctx| {
+    ctx.with_blackboard_mut(|board| {
+        board.set(&TARGET, 7);
+    });
+    Status::Success
+})));
+shared.tick(&mut writer, &mut world, time);
 
 shared.with(|board| board.get(&TARGET).copied());
 shared.with_mut(|board| board.set(&TARGET, 7));
 ```
 
-> [!WARNING]
-> `tick` holds the lock for the whole tree tick. Inside nodes, use
-> `ctx.blackboard()` / `ctx.blackboard_ref()` — never lock the same
-> `SharedBlackboard` again, or the tick will deadlock.
+> [!IMPORTANT]
+> Nodes running on a shared board must use `ctx.with_blackboard(|board| ...)`
+> and `ctx.with_blackboard_mut(|board| ...)`; raw `ctx.blackboard()` /
+> `ctx.blackboard_ref()` are local-board-only and panic in shared mode. Keep
+> board closures short, do not tick children inside them, and never re-enter the
+> same shared board from an active closure or guard (reentrant access panics).
+> All blackboard values must be `Send + Sync`.
 
-`lock()`, `try_lock()`, `with()`, `with_mut()`, and `into_inner()` are available.
-Poisoned locks are recovered.
+`with()` takes a shared read lock (concurrent readers are allowed); `with_mut()`
+takes the exclusive write lock and makes all mutations in one closure an atomic
+transaction. `lock()` / `read_lock()` and their `try_*` variants return
+`SharedWriteGuard` / `SharedReadGuard`; `into_inner()` recovers the board when
+it is uniquely owned. Poisoned locks are recovered.
 
 ## Observability
 
@@ -1113,8 +1127,10 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 
 - `Node<W>: Send` and `BehaviorTree<W>: Send`; `Sync` is not required.
 - `W` does not need to be `Send`/`Sync`; the tree borrows `&mut W` only for a tick.
-- Blackboard values must be `Send + 'static`.
-- `SharedBlackboard` serializes multi-tree ticks with a mutex.
+- Blackboard values must be `Send + Sync + 'static` so `Blackboard` can be
+  shared safely; local boards stay lock-free.
+- `SharedBlackboard` locks only around each `with_blackboard` /
+  `with_blackboard_mut` closure (read/write lock), not for the whole tick.
 - Hot-reload callbacks only send events from a background thread; rebuild and tick run
   on the caller's thread.
 - Remote configuration requests run synchronously on the calling thread.

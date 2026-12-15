@@ -25,7 +25,7 @@ pub trait KeySpec: Send + Sync {
     fn remove(&self, board: &mut Blackboard);
 }
 
-impl<T: Send + 'static> KeySpec for Key<T> {
+impl<T: Send + Sync + 'static> KeySpec for Key<T> {
     fn name(&self) -> &'static str {
         Key::name(*self)
     }
@@ -110,12 +110,13 @@ impl<W> SubtreeContract<W> {
 impl<W> Node<W> for SubtreeContract<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if !self.active {
-            self.clear_outputs(ctx.blackboard());
+            ctx.with_blackboard_mut(|board| self.clear_outputs(board));
             self.active = true;
             self.child_running = false;
         }
 
-        if let Some(key) = self.missing_required(ctx.blackboard_ref()) {
+        let missing = ctx.with_blackboard(|board| self.missing_required(board));
+        if let Some(key) = missing {
             if self.child_running {
                 ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
                 self.child_running = false;
@@ -145,7 +146,7 @@ impl<W> Node<W> for SubtreeContract<W> {
             // Only a live activation owns the provided keys. After a terminal
             // status the outputs belong to whoever consumed or overwrote them,
             // so abort must leave them alone.
-            self.clear_outputs(ctx.blackboard());
+            ctx.with_blackboard_mut(|board| self.clear_outputs(board));
         }
         self.active = false;
         self.child_running = false;

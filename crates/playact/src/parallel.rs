@@ -2,9 +2,10 @@
 //!
 //! Each tree owns its blackboard and node state; as long as the worlds are
 //! independent, multiple trees can be ticked concurrently on scoped worker
-//! threads. Trees that share a [`crate::SharedBlackboard`] are serialized by
-//! that board's lock and should use the caller's own scheduling or a separate
-//! data-sharing mechanism.
+//! threads. Trees that share a [`crate::SharedBlackboard`] synchronize only
+//! around each board closure and can be driven concurrently with
+//! [`crate::SharedBlackboard::tick`]; `ParallelRunner` itself operates on trees
+//! with their own blackboards.
 
 use alloc::vec::Vec;
 use core::fmt;

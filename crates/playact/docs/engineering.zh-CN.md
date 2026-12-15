@@ -29,18 +29,25 @@
 
 ## SharedBlackboard 并发
 
-`SharedBlackboard::tick` 目前在整个 tick 期间持有一把互斥锁。这是节点 API 的
-结果：`Context::blackboard()` 返回 `&mut Blackboard`，`Blackboard::get` 返回
-指向内部值的引用；在保持这些签名且 `#![forbid(unsafe_code)]` 的前提下无法改为
-按 key 加锁。
+`SharedBlackboard` 包装 `Arc<RwLock<Blackboard>>`。树 tick 不再持有整 tick 的
+黑板锁。本地黑板保留无锁的 `&mut Blackboard` 快路径（`ctx.blackboard()` /
+`ctx.blackboard_ref()`）；共享黑板要求节点通过 `ctx.with_blackboard`（共享读锁）
+与 `ctx.with_blackboard_mut`（独占写锁）访问。锁只覆盖闭包执行期间，因此多棵树
+的非黑板逻辑与只读闭包可以并发执行；写闭包串行化并构成多 key 原子事务。在共享
+模式下裸调用 `ctx.blackboard()` / `ctx.blackboard_ref()` 会 panic，而不是绕过锁。
 
-当前可用的缓解方式：
+该设计的权衡：
 
-- 独立树各自持有黑板时使用 `ParallelRunner` 并行 tick。
-- 高频并行的 AI 路径避免共享同一黑板；线程间通过快照或命令缓冲区同步。
-
-移除粗粒度锁需要上下文级别的黑板句柄 API（用 guard 替代 `&mut Blackboard`），
-计划作为后续 minor 版本的破坏性变更处理。
+- 共享锁仍是黑板级而不是 per-key，因此写不同 key 仍会串行；优化重点是长 tick
+  与读多写少场景的并发重叠，而不是完全分片的写扩展。
+- 黑板值必须满足 `Send + Sync`（监听器也需 `Send + Sync`），使 `Blackboard` 可
+  作为 `Sync` 类型被并发读取；这是破坏性 API 变更。
+- 节点内的黑板闭包应保持简短，不能在闭包内 tick 子节点，也不能在活跃闭包/guard
+  中重入同一共享黑板；线程本地检测会 panic 而不是死锁。
+- 内置黑板节点、事件、scoped 子树、contract、`SubtreeSlot`、配置表达式、服务与
+  abort 路径均已迁移到闭包 API；运行在共享黑板上的自定义节点闭包需要同步迁移。
+- 完全独立黑板的多树仍使用 `ParallelRunner`；`SharedBlackboard::tick` 本身可以在
+  无外层整 tick 锁的情况下并发运行。
 
 ## 引擎 / ECS 集成评估
 

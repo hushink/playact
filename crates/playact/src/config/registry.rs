@@ -422,7 +422,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// is a build error.
     pub fn switch_key<K>(&mut self, key: Key<K>) -> Result<(), RegistryError>
     where
-        K: DeserializeOwned + Clone + PartialEq + Send + 'static,
+        K: DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
     {
         let name = String::from(key.name());
         ensure_name_available(&self.switch_keys, "switch key", &name)?;
@@ -471,7 +471,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// value is deserialized into `T` at build time.
     pub fn set_value_key<T>(&mut self, key: Key<T>) -> Result<(), RegistryError>
     where
-        T: DeserializeOwned + Clone + Send + 'static,
+        T: DeserializeOwned + Clone + Send + Sync + 'static,
     {
         let name = String::from(key.name());
         ensure_name_available(&self.set_value_keys, "set value key", &name)?;
@@ -565,7 +565,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// wrong type is a build error. `T` must implement [`PartialOrd`].
     pub fn compare_key<T>(&mut self, key: Key<T>) -> Result<(), RegistryError>
     where
-        T: DeserializeOwned + PartialOrd + Send + 'static,
+        T: DeserializeOwned + PartialOrd + Send + Sync + 'static,
     {
         let name = String::from(key.name());
         ensure_name_available(&self.compare_keys, "compare key", &name)?;
@@ -589,7 +589,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// The configuration refers to the key by its `EventKey::name()`.
     pub fn event_key<T>(&mut self, key: EventKey<T>) -> Result<(), RegistryError>
     where
-        T: Send + 'static,
+        T: Send + Sync + 'static,
     {
         let name = String::from(key.name());
         ensure_name_available(&self.event_keys, "event key", &name)?;
@@ -610,7 +610,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// The configuration refers to the key by its `BroadcastEventKey::name()`.
     pub fn broadcast_event_key<T>(&mut self, key: BroadcastEventKey<T>) -> Result<(), RegistryError>
     where
-        T: Clone + Send + 'static,
+        T: Clone + Send + Sync + 'static,
     {
         let name = String::from(key.name());
         ensure_name_available(&self.broadcast_event_keys, "broadcast event key", &name)?;
@@ -630,7 +630,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// The configuration refers to the key by its `Key::name()`.
     pub fn watch_key<T>(&mut self, key: Key<T>) -> Result<(), RegistryError>
     where
-        T: Send + 'static,
+        T: Send + Sync + 'static,
     {
         let name = String::from(key.name());
         ensure_name_available(&self.watch_keys, "watch key", &name)?;
@@ -1120,7 +1120,7 @@ impl<W: 'static> NodeRegistry<W> {
         description: impl Into<String>,
     ) -> Result<(), RegistryError>
     where
-        K: schemars::JsonSchema + Send + 'static,
+        K: schemars::JsonSchema + Send + Sync + 'static,
     {
         self.describe_key_value(NodeCategory::SwitchKey, key, description)
     }
@@ -1137,7 +1137,7 @@ impl<W: 'static> NodeRegistry<W> {
         description: impl Into<String>,
     ) -> Result<(), RegistryError>
     where
-        K: schemars::JsonSchema + Send + 'static,
+        K: schemars::JsonSchema + Send + Sync + 'static,
     {
         self.describe_key_value(NodeCategory::SetValueKey, key, description)
     }
@@ -1150,7 +1150,7 @@ impl<W: 'static> NodeRegistry<W> {
         description: impl Into<String>,
     ) -> Result<(), RegistryError>
     where
-        K: schemars::JsonSchema + Send + 'static,
+        K: schemars::JsonSchema + Send + Sync + 'static,
     {
         let name = String::from(key.name());
         self.ensure_describable(category, &name)?;
@@ -1447,9 +1447,7 @@ impl<W: 'static> NodeRegistry<W> {
             ));
         }
         Ok(Box::new(move |ctx: &Context<'_, W>| {
-            compiled
-                .eval_condition(ctx.blackboard_ref())
-                .unwrap_or(false)
+            ctx.with_blackboard(|board| compiled.eval_condition(board).unwrap_or(false))
         }))
     }
 

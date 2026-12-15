@@ -85,6 +85,26 @@ release branches.
 
 ### Changed
 
+- **Breaking: `SharedBlackboard` no longer holds a lock for the whole tick.**
+  It now wraps `Arc<RwLock<Blackboard>>`; nodes running on a shared board must
+  use the new `Context::with_blackboard(|board| ...)` (shared read lock) and
+  `Context::with_blackboard_mut(|board| ...)` (exclusive write transaction)
+  closures. Raw `ctx.blackboard()` / `ctx.blackboard_ref()` remain the
+  lock-free local-board fast path and panic in shared mode. Read closures run
+  concurrently, write closures are atomic per call, and reentrant access to the
+  same board panics instead of deadlocking. Built-in nodes, events, scoped
+  subtrees, contracts, `SubtreeSlot`, config expressions, services, and abort
+  paths were migrated. `SharedBlackboard::tick`/`abort` no longer take the board
+  lock around the tick; `BehaviorTree::tick_with_shared_blackboard` /
+  `abort_with_shared_blackboard` were added, `lock`/`try_lock` now return
+  `SharedWriteGuard`, and `read_lock`/`try_read_lock` return `SharedReadGuard`.
+- **Breaking: blackboard values and listeners are now `Send + Sync`.** `Key<T>`
+  and `Blackboard` methods require `T: Send + Sync + 'static`, and
+  `Blackboard::on_change` requires `FnMut(...) + Send + Sync`. This makes
+  `Blackboard: Sync` for concurrent shared reads. Migration for custom nodes on
+  a shared board: replace `ctx.blackboard()` / `ctx.blackboard_ref()` with
+  `ctx.with_blackboard_mut` / `ctx.with_blackboard`, keep closures short, and do
+  not tick children or re-enter the board inside a closure.
 - Blackboard hot path uses contiguous storage and reuses value boxes on
   overwrite, avoiding allocations when updating existing keys; `with_capacity`
   now preallocates.

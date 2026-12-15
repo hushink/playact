@@ -191,15 +191,16 @@ fn push_command(ctx: &mut Context<'_, World>, command: Command) {
 }
 ```
 
-`Key` 是 `Copy + Send + 'static`，运行时不用字符串查找。同名同类型的 key 共享
-槽位；用 `key!` 宏按模块路径加命名空间：
+`Key` 是 `Copy + Send + Sync + 'static`，黑板值必须满足 `Send + Sync`，运行时
+不用字符串查找。同名同类型的 key 共享槽位；用 `key!` 宏按模块路径加命名空间：
 
 ```rust
 static TARGET: Key<u32> = playact::key!("target");
 ```
 
-多棵树或跨线程共享状态时，使用 `SharedBlackboard` 配合 `tick_with_blackboard`；
-每棵树仍保留自己的节点状态。
+多棵树或跨线程共享状态时，使用 `SharedBlackboard`；每棵树仍保留自己的节点状态。
+在共享黑板上 tick 的树应通过 `ctx.with_blackboard` / `ctx.with_blackboard_mut`
+访问黑板。
 
 ## 6. 时间与有状态节点
 

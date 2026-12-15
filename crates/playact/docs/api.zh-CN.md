@@ -175,6 +175,9 @@ let t = Time::new(Duration::from_secs(1), Duration::from_millis(16));
 ## 2. 类型化黑板
 
 `Blackboard` 按类型与静态 key 名称存值。key 类型不匹配是编译错误，而不是运行时 downcast。
+Key 是 `Copy + Send + Sync + 'static`，黑板值必须实现 `Send + Sync`，以便黑板可以放在
+`SharedBlackboard` 后共享。本地树通过 `ctx.blackboard()` / `ctx.blackboard_ref()` 直接
+访问；共享黑板上的节点使用 `ctx.with_blackboard` / `ctx.with_blackboard_mut`。
 
 ```rust
 use playact::{Blackboard, Key};
@@ -237,7 +240,8 @@ let status = tree.tick(&mut world, Time::from_millis(0, 16));
 |---|---|
 | `new(root)`、`with_name(name)`、`name()` | 构造与命名 |
 | `tick(&mut world, time) -> Status` | 用内部黑板运行一帧 |
-| `tick_with_blackboard(&mut world, time, &mut board)` | 使用外部黑板 |
+| `tick_with_blackboard(&mut world, time, &mut board)` | 使用外部本地黑板 |
+| `tick_with_shared_blackboard(&mut world, time, &shared)` | 使用 `SharedBlackboard`（按访问加读写锁） |
 | `abort(&mut world, time)` | 放弃 Running 树：先 `abort` 再 `reset` |
 | `abort_with_blackboard(...)` | 外部黑板版本 |
 | `reset()` | 仅清空节点状态，不调用 `abort` |
@@ -1228,11 +1232,19 @@ impl Scan {
 
 ### D. 多智能体共享黑板
 
-用 `SharedBlackboard` 在多棵树之间共享类型化状态。每次 `tick` 会在该树 tick 期间加锁；
-`try_lock` 可检测竞争。
+用 `SharedBlackboard` 在多棵树之间共享类型化状态。tick 不再持有整 tick 的黑板锁：
+节点通过 `ctx.with_blackboard` 获取并发读锁，通过 `ctx.with_blackboard_mut` 执行
+独占写事务。多个智能体可以并行执行非黑板逻辑与只读闭包。在已进入的闭包或 guard
+中重入同一黑板会 panic。
 
 ```rust
 let shared = SharedBlackboard::new();
+let mut goblin_a = BehaviorTree::new(Box::new(Action::<World>::new("sense", |ctx| {
+    ctx.with_blackboard_mut(|board| {
+        board.set(&TARGET, 1);
+    });
+    Status::Success
+})));
 shared.tick(&mut goblin_a, &mut world, time);
 shared.tick(&mut goblin_b, &mut world, time);
 ```
@@ -1282,7 +1294,8 @@ shared.tick(&mut goblin_b, &mut world, time);
 
 - `TickSchedule` / `TickScheduler` 表达 LOD 与错峰 tick；`ParallelRunner` 与
   `tick_many` 在 scoped 工作线程上并行 tick 相互独立的 `(tree, world)`。
-  共享 `SharedBlackboard` 的树仍由该黑板锁串行化。
+  共享 `SharedBlackboard` 的树也可以并发运行：黑板使用读写锁，且只覆盖每次节点的
+  `with_blackboard`/`with_blackboard_mut` 闭包，而不是整个 tick。
 - `BehaviorTree::reseed` / `with_seed` 与 `random::derive_seed` 提供确定性的
   按实例随机种子；`Node::reseed` 供自定义节点向下传播。
 - `BehaviorTree::wake_hint()` 返回 `WakeHint`，描述需要轮询、定时还是事件唤醒。
@@ -1328,7 +1341,7 @@ shared.tick(&mut goblin_b, &mut world, time);
 | `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`OnChange` |
 | `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`TryAction`、`SetValue` |
 | `event` / `command` | `EventKey`、`BroadcastEventKey`、`EventSubscription`、`EventQueue`、`CommandBuffer` |
-| `async_action` / `shared` | `AsyncAction`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard` |
+| `async_action` / `shared` | `AsyncAction`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard`、`SharedReadGuard`、`SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`NodeIdSnapshot`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |

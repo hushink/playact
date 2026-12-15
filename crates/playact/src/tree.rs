@@ -109,6 +109,13 @@ pub struct BehaviorTree<W> {
     step_budget: usize,
 }
 
+enum TickBoard<'a> {
+    Own,
+    Local(&'a mut Blackboard),
+    #[cfg(feature = "std")]
+    Shared(&'a crate::shared::SharedBlackboard),
+}
+
 impl<W> BehaviorTree<W> {
     /// Builds from a root node; the default name is `BehaviorTree`.
     #[must_use]
@@ -299,6 +306,15 @@ impl<W> BehaviorTree<W> {
 
     /// Drives one logic frame.
     pub fn tick(&mut self, world: &mut W, time: Time) -> Status {
+        self.tick_with_board_source(world, time, TickBoard::Own)
+    }
+
+    fn tick_with_board_source(
+        &mut self,
+        world: &mut W,
+        time: Time,
+        source: TickBoard<'_>,
+    ) -> Status {
         let (status, hint) = {
             let Self {
                 root,
@@ -314,8 +330,22 @@ impl<W> BehaviorTree<W> {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+            let mut ctx = match source {
+                TickBoard::Own => Context::with_tracer_and_budget(
+                    world,
+                    blackboard,
+                    time,
+                    tracer_ref,
+                    *step_budget,
+                ),
+                TickBoard::Local(board) => {
+                    Context::with_tracer_and_budget(world, board, time, tracer_ref, *step_budget)
+                }
+                #[cfg(feature = "std")]
+                TickBoard::Shared(shared) => {
+                    Context::with_tracer_and_shared(world, shared, time, tracer_ref, *step_budget)
+                }
+            };
 
             let now = time.now;
             for (index, service) in services.iter_mut().enumerate() {
@@ -359,64 +389,39 @@ impl<W> BehaviorTree<W> {
         self.wake_hint
     }
 
-    /// Ticks with an external blackboard; intended for `SharedBlackboard` or
-    /// custom shared state.
+    /// Ticks with an external local blackboard.
     ///
     /// This tick does not use the tree's own blackboard, which stays untouched.
-    /// The tracer still applies. Do not switch blackboard sources while the
-    /// tree is Running: nodes may have cached blackboard data. To switch, first
-    /// `abort` and `reset` the whole tree.
+    /// The tracer still applies. Nodes may use `ctx.blackboard()` and
+    /// `ctx.blackboard_ref()` directly because this is a local, lock-free board.
+    /// For a [`crate::SharedBlackboard`] use [`BehaviorTree::tick_with_shared_blackboard`]
+    /// or [`crate::SharedBlackboard::tick`]. Do not switch blackboard sources
+    /// while the tree is Running: nodes may have cached blackboard data. To
+    /// switch, first `abort` and `reset` the whole tree.
     pub fn tick_with_blackboard(
         &mut self,
         world: &mut W,
         time: Time,
         blackboard: &mut Blackboard,
     ) -> Status {
-        let (status, hint) = {
-            let Self {
-                root,
-                tracer,
-                services,
-                service_status,
-                service_timings,
-                step_budget,
-                ..
-            } = self;
-            let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
-                Some(tracer) => Some(&mut **tracer),
-                None => None,
-            };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+        self.tick_with_board_source(world, time, TickBoard::Local(blackboard))
+    }
 
-            let now = time.now;
-            for (index, service) in services.iter_mut().enumerate() {
-                if !service_timings[index].due(now) {
-                    continue;
-                }
-                let mut service_ctx = ctx.service_context_for(index);
-                let service_status_value = service_ctx.tick_root(service);
-                service_status[index] = Some(service_status_value);
-                service_timings[index].mark_run(now);
-            }
-
-            let status = ctx.tick_root(root);
-            if !status.is_running() {
-                ctx.request_poll();
-            }
-            for timing in service_timings.iter() {
-                match timing.next_wake(now) {
-                    ServiceWake::Poll => ctx.request_poll(),
-                    ServiceWake::At(at) => ctx.wake_at(at),
-                }
-            }
-            let hint = ctx.wake_hint();
-            (status, hint)
-        };
-
-        self.last_status = Some(status);
-        self.wake_hint = hint;
-        status
+    /// Ticks with a [`crate::SharedBlackboard`].
+    ///
+    /// The board is locked only around each node's
+    /// `Context::with_blackboard` / `Context::with_blackboard_mut` closure, not
+    /// for the whole tick. Nodes using raw `ctx.blackboard()` or
+    /// `ctx.blackboard_ref()` panic in shared mode. The tree's own blackboard
+    /// stays untouched.
+    #[cfg(feature = "std")]
+    pub fn tick_with_shared_blackboard(
+        &mut self,
+        world: &mut W,
+        time: Time,
+        blackboard: &crate::shared::SharedBlackboard,
+    ) -> Status {
+        self.tick_with_board_source(world, time, TickBoard::Shared(blackboard))
     }
 
     /// Installs a deterministic base seed on every random node in the tree and
@@ -462,6 +467,10 @@ impl<W> BehaviorTree<W> {
     /// `Running` are also aborted, and all services are `reset`. A terminal
     /// tree has no Running subtree that needs cleanup.
     pub fn abort(&mut self, world: &mut W, time: Time) {
+        self.abort_with_board_source(world, time, TickBoard::Own);
+    }
+
+    fn abort_with_board_source(&mut self, world: &mut W, time: Time, source: TickBoard<'_>) {
         let root_running = self.last_status == Some(Status::Running);
 
         {
@@ -478,8 +487,22 @@ impl<W> BehaviorTree<W> {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+            let mut ctx = match source {
+                TickBoard::Own => Context::with_tracer_and_budget(
+                    world,
+                    blackboard,
+                    time,
+                    tracer_ref,
+                    *step_budget,
+                ),
+                TickBoard::Local(board) => {
+                    Context::with_tracer_and_budget(world, board, time, tracer_ref, *step_budget)
+                }
+                #[cfg(feature = "std")]
+                TickBoard::Shared(shared) => {
+                    Context::with_tracer_and_shared(world, shared, time, tracer_ref, *step_budget)
+                }
+            };
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
@@ -507,56 +530,28 @@ impl<W> BehaviorTree<W> {
         self.wake_hint = WakeHint::poll();
     }
 
-    /// Abandons the whole tree using an external blackboard; semantics match
-    /// [`BehaviorTree::abort`].
+    /// Abandons the whole tree using an external local blackboard; semantics
+    /// match [`BehaviorTree::abort`].
     pub fn abort_with_blackboard(
         &mut self,
         world: &mut W,
         time: Time,
         blackboard: &mut Blackboard,
     ) {
-        let root_running = self.last_status == Some(Status::Running);
+        self.abort_with_board_source(world, time, TickBoard::Local(blackboard));
+    }
 
-        {
-            let Self {
-                root,
-                tracer,
-                services,
-                service_status,
-                step_budget,
-                ..
-            } = self;
-            let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
-                Some(tracer) => Some(&mut **tracer),
-                None => None,
-            };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
-
-            if root_running {
-                ctx.abort_root(root, AbortReason::TreeAbort);
-            } else {
-                // A terminal root can still contain nested trees whose own
-                // services are Running; release those engine-managed services.
-                abort_terminal_children(root, &mut ctx);
-            }
-
-            for (index, service) in services.iter_mut().enumerate() {
-                let running = service_status[index] == Some(Status::Running);
-                let mut service_ctx = ctx.service_context_for(index);
-                if running {
-                    service.abort(&mut service_ctx);
-                }
-                service.reset();
-            }
-        }
-
-        self.service_status.fill(None);
-        for timing in &mut self.service_timings {
-            timing.reset();
-        }
-        self.last_status = None;
-        self.wake_hint = WakeHint::poll();
+    /// Abandons the whole tree using a [`crate::SharedBlackboard`]; semantics
+    /// match [`BehaviorTree::abort`], with the same per-access locking as
+    /// [`BehaviorTree::tick_with_shared_blackboard`].
+    #[cfg(feature = "std")]
+    pub fn abort_with_shared_blackboard(
+        &mut self,
+        world: &mut W,
+        time: Time,
+        blackboard: &crate::shared::SharedBlackboard,
+    ) {
+        self.abort_with_board_source(world, time, TickBoard::Shared(blackboard));
     }
 
     /// A structural description for debugging and visualization.
