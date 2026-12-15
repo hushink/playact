@@ -178,3 +178,66 @@ impl AsyncTask for ImmediateTask {
 
     fn cancel(&mut self) {}
 }
+
+#[test]
+fn builder_action_and_try_action_with_state_roundtrip() {
+    let state = Arc::new(Mutex::new(0_u32));
+    let tick_state = Arc::clone(&state);
+    let save_state = Arc::clone(&state);
+    let load_state = Arc::clone(&state);
+    let mut tree = BehaviorTreeBuilder::<()>::new("builder_state")
+        .action_with_state(
+            "count",
+            move |_| {
+                *tick_state.lock().expect("lock") += 1;
+                Status::Running
+            },
+            move || save_state.lock().expect("lock").to_le_bytes().to_vec(),
+            move |bytes: &[u8]| {
+                let Ok(array) = <[u8; 4]>::try_from(bytes) else {
+                    return false;
+                };
+                *load_state.lock().expect("lock") = u32::from_le_bytes(array);
+                true
+            },
+        )
+        .build()
+        .expect("tree");
+    let mut world = ();
+    tree.tick(&mut world, Time::ZERO);
+    let snapshot = tree.snapshot();
+    tree.tick(&mut world, Time::ZERO);
+    assert_eq!(*state.lock().expect("lock"), 2);
+    tree.restore(&snapshot).expect("restore");
+    assert_eq!(*state.lock().expect("lock"), 1);
+
+    let try_state = Arc::new(Mutex::new(9_u32));
+    let save_try = {
+        let try_state = Arc::clone(&try_state);
+        move || try_state.lock().expect("lock").to_le_bytes().to_vec()
+    };
+    let load_try = {
+        let try_state = Arc::clone(&try_state);
+        move |bytes: &[u8]| {
+            let Ok(array) = <[u8; 4]>::try_from(bytes) else {
+                return false;
+            };
+            *try_state.lock().expect("lock") = u32::from_le_bytes(array);
+            true
+        }
+    };
+    let mut try_tree = BehaviorTreeBuilder::<()>::new("try_state")
+        .try_action_with_state(
+            "try",
+            |_| Ok::<Status, &'static str>(Status::Success),
+            save_try,
+            load_try,
+        )
+        .build()
+        .expect("tree");
+    try_tree.tick(&mut world, Time::ZERO);
+    let snapshot = try_tree.snapshot();
+    *try_state.lock().expect("lock") = 1;
+    try_tree.restore(&snapshot).expect("restore");
+    assert_eq!(*try_state.lock().expect("lock"), 9);
+}

@@ -60,6 +60,15 @@ release branches.
   - Inspector shows blackboard contents and per-node parameter details.
   - `StatsTracer` aggregates statistics by `NodeId` (`nodes_by_id`).
   - `SampledTracer` wrapper for tracer sampling.
+  - `AsyncStatsTracer` / `AsyncStatsHandle` aggregate statistics on a
+    background worker with a bounded queue, dropped-event counter, and flush.
+- **Async task snapshots and drivers**
+  - `AsyncTask::save_state` / `load_state` hooks let `AsyncAction` snapshots
+    preserve in-flight task progress across tree snapshots/restores.
+  - `WakeDriver` / `WakeOutcome` build an event/timer-driven wait loop on top
+    of `WakeHint` and `WakeSignal` without losing notifications between ticks.
+  - Builder `action_with_state`, `try_action_with_state`, and
+    `async_action_with_state` expose closure state hooks directly.
 - **API consistency and tooling**
   - Builder `.switch`, `.switch_with_default`, `.contract`, `.identified`.
   - `bt!` macro covers the remaining built-in nodes.
@@ -71,8 +80,8 @@ release branches.
 - Blackboard hot path uses contiguous storage and reuses value boxes on
   overwrite, avoiding allocations when updating existing keys; `with_capacity`
   now preallocates.
-- Default MSRV lowered from Rust 1.95 to **Rust 1.92** (edition 2024), validated
-  across the workspace and in the CI matrix.
+- MSRV kept at Rust 1.95 (edition 2024); Rust 1.92 was evaluated and passes,
+  but the project deliberately retains the more aggressive 1.95 floor.
 
 ### Security
 

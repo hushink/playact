@@ -9,7 +9,7 @@ bundle、graph、diff 与声明式版本迁移。
 
 ## 要求
 
-- Rust 1.92（工作区 MSRV，edition 2024）。
+- Rust 1.95（工作区 MSRV，edition 2024）。
 - 工作区源码。
 
 ## 快速开始

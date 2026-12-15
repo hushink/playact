@@ -18,18 +18,20 @@ engineering assessments that do not fit in the user guide.
   signed snapshots wrap the exact payload bytes.
 - `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and clippy with
   `-D warnings` are part of CI on every supported platform.
-- MSRV policy: the workspace `rust-version` is 1.92. Raising it is treated as
-  a minor-release note, not a silent change; lowering it is validated on the
-  pinned CI toolchain.
+- MSRV policy: the workspace `rust-version` is 1.95, intentionally kept
+  aggressive (close to current stable) so the codebase can use edition 2024,
+  let-chains, and recent standard-library APIs without compatibility shims.
+  Raising it is treated as a minor-release note, not a silent change; CI pins
+  the MSRV toolchain so changes are visible.
 
-## MSRV evaluation (1.92)
+## MSRV evaluation
 
-The previous MSRV was Rust 1.95. `cargo +1.92.0 check --workspace
---all-features` succeeds with the locked dependency set and the codebase uses
-no features newer than 1.92 (edition 2024 and let-chains are within the
-range). The workspace `rust-version` and CI matrix were lowered to 1.92.
-Dependency updates may raise the practical minimum; CI pins the MSRV toolchain
-so such changes fail visibly.
+The workspace was checked against Rust 1.92 with the locked dependency set and
+compiles, but the project deliberately keeps **Rust 1.95** as its MSRV. The
+more aggressive floor avoids carrying compatibility shims and allows newer
+language/library features; projects on older toolchains should pin a Playact
+release that matches their toolchain. Dependency updates may still raise the
+practical minimum; CI pins the MSRV toolchain so such changes fail visibly.
 
 ## Shared blackboard concurrency
 
@@ -66,6 +68,9 @@ without changing the synchronous `Node::tick` contract.
 - `SampledTracer` forwards every Nth event for low-overhead logging;
   sampling can drop `Enter`/`Exit` pairs, so it is intended for coarse tracing
   rather than precise timing.
+- `AsyncStatsTracer` sends owned events through a bounded channel to a
+  background worker; `AsyncStatsHandle::flush` drains queued events before a
+  snapshot and `dropped_events` reports overflow.
 - Service and scoped-subtree traces use `trace::SERVICE_PATH_PREFIX` followed
   by the service index. Scoped subtrees keep the parent node's path prefix.
 
@@ -103,6 +108,8 @@ CI enforces deterministic structural performance gates today:
 
 - `tests/blackboard_alloc.rs` asserts overwrites reuse storage without
   allocation and `with_capacity` preallocates.
+- `tests/tick_alloc.rs` asserts a tree tick without a tracer performs zero
+  allocations.
 - CI builds and runs the microbenchmark suite so harness regressions fail the
   build.
 

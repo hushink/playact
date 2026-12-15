@@ -15,15 +15,17 @@
   签名快照对原始载荷字节签名。
 - `#![forbid(unsafe_code)]`、`#![deny(missing_docs)]` 与 `-D warnings` 的
   clippy 是每个支持平台 CI 的一部分。
-- MSRV 策略：工作区 `rust-version` 为 1.92。提高 MSRV 需要在 minor 发布说明中
-  标注，不能静默变更；降低 MSRV 需要在固定工具链的 CI 上验证。
+- MSRV 策略：工作区 `rust-version` 为 1.95，有意保持激进（贴近当前 stable），
+  以便直接使用 edition 2024、let-chains 与较新的标准库 API，而不维护兼容垫片。
+  提高 MSRV 需要在 minor 发布说明中标注，不能静默变更；CI 固定 MSRV 工具链使这类
+  变化可见。
 
-## MSRV 评估（1.92）
+## MSRV 评估
 
-此前 MSRV 为 Rust 1.95。在锁定依赖集下，`cargo +1.92.0 check --workspace
---all-features` 通过，代码没有使用高于 1.92 的语言特性（edition 2024 与
-let-chains 均在支持范围内）。因此工作区 `rust-version` 与 CI 矩阵已降至
-1.92。后续依赖升级可能抬高实际最低版本；CI 固定 MSRV 工具链使这类变化可见。
+工作区在锁定依赖集下用 Rust 1.92 也能通过构建，但项目有意保持 **Rust 1.95**
+作为 MSRV：更激进的下限可避免维护兼容垫片，并允许使用更新的语言/标准库特性；
+仍停留在旧工具链的项目应固定到匹配其工具链的 Playact 版本。后续依赖升级仍可能
+抬高实际最低版本；CI 固定 MSRV 工具链使这类变化可见。
 
 ## SharedBlackboard 并发
 
@@ -54,6 +56,9 @@ let-chains 均在支持范围内）。因此工作区 `rust-version` 与 CI 矩�
   按稳定身份聚合。
 - `SampledTracer` 每 N 个事件转发一次，适合低开销日志；采样可能丢失成对的
   `Enter`/`Exit`，因此不适合精确计时。
+- `AsyncStatsTracer` 通过有界 channel 把 owned 事件交给后台线程聚合；
+  `AsyncStatsHandle::flush` 用于读取完整快照前排空队列，`dropped_events` 报告
+  溢出丢弃数量。
 - Service 与 scoped 子树 trace 使用 `trace::SERVICE_PATH_PREFIX` 加服务索引；
   scoped 子树保留父节点路径前缀。
 
@@ -83,6 +88,7 @@ C ABI 需要为泛型于 `W` 的引擎设计不透明 world/命令协议、错�
 CI 目前执行确定性结构性能门禁：
 
 - `tests/blackboard_alloc.rs` 断言覆盖已有槽位不分配且 `with_capacity` 预分配。
+- `tests/tick_alloc.rs` 断言未安装 tracer 时树 tick 零分配。
 - CI 构建并运行微基准套件，保证基准自身回归会导致构建失败。
 
 由于共享托管 runner 的硬件差异，不在其上强制绝对延迟阈值；数值回归预算建议

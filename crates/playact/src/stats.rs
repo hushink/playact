@@ -15,12 +15,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::node::{Kind, NodeId};
 use crate::status::Status;
-use crate::trace::{TraceEvent, Tracer};
+use crate::time::Time;
+use crate::trace::{AbortReason, TraceEvent, Tracer};
 use crate::tree::{BehaviorTree, TreeDescription};
 
 /// Accumulated statistics for a single node.
@@ -574,6 +578,300 @@ impl Tracer for StatsTracer {
                 }
             }
         }
+    }
+}
+
+enum OwnedTraceEvent {
+    Enter {
+        id: Option<NodeId>,
+        name: String,
+        kind: Kind,
+        path: Vec<usize>,
+    },
+    Exit {
+        id: Option<NodeId>,
+        name: String,
+        kind: Kind,
+        path: Vec<usize>,
+        status: Status,
+    },
+    Abort {
+        id: Option<NodeId>,
+        name: String,
+        kind: Kind,
+        path: Vec<usize>,
+    },
+    Error {
+        id: Option<NodeId>,
+        name: String,
+        kind: Kind,
+        path: Vec<usize>,
+    },
+}
+
+impl OwnedTraceEvent {
+    fn from_event(event: TraceEvent<'_>) -> Self {
+        match event {
+            TraceEvent::Enter {
+                id,
+                name,
+                kind,
+                path,
+                ..
+            } => Self::Enter {
+                id: id.cloned(),
+                name: String::from(name),
+                kind,
+                path: path.to_vec(),
+            },
+            TraceEvent::Exit {
+                id,
+                name,
+                kind,
+                path,
+                status,
+                ..
+            } => Self::Exit {
+                id: id.cloned(),
+                name: String::from(name),
+                kind,
+                path: path.to_vec(),
+                status,
+            },
+            TraceEvent::Abort {
+                id,
+                name,
+                kind,
+                path,
+                ..
+            } => Self::Abort {
+                id: id.cloned(),
+                name: String::from(name),
+                kind,
+                path: path.to_vec(),
+            },
+            TraceEvent::Error {
+                id,
+                name,
+                kind,
+                path,
+                ..
+            } => Self::Error {
+                id: id.cloned(),
+                name: String::from(name),
+                kind,
+                path: path.to_vec(),
+            },
+        }
+    }
+}
+
+fn apply_owned(stats: &mut StatsTracer, event: OwnedTraceEvent) {
+    match event {
+        OwnedTraceEvent::Enter {
+            id,
+            name,
+            kind,
+            path,
+        } => stats.event(TraceEvent::Enter {
+            id: id.as_ref(),
+            name: &name,
+            kind,
+            path: &path,
+            time: Time::ZERO,
+        }),
+        OwnedTraceEvent::Exit {
+            id,
+            name,
+            kind,
+            path,
+            status,
+        } => stats.event(TraceEvent::Exit {
+            id: id.as_ref(),
+            name: &name,
+            kind,
+            path: &path,
+            status,
+            time: Time::ZERO,
+        }),
+        OwnedTraceEvent::Abort {
+            id,
+            name,
+            kind,
+            path,
+        } => stats.event(TraceEvent::Abort {
+            id: id.as_ref(),
+            name: &name,
+            kind,
+            path: &path,
+            reason: AbortReason::Preempted,
+            time: Time::ZERO,
+        }),
+        OwnedTraceEvent::Error {
+            id,
+            name,
+            kind,
+            path,
+        } => stats.event(TraceEvent::Error {
+            id: id.as_ref(),
+            name: &name,
+            kind,
+            path: &path,
+            message: "",
+            time: Time::ZERO,
+        }),
+    }
+}
+
+enum WorkerMessage {
+    Event(OwnedTraceEvent),
+    Flush(mpsc::Sender<()>),
+}
+
+struct AsyncStatsControl {
+    sender: SyncSender<WorkerMessage>,
+    dropped: AtomicU64,
+    stats: StatsTracer,
+    worker_alive: bool,
+}
+
+/// A [`StatsTracer`] that aggregates events asynchronously on a background
+/// thread.
+///
+/// `event` only sends an owned event through a bounded channel and never
+/// touches the statistics maps on the tick thread. If the queue is full, the
+/// event is dropped and counted in [`AsyncStatsHandle::dropped_events`]; call
+/// [`AsyncStatsHandle::flush`] before reading a complete snapshot.
+pub struct AsyncStatsTracer {
+    control: Arc<AsyncStatsControl>,
+}
+
+impl AsyncStatsTracer {
+    /// Creates a tracer with the default bounded queue capacity (1024).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    /// Creates a tracer whose bounded queue holds at most `capacity` events.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(capacity.max(1));
+        let stats = StatsTracer::new();
+        let worker_stats = stats.clone();
+        let worker_alive = thread::Builder::new()
+            .name(String::from("playact-stats"))
+            .spawn(move || {
+                let mut worker_stats = worker_stats;
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        WorkerMessage::Event(event) => apply_owned(&mut worker_stats, event),
+                        WorkerMessage::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            })
+            .is_ok();
+        Self {
+            control: Arc::new(AsyncStatsControl {
+                sender,
+                dropped: AtomicU64::new(0),
+                stats,
+                worker_alive,
+            }),
+        }
+    }
+
+    /// Returns a handle for reading statistics and flushing pending events.
+    #[must_use]
+    pub fn handle(&self) -> AsyncStatsHandle {
+        AsyncStatsHandle {
+            control: Arc::clone(&self.control),
+        }
+    }
+}
+
+impl Default for AsyncStatsTracer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for AsyncStatsTracer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AsyncStatsTracer")
+            .field("worker_alive", &self.control.worker_alive)
+            .field("dropped", &self.control.dropped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Tracer for AsyncStatsTracer {
+    fn event(&mut self, event: TraceEvent<'_>) {
+        let owned = OwnedTraceEvent::from_event(event);
+        if !self.control.worker_alive {
+            apply_owned(&mut self.control.stats.clone(), owned);
+            return;
+        }
+        match self.control.sender.try_send(WorkerMessage::Event(owned)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.control.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(WorkerMessage::Event(event))) => {
+                apply_owned(&mut self.control.stats.clone(), event);
+            }
+            Err(TrySendError::Disconnected(WorkerMessage::Flush(_))) => {}
+        }
+    }
+}
+
+/// Reader handle for [`AsyncStatsTracer`].
+///
+/// Cloning the handle keeps the aggregation worker alive until the last handle
+/// and tracer are dropped.
+#[derive(Clone)]
+pub struct AsyncStatsHandle {
+    control: Arc<AsyncStatsControl>,
+}
+
+impl AsyncStatsHandle {
+    /// The statistics snapshot reader populated by the background worker.
+    #[must_use]
+    pub fn stats(&self) -> StatsTracer {
+        self.control.stats.clone()
+    }
+
+    /// Number of events dropped because the bounded queue was full.
+    #[must_use]
+    pub fn dropped_events(&self) -> u64 {
+        self.control.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Waits until every event already queued has been aggregated.
+    pub fn flush(&self) {
+        if !self.control.worker_alive {
+            return;
+        }
+        let (reply, wait) = mpsc::channel();
+        if self
+            .control
+            .sender
+            .send(WorkerMessage::Flush(reply))
+            .is_ok()
+        {
+            let _ = wait.recv();
+        }
+    }
+}
+
+impl core::fmt::Debug for AsyncStatsHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AsyncStatsHandle")
+            .field("worker_alive", &self.control.worker_alive)
+            .field("dropped", &self.control.dropped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
     }
 }
 

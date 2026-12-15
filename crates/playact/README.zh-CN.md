@@ -6,7 +6,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` 是行为树**引擎库**，不是游戏框架。它只认识 `Status`、`Node`、
@@ -40,7 +40,7 @@
 playact = "0.3"
 ```
 
-最低 Rust 版本：**1.92**（edition 2024）。
+最低 Rust 版本：**1.95**（edition 2024）。
 
 初次使用？请先读[入门指南](docs/guide.zh-CN.md)：从第一棵树开始，覆盖配置、
 热重载、远程配置、快照与迁移。
@@ -1115,7 +1115,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 - `tests/docs_links.rs` 校验 README 与 `docs/` 中的相对 Markdown 链接，跳过外链与
   代码块。
 - `benches/engine.rs` 是零第三方依赖的微基准，覆盖 tick、黑板、构建与 describe。
-- CI 覆盖 stable 与 MSRV 1.92、Linux、Windows 与 macOS、嵌入式 no_std 检查，以及各
+- CI 覆盖 stable 与 MSRV 1.95、Linux、Windows 与 macOS、嵌入式 no_std 检查，以及各
   feature 组合的零警告构建。
 
 ## License

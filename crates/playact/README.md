@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md) · [Guide](docs/guide.md) · [API guid
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` is a behavior-tree **engine library**, not a game framework. It knows only
@@ -44,7 +44,7 @@ commands, and configuration parameter types stay on your side of the boundary.
 playact = "0.3"
 ```
 
-MSRV: **Rust 1.92** (edition 2024).
+MSRV: **Rust 1.95** (edition 2024).
 
 New to `playact`? The [onboarding guide](docs/guide.md) builds a first tree, then
 covers configuration, hot reload, remote config, snapshots, and migrations.
@@ -1188,7 +1188,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
   `docs/` resolve, skipping external URLs and fenced code.
 - `benches/engine.rs` is a dependency-free microbenchmark suite for tick paths,
   blackboard access, construction, and describe output.
-- CI runs stable and MSRV 1.92 on Linux, Windows, and macOS, an embedded no_std check,
+- CI runs stable and MSRV 1.95 on Linux, Windows, and macOS, an embedded no_std check,
   and warning-free builds for individual feature combinations.
 
 ## License

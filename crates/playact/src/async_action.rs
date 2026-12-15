@@ -90,7 +90,11 @@ fn global_pool() -> &'static ThreadPool {
 use crate::context::Context;
 use crate::leaf::StateHooks;
 use crate::node::{Kind, Node};
+use crate::snapshot::state;
 use crate::status::Status;
+
+const ASYNC_STATE_MAGIC: &[u8; 4] = b"PAAS";
+const ASYNC_STATE_VERSION: u8 = 1;
 
 /// A runtime-agnostic async task handle.
 ///
@@ -104,6 +108,24 @@ pub trait AsyncTask: Send {
     /// Requests cancellation. The engine drops the task afterwards;
     /// implementations should be idempotent.
     fn cancel(&mut self);
+
+    /// Exports in-flight task state for snapshots.
+    ///
+    /// The default returns `None`, meaning the task's progress cannot be
+    /// serialized (snapshot restore starts a fresh task from the start
+    /// closure). Implementations that return `Some` must also implement
+    /// [`AsyncTask::load_state`].
+    fn save_state(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Restores state produced by [`AsyncTask::save_state`].
+    ///
+    /// Returns whether the state was accepted. Called when a restored
+    /// [`AsyncAction`] recreates its task on the next tick.
+    fn load_state(&mut self, _state: &[u8]) -> bool {
+        false
+    }
 }
 
 /// A cooperative cancellation signal.
@@ -360,6 +382,7 @@ pub struct AsyncAction<W> {
     start: StartFn<W>,
     task: Option<Box<dyn AsyncTask>>,
     state: Option<StateHooks>,
+    pending_task_state: Option<Vec<u8>>,
 }
 
 impl<W> AsyncAction<W> {
@@ -373,6 +396,7 @@ impl<W> AsyncAction<W> {
             start: Box::new(start),
             task: None,
             state: None,
+            pending_task_state: None,
         }
     }
 
@@ -386,8 +410,10 @@ impl<W> AsyncAction<W> {
     /// Registers callbacks that export and restore closure/surrounding state
     /// for snapshots; see [`crate::Action::with_state`].
     ///
-    /// The in-flight [`AsyncTask`] itself is not serialized: after a restore,
-    /// the next tick starts a fresh task from the start closure.
+    /// If the active [`AsyncTask`] implements [`AsyncTask::save_state`], its
+    /// in-flight state is saved alongside the user state and restored when the
+    /// next tick recreates the task. A task that does not implement task
+    /// snapshots starts fresh after a restore.
     #[must_use]
     pub fn with_state<S, L>(mut self, save: S, load: L) -> Self
     where
@@ -397,12 +423,67 @@ impl<W> AsyncAction<W> {
         self.state = Some(StateHooks::new(save, load));
         self
     }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        if self.task.is_none() && self.pending_task_state.is_none() {
+            return self.state.as_ref().map(StateHooks::save);
+        }
+        let user = self.state.as_ref().map(StateHooks::save);
+        let task = self
+            .task
+            .as_ref()
+            .and_then(|task| task.save_state())
+            .or_else(|| self.pending_task_state.clone());
+        let payload = state::encode(&(ASYNC_STATE_VERSION, user, task));
+        let mut bytes = Vec::with_capacity(ASYNC_STATE_MAGIC.len() + payload.len());
+        bytes.extend_from_slice(ASYNC_STATE_MAGIC);
+        bytes.extend_from_slice(&payload);
+        Some(bytes)
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.starts_with(ASYNC_STATE_MAGIC) {
+            let Some((version, user, task)) = state::decode::<(u8, Option<Vec<u8>>, Option<Vec<u8>>)>(
+                &bytes[ASYNC_STATE_MAGIC.len()..],
+            ) else {
+                return false;
+            };
+            if version != ASYNC_STATE_VERSION {
+                return false;
+            }
+            if let Some(user) = user {
+                let Some(hooks) = &mut self.state else {
+                    return false;
+                };
+                if !hooks.load(&user) {
+                    return false;
+                }
+            }
+            if let Some(mut active) = self.task.take() {
+                active.cancel();
+            }
+            self.pending_task_state = task;
+            true
+        } else {
+            match &mut self.state {
+                Some(hooks) => hooks.load(bytes),
+                None => false,
+            }
+        }
+    }
 }
 
 impl<W> Node<W> for AsyncAction<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if self.task.is_none() {
-            self.task = Some((self.start)(ctx));
+            let mut task = (self.start)(ctx);
+            if let Some(pending) = self.pending_task_state.take()
+                && !task.load_state(&pending)
+            {
+                task.cancel();
+                return Status::Failure;
+            }
+            self.task = Some(task);
         }
 
         let status = match &mut self.task {
@@ -418,12 +499,14 @@ impl<W> Node<W> for AsyncAction<W> {
     }
 
     fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
         }
     }
 
     fn reset(&mut self) {
+        self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
         }
@@ -438,22 +521,19 @@ impl<W> Node<W> for AsyncAction<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        self.state.as_ref().map(StateHooks::save)
+        self.encode_state()
     }
 
     fn load_own_state(&mut self, state: &[u8]) -> bool {
-        match &mut self.state {
-            Some(hooks) => hooks.load(state),
-            None => false,
-        }
+        self.decode_state(state)
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        self.save_own_state()
+        self.encode_state()
     }
 
     fn load_state(&mut self, state: &[u8]) -> bool {
-        self.load_own_state(state)
+        self.decode_state(state)
     }
 }
 

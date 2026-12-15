@@ -10,7 +10,7 @@ version migrations.
 
 ## Requirements
 
-- Rust 1.92 (workspace MSRV, edition 2024).
+- Rust 1.95 (workspace MSRV, edition 2024).
 - A checkout of the workspace.
 
 ## Quick start

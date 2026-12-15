@@ -249,7 +249,7 @@ pub use snapshot::{
 #[cfg(feature = "snapshot-serde")]
 pub use snapshot::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
 #[cfg(feature = "std")]
-pub use stats::{NodeStats, StatsTracer};
+pub use stats::{AsyncStatsHandle, AsyncStatsTracer, NodeStats, StatsTracer};
 pub use status::Status;
 pub use subtree::{SubtreeFactory, SubtreeSlot};
 #[cfg(feature = "test-util")]
@@ -258,7 +258,7 @@ pub use time::Time;
 pub use trace::{AbortReason, MultiTracer, SampledTracer, TraceEvent, Tracer};
 pub use tree::{BehaviorTree, NodePath, TreeDescription};
 #[cfg(feature = "std")]
-pub use wake::WakeSignal;
+pub use wake::{WakeDriver, WakeOutcome, WakeSignal};
 
 #[cfg(feature = "tracing")]
 pub use trace::TracingTracer;

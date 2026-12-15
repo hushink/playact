@@ -197,6 +197,25 @@ where
         self.push_node(Box::new(Action::new(name, f)))
     }
 
+    /// Appends a closure action whose captured state participates in snapshots.
+    ///
+    /// `save` returns the closure's state bytes; `load` restores them and
+    /// returns whether the bytes were accepted. See [`Action::with_state`].
+    pub fn action_with_state<F, Sv, Ld>(
+        self,
+        name: impl Into<String>,
+        f: F,
+        save: Sv,
+        load: Ld,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+        Sv: Fn() -> Vec<u8> + Send + 'static,
+        Ld: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.push_node(Box::new(Action::new(name, f).with_state(save, load)))
+    }
+
     /// Appends a fallible action.
     ///
     /// On `Err`, the error is reported through the installed tracer and the
@@ -207,6 +226,24 @@ where
         E: core::fmt::Display + Send + 'static,
     {
         self.push_node(Box::new(TryAction::new(name, f)))
+    }
+
+    /// Appends a fallible action whose captured state participates in
+    /// snapshots; see [`TryAction::with_state`].
+    pub fn try_action_with_state<F, E, Sv, Ld>(
+        self,
+        name: impl Into<String>,
+        f: F,
+        save: Sv,
+        load: Ld,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Result<Status, E> + Send + 'static,
+        E: core::fmt::Display + Send + 'static,
+        Sv: Fn() -> Vec<u8> + Send + 'static,
+        Ld: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.push_node(Box::new(TryAction::new(name, f).with_state(save, load)))
     }
 
     /// Appends an async/remote action.
@@ -220,6 +257,25 @@ where
         F: for<'a> FnMut(&mut Context<'a, W>) -> Box<dyn AsyncTask> + Send + 'static,
     {
         self.push_node(Box::new(AsyncAction::new(name, start)))
+    }
+
+    /// Appends an async/remote action with snapshot state hooks.
+    #[cfg(feature = "std")]
+    pub fn async_action_with_state<F, Sv, Ld>(
+        self,
+        name: impl Into<String>,
+        start: F,
+        save: Sv,
+        load: Ld,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Box<dyn AsyncTask> + Send + 'static,
+        Sv: Fn() -> Vec<u8> + Send + 'static,
+        Ld: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.push_node(Box::new(
+            AsyncAction::new(name, start).with_state(save, load),
+        ))
     }
 
     /// Appends a read-only condition.
