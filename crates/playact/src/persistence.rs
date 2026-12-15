@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blackboard::{Blackboard, Key};
+use crate::snapshot::{RestoreError, TreeSnapshot};
+use crate::time::Time;
+use crate::tree::BehaviorTree;
 
 /// Current blackboard snapshot format version.
 pub const BLACKBOARD_SNAPSHOT_VERSION: u32 = 1;
@@ -183,6 +186,108 @@ impl fmt::Debug for BlackboardCodec {
         f.debug_struct("BlackboardCodec")
             .field("keys", &self.keys.keys().collect::<Vec<_>>())
             .finish()
+    }
+}
+
+/// A combined checkpoint of tree node state and the tree's blackboard.
+///
+/// Saves both layers through the tree's [`TreeSnapshot`] and a
+/// [`BlackboardCodec`]. Convertible to/from JSON when the `snapshot-serde`
+/// feature is also enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "snapshot-serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Checkpoint {
+    /// Snapshot of node state (root and services).
+    pub tree: TreeSnapshot,
+    /// Encoded registered blackboard values.
+    pub blackboard: Vec<u8>,
+}
+
+/// Errors produced while restoring a [`Checkpoint`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CheckpointError {
+    /// Tree node state could not be restored.
+    Restore(RestoreError),
+    /// Blackboard values could not be encoded or decoded.
+    Blackboard(BlackboardCodecError),
+}
+
+impl fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Restore(error) => write!(f, "checkpoint tree restore failed: {error}"),
+            Self::Blackboard(error) => write!(f, "checkpoint blackboard failed: {error}"),
+        }
+    }
+}
+
+impl Error for CheckpointError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Restore(error) => Some(error),
+            Self::Blackboard(error) => Some(error),
+        }
+    }
+}
+
+impl<W> BehaviorTree<W> {
+    /// Captures the whole tree state: node state and registered blackboard
+    /// values from the tree's own blackboard.
+    pub fn save_checkpoint(
+        &self,
+        codec: &BlackboardCodec,
+    ) -> Result<Checkpoint, BlackboardCodecError> {
+        Ok(Checkpoint {
+            tree: self.snapshot(),
+            blackboard: codec.encode(self.blackboard())?,
+        })
+    }
+
+    /// Restores a checkpoint atomically where possible.
+    ///
+    /// The blackboard payload is validated against a scratch blackboard before
+    /// the tree snapshot is applied, so malformed payloads leave the tree and
+    /// board untouched. On success both node state and blackboard values are
+    /// restored.
+    pub fn restore_checkpoint(
+        &mut self,
+        codec: &BlackboardCodec,
+        checkpoint: &Checkpoint,
+    ) -> Result<(), CheckpointError> {
+        self.restore_checkpoint_inner(codec, checkpoint, None)
+    }
+
+    /// Like [`BehaviorTree::restore_checkpoint`], but clamps absolute node
+    /// timestamps to `now` after restoring (see
+    /// [`BehaviorTree::restore_at`]).
+    pub fn restore_checkpoint_at(
+        &mut self,
+        codec: &BlackboardCodec,
+        checkpoint: &Checkpoint,
+        now: Time,
+    ) -> Result<(), CheckpointError> {
+        self.restore_checkpoint_inner(codec, checkpoint, Some(now))
+    }
+
+    fn restore_checkpoint_inner(
+        &mut self,
+        codec: &BlackboardCodec,
+        checkpoint: &Checkpoint,
+        now: Option<Time>,
+    ) -> Result<(), CheckpointError> {
+        let mut scratch = Blackboard::new();
+        codec
+            .decode(&mut scratch, &checkpoint.blackboard)
+            .map_err(CheckpointError::Blackboard)?;
+        let restored = match now {
+            Some(now) => self.restore_at(&checkpoint.tree, now),
+            None => self.restore(&checkpoint.tree),
+        };
+        restored.map_err(CheckpointError::Restore)?;
+        codec
+            .decode(self.blackboard_mut(), &checkpoint.blackboard)
+            .map_err(CheckpointError::Blackboard)
     }
 }
 

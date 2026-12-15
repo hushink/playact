@@ -632,6 +632,53 @@ impl<W> BehaviorTree<W> {
         result
     }
 
+    /// Replaces the node with stable identity `id` with `replacement`.
+    ///
+    /// The old subtree is abandoned (`abort` then `reset`) using the supplied
+    /// world and time, and returned. Abort callbacks of subtrees that were not
+    /// running are still invoked, so implementations must be idempotent. Both
+    /// the root tree and service nodes are searched; nodes hidden inside a
+    /// dynamic `SubtreeSlot` are not, because their shape is runtime-defined.
+    ///
+    /// Returns `None` when no node in the tree, its children, or its services
+    /// carries `id`; the tree and `replacement` are left untouched in that case
+    /// (the replacement is dropped).
+    pub fn replace_subtree(
+        &mut self,
+        id: &NodeId,
+        replacement: BoxedNode<W>,
+        world: &mut W,
+        time: Time,
+    ) -> Option<BoxedNode<W>> {
+        let Self {
+            root,
+            blackboard,
+            tracer,
+            services,
+            step_budget,
+            ..
+        } = self;
+        let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
+            Some(tracer) => Some(&mut **tracer),
+            None => None,
+        };
+        let mut ctx =
+            Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+
+        let mut replacement = replacement;
+        match replace_node(&mut *root, id, replacement, &mut ctx) {
+            Ok(old) => return Some(old),
+            Err(returned) => replacement = returned,
+        }
+        for service in services.iter_mut() {
+            match replace_node(service, id, replacement, &mut ctx) {
+                Ok(old) => return Some(old),
+                Err(returned) => replacement = returned,
+            }
+        }
+        None
+    }
+
     /// Extracts the root node so the tree can be reused as a subtree.
     ///
     /// Note: this discards the blackboard, tracer, and service nodes, but keeps
@@ -855,6 +902,27 @@ fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>)
     for child in node.children_mut() {
         abort_terminal_children(child, ctx);
     }
+}
+
+fn replace_node<W>(
+    node: &mut BoxedNode<W>,
+    id: &NodeId,
+    mut replacement: BoxedNode<W>,
+    ctx: &mut Context<'_, W>,
+) -> Result<BoxedNode<W>, BoxedNode<W>> {
+    if node.id() == Some(id) {
+        let mut old = core::mem::replace(node, replacement);
+        old.abort(ctx);
+        old.reset();
+        return Ok(old);
+    }
+    for child in node.children_mut() {
+        match replace_node(child, id, replacement, ctx) {
+            Ok(old) => return Ok(old),
+            Err(returned) => replacement = returned,
+        }
+    }
+    Err(replacement)
 }
 
 fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {

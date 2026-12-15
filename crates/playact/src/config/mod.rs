@@ -656,6 +656,9 @@ pub enum SpecNode {
     /// Instantiates a registered code-built subtree template.
     ///
     /// The template must be registered with [`NodeRegistry::subtree`].
+    /// Declaring any of `inputs`/`outputs`/`input_mappings`/`output_mappings`
+    /// wraps the instantiated subtree in a scoped blackboard boundary, passing
+    /// runtime blackboard values through ports.
     Subtree {
         /// Display name.
         #[serde(default)]
@@ -665,6 +668,18 @@ pub enum SpecNode {
         /// Template parameters.
         #[serde(default)]
         params: Value,
+        /// Keys copied from the parent blackboard into the subtree scope.
+        #[serde(default)]
+        inputs: Vec<String>,
+        /// Keys copied from the subtree scope back to the parent blackboard.
+        #[serde(default)]
+        outputs: Vec<String>,
+        /// Parent-to-child key name mappings for inputs.
+        #[serde(default)]
+        input_mappings: Vec<KeyMappingSpec>,
+        /// Child-to-parent key name mappings for outputs.
+        #[serde(default)]
+        output_mappings: Vec<KeyMappingSpec>,
     },
     /// Custom node.
     Custom {

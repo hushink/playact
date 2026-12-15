@@ -88,6 +88,7 @@ fn global_pool() -> &'static ThreadPool {
 }
 
 use crate::context::Context;
+use crate::leaf::StateHooks;
 use crate::node::{Kind, Node};
 use crate::status::Status;
 
@@ -358,6 +359,7 @@ pub struct AsyncAction<W> {
     name: String,
     start: StartFn<W>,
     task: Option<Box<dyn AsyncTask>>,
+    state: Option<StateHooks>,
 }
 
 impl<W> AsyncAction<W> {
@@ -370,6 +372,7 @@ impl<W> AsyncAction<W> {
             name: name.into(),
             start: Box::new(start),
             task: None,
+            state: None,
         }
     }
 
@@ -377,6 +380,21 @@ impl<W> AsyncAction<W> {
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// Registers callbacks that export and restore closure/surrounding state
+    /// for snapshots; see [`crate::Action::with_state`].
+    ///
+    /// The in-flight [`AsyncTask`] itself is not serialized: after a restore,
+    /// the next tick starts a fresh task from the start closure.
+    #[must_use]
+    pub fn with_state<S, L>(mut self, save: S, load: L) -> Self
+    where
+        S: Fn() -> Vec<u8> + Send + 'static,
+        L: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.state = Some(StateHooks::new(save, load));
         self
     }
 }
@@ -417,6 +435,25 @@ impl<W> Node<W> for AsyncAction<W> {
 
     fn kind(&self) -> Kind {
         Kind::AsyncAction
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.state.as_ref().map(StateHooks::save)
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        match &mut self.state {
+            Some(hooks) => hooks.load(state),
+            None => false,
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.save_own_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.load_own_state(state)
     }
 }
 

@@ -179,7 +179,10 @@ pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 pub use parallel::{ParallelRunner, tick_many};
 pub use schedule::{TickSchedule, TickScheduler};
 #[cfg(feature = "blackboard-serde")]
-pub use persistence::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError};
+pub use persistence::{
+    BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint,
+    CheckpointError,
+};
 pub use reload::ReloadReport;
 #[cfg(feature = "remote-config")]
 pub use remote_config::{
@@ -187,7 +190,7 @@ pub use remote_config::{
     ResponseVerifier,
 };
 #[cfg(feature = "trace-record")]
-pub use replay::{TraceDiff, TraceRecord, TraceRecorder};
+pub use replay::{ReplayMismatch, Scenario, ScenarioFrame, TraceDiff, TraceRecord, TraceRecorder};
 /// Re-exported for deriving parameter schemas with
 /// [`config::NodeRegistry::describe_params`].
 #[cfg(feature = "schema")]

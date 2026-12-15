@@ -596,14 +596,37 @@ fn build_node<W: 'static>(
             name,
             template,
             params,
+            inputs,
+            outputs,
+            input_mappings,
+            output_mappings,
         } => {
             let node = ctx
                 .registry
                 .build_subtree(template, params)
                 .map_err(|error| error.at(path))?;
-            match name {
-                Some(name) => Ok(Box::new(Named::new(name.clone(), node))),
-                None => Ok(node),
+            let has_ports = !inputs.is_empty()
+                || !outputs.is_empty()
+                || !input_mappings.is_empty()
+                || !output_mappings.is_empty();
+            if has_ports {
+                let scoped = build_scoped_with_ports(
+                    ctx.registry,
+                    path,
+                    name.clone(),
+                    "Subtree",
+                    inputs,
+                    outputs,
+                    input_mappings,
+                    output_mappings,
+                    node,
+                )?;
+                Ok(Box::new(scoped))
+            } else {
+                match name {
+                    Some(name) => Ok(Box::new(Named::new(name.clone(), node))),
+                    None => Ok(node),
+                }
             }
         }
         SpecNode::Custom {
@@ -631,52 +654,17 @@ fn build_node<W: 'static>(
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
-            let mut node = ScopedSubtree::new(
-                name.clone().unwrap_or_else(|| String::from("Scoped")),
+            let node = build_scoped_with_ports(
+                ctx.registry,
+                path,
+                name.clone(),
+                "Scoped",
+                inputs,
+                outputs,
+                input_mappings,
+                output_mappings,
                 child,
-            );
-            for (index, key) in inputs.iter().enumerate() {
-                let key = ctx
-                    .registry
-                    .resolve_scoped_key(key)
-                    .map_err(|error| error.at(format!("{path}.inputs[{index}]")))?;
-                node = node.input(key);
-            }
-            for (index, mapping) in input_mappings.iter().enumerate() {
-                let mapping_path = format!("{path}.input_mappings[{index}]");
-                let from = ctx
-                    .registry
-                    .resolve_scoped_key(&mapping.from)
-                    .map_err(|error| error.at(format!("{mapping_path}.from")))?;
-                let to = ctx
-                    .registry
-                    .resolve_scoped_key(&mapping.to)
-                    .map_err(|error| error.at(format!("{mapping_path}.to")))?;
-                node = node.input_mapped(from, to).map_err(|error| {
-                    scoped_mapping_error(error).at(mapping_path.clone())
-                })?;
-            }
-            for (index, key) in outputs.iter().enumerate() {
-                let key = ctx
-                    .registry
-                    .resolve_scoped_key(key)
-                    .map_err(|error| error.at(format!("{path}.outputs[{index}]")))?;
-                node = node.output(key);
-            }
-            for (index, mapping) in output_mappings.iter().enumerate() {
-                let mapping_path = format!("{path}.output_mappings[{index}]");
-                let from = ctx
-                    .registry
-                    .resolve_scoped_key(&mapping.from)
-                    .map_err(|error| error.at(format!("{mapping_path}.from")))?;
-                let to = ctx
-                    .registry
-                    .resolve_scoped_key(&mapping.to)
-                    .map_err(|error| error.at(format!("{mapping_path}.to")))?;
-                node = node.output_mapped(from, to).map_err(|error| {
-                    scoped_mapping_error(error).at(mapping_path.clone())
-                })?;
-            }
+            )?;
             Ok(Box::new(node))
         }
         SpecNode::Contract {
@@ -839,6 +827,60 @@ fn scoped_mapping_error(error: crate::error::BuildError) -> ConfigBuildError {
             message: other.to_string(),
         }),
     }
+}
+
+fn build_scoped_with_ports<W: 'static>(
+    registry: &NodeRegistry<W>,
+    path: &str,
+    name: Option<String>,
+    default_name: &str,
+    inputs: &[String],
+    outputs: &[String],
+    input_mappings: &[super::KeyMappingSpec],
+    output_mappings: &[super::KeyMappingSpec],
+    child: BoxedNode<W>,
+) -> Result<ScopedSubtree<W>, ConfigBuildError> {
+    let mut node = ScopedSubtree::new(
+        name.unwrap_or_else(|| String::from(default_name)),
+        child,
+    );
+    for (index, key) in inputs.iter().enumerate() {
+        let key = registry
+            .resolve_scoped_key(key)
+            .map_err(|error| error.at(format!("{path}.inputs[{index}]")))?;
+        node = node.input(key);
+    }
+    for (index, mapping) in input_mappings.iter().enumerate() {
+        let mapping_path = format!("{path}.input_mappings[{index}]");
+        let from = registry
+            .resolve_scoped_key(&mapping.from)
+            .map_err(|error| error.at(format!("{mapping_path}.from")))?;
+        let to = registry
+            .resolve_scoped_key(&mapping.to)
+            .map_err(|error| error.at(format!("{mapping_path}.to")))?;
+        node = node.input_mapped(from, to).map_err(|error| {
+            scoped_mapping_error(error).at(mapping_path.clone())
+        })?;
+    }
+    for (index, key) in outputs.iter().enumerate() {
+        let key = registry
+            .resolve_scoped_key(key)
+            .map_err(|error| error.at(format!("{path}.outputs[{index}]")))?;
+        node = node.output(key);
+    }
+    for (index, mapping) in output_mappings.iter().enumerate() {
+        let mapping_path = format!("{path}.output_mappings[{index}]");
+        let from = registry
+            .resolve_scoped_key(&mapping.from)
+            .map_err(|error| error.at(format!("{mapping_path}.from")))?;
+        let to = registry
+            .resolve_scoped_key(&mapping.to)
+            .map_err(|error| error.at(format!("{mapping_path}.to")))?;
+        node = node.output_mapped(from, to).map_err(|error| {
+            scoped_mapping_error(error).at(mapping_path.clone())
+        })?;
+    }
+    Ok(node)
 }
 
 fn with_name<N>(node: N, name: &Option<String>) -> N

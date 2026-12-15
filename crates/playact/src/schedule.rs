@@ -78,15 +78,18 @@ impl TickSchedule {
 ///
 /// let mut scheduler = TickScheduler::new();
 /// let every_tick = scheduler.register(TickSchedule::every(NonZeroU64::new(1).unwrap()));
-/// let every_three = scheduler.register(TickSchedule::every(NonZeroU64::new(3).unwrap()));
+/// let staggered = scheduler.register(TickSchedule::with_offset(
+///     NonZeroU64::new(3).unwrap(),
+///     1,
+/// ));
 ///
-/// for frame in 0..3 {
-///     let due: Vec<usize> = scheduler.due_slots().collect();
-///     if frame == 0 {
-///         assert_eq!(due, vec![every_tick]);
-///     }
-///     scheduler.advance();
-/// }
+/// assert_eq!(scheduler.due_slots().collect::<Vec<_>>(), vec![every_tick]);
+/// scheduler.advance();
+/// assert_eq!(
+///     scheduler.due_slots().collect::<Vec<_>>(),
+///     vec![every_tick, staggered]
+/// );
+/// scheduler.advance();
 /// ```
 #[derive(Debug, Default)]
 pub struct TickScheduler {

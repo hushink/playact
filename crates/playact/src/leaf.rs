@@ -20,6 +20,34 @@ type TryTickFn<W, E> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) -> Result<Stat
 type AbortFn<W> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) + Send>;
 type ResetFn = Box<dyn FnMut() + Send>;
 type PredicateFn<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> bool + Send>;
+type SaveStateFn = Box<dyn Fn() -> Vec<u8> + Send>;
+type LoadStateFn = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
+pub(crate) struct StateHooks {
+    save: SaveStateFn,
+    load: LoadStateFn,
+}
+
+impl StateHooks {
+    pub(crate) fn new<S, L>(save: S, load: L) -> Self
+    where
+        S: Fn() -> Vec<u8> + Send + 'static,
+        L: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        Self {
+            save: Box::new(save),
+            load: Box::new(load),
+        }
+    }
+
+    pub(crate) fn save(&self) -> Vec<u8> {
+        (self.save)()
+    }
+
+    pub(crate) fn load(&mut self, bytes: &[u8]) -> bool {
+        (self.load)(bytes)
+    }
+}
 
 /// Closure-based action node.
 ///
@@ -28,12 +56,15 @@ type PredicateFn<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> bool + Send>;
 ///
 /// Use [`Action::with_abort`] when external side effects need cleanup, and
 /// [`Action::with_reset`] when the closure's internal state needs resetting.
-/// The engine calls both at the corresponding lifecycle points.
+/// The engine calls both at the corresponding lifecycle points. Because a
+/// closure's captures are invisible to the engine, use [`Action::with_state`]
+/// to include closure state in tree snapshots.
 pub struct Action<W> {
     name: String,
     tick: TickFn<W>,
     abort: Option<AbortFn<W>>,
     reset: Option<ResetFn>,
+    state: Option<StateHooks>,
 }
 
 impl<W> Action<W> {
@@ -47,6 +78,7 @@ impl<W> Action<W> {
             tick: Box::new(tick),
             abort: None,
             reset: None,
+            state: None,
         }
     }
 
@@ -76,6 +108,21 @@ impl<W> Action<W> {
         self.reset = Some(Box::new(reset));
         self
     }
+
+    /// Registers callbacks that export and restore the closure's captured
+    /// state for snapshots.
+    ///
+    /// The save callback returns the node's own state bytes; the load callback
+    /// receives those bytes and returns whether they were accepted.
+    #[must_use]
+    pub fn with_state<S, L>(mut self, save: S, load: L) -> Self
+    where
+        S: Fn() -> Vec<u8> + Send + 'static,
+        L: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.state = Some(StateHooks::new(save, load));
+        self
+    }
 }
 
 impl<W> Node<W> for Action<W> {
@@ -101,6 +148,25 @@ impl<W> Node<W> for Action<W> {
 
     fn kind(&self) -> Kind {
         Kind::Action
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.state.as_ref().map(StateHooks::save)
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        match &mut self.state {
+            Some(hooks) => hooks.load(state),
+            None => false,
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.save_own_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.load_own_state(state)
     }
 }
 
@@ -407,6 +473,7 @@ impl<W, T: Clone + Send + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
 pub struct TryAction<W, E> {
     name: String,
     tick: TryTickFn<W, E>,
+    state: Option<StateHooks>,
 }
 
 impl<W, E> TryAction<W, E>
@@ -421,6 +488,7 @@ where
         Self {
             name: name.into(),
             tick: Box::new(tick),
+            state: None,
         }
     }
 
@@ -428,6 +496,18 @@ where
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// Registers callbacks that export and restore the closure's captured
+    /// state for snapshots; see [`Action::with_state`].
+    #[must_use]
+    pub fn with_state<S, L>(mut self, save: S, load: L) -> Self
+    where
+        S: Fn() -> Vec<u8> + Send + 'static,
+        L: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.state = Some(StateHooks::new(save, load));
         self
     }
 }
@@ -452,6 +532,25 @@ where
 
     fn kind(&self) -> Kind {
         Kind::TryAction
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.state.as_ref().map(StateHooks::save)
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        match &mut self.state {
+            Some(hooks) => hooks.load(state),
+            None => false,
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.save_own_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.load_own_state(state)
     }
 }
 

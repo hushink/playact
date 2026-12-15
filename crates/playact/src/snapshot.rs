@@ -657,7 +657,18 @@ fn restore_node_by_id<W>(
 }
 
 /// Compact binary encoding/decoding of node state.
-pub(crate) mod state {
+///
+/// Custom nodes can use this module to implement
+/// [`Node::save_own_state`](crate::Node::save_own_state),
+/// [`Node::load_own_state`](crate::Node::load_own_state),
+/// [`Node::save_state`](crate::Node::save_state), and
+/// [`Node::load_state`](crate::Node::load_state) without pulling in a
+/// serialization dependency. Implement [`Codec`] for a custom state type and
+/// call [`encode`] / [`decode`]. Built-in codecs cover primitive integers,
+/// `bool`, `usize`, `String`, [`Duration`](core::time::Duration), `Option`,
+/// `Vec`, and tuples up to five elements.
+pub mod state {
+    use alloc::string::String;
     use alloc::vec::Vec;
     use core::time::Duration;
 
@@ -665,13 +676,17 @@ pub(crate) mod state {
     /// triggering huge allocations.
     const MAX_ITEMS: usize = 1 << 20;
 
-    pub(crate) fn encode<T: Codec>(value: &T) -> Vec<u8> {
+    /// Encodes `value` into a new byte buffer.
+    #[must_use]
+    pub fn encode<T: Codec>(value: &T) -> Vec<u8> {
         let mut out = Vec::new();
         value.encode(&mut out);
         out
     }
 
-    pub(crate) fn decode<T: Codec>(bytes: &[u8]) -> Option<T> {
+    /// Decodes a complete value from `bytes`; trailing bytes are rejected.
+    #[must_use]
+    pub fn decode<T: Codec>(bytes: &[u8]) -> Option<T> {
         let mut reader = Reader { bytes, pos: 0 };
         let value = T::decode(&mut reader)?;
         if reader.pos == bytes.len() {
@@ -681,19 +696,24 @@ pub(crate) mod state {
         }
     }
 
-    pub(crate) trait Codec: Sized {
+    /// Binary encoding for one node-state value.
+    pub trait Codec: Sized {
+        /// Appends the wire representation of `self` to `out`.
         fn encode(&self, out: &mut Vec<u8>);
 
+        /// Reads a value from `reader`, returning `None` on invalid input.
         fn decode(reader: &mut Reader<'_>) -> Option<Self>;
     }
 
-    pub(crate) struct Reader<'a> {
+    /// A bounds-checked cursor over encoded state bytes.
+    pub struct Reader<'a> {
         bytes: &'a [u8],
         pos: usize,
     }
 
     impl<'a> Reader<'a> {
-        fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        /// Reads the next `len` bytes.
+        pub fn take(&mut self, len: usize) -> Option<&'a [u8]> {
             let end = self.pos.checked_add(len)?;
             let bytes = self.bytes.get(self.pos..end)?;
             self.pos = end;
@@ -701,19 +721,23 @@ pub(crate) mod state {
         }
 
         /// Bytes left to decode.
-        fn remaining(&self) -> usize {
+        #[must_use]
+        pub fn remaining(&self) -> usize {
             self.bytes.len().saturating_sub(self.pos)
         }
 
-        fn u8(&mut self) -> Option<u8> {
+        /// Reads one byte.
+        pub fn u8(&mut self) -> Option<u8> {
             Some(*self.take(1)?.first()?)
         }
 
-        fn u32(&mut self) -> Option<u32> {
+        /// Reads a little-endian `u32`.
+        pub fn u32(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
         }
 
-        fn u64(&mut self) -> Option<u64> {
+        /// Reads a little-endian `u64`.
+        pub fn u64(&mut self) -> Option<u64> {
             Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
         }
     }
@@ -728,6 +752,17 @@ pub(crate) mod state {
         }
     }
 
+    impl Codec for u16 {
+        fn encode(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.to_le_bytes());
+        }
+
+        fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+            let bytes: [u8; 2] = reader.take(2)?.try_into().ok()?;
+            Some(u16::from_le_bytes(bytes))
+        }
+    }
+
     impl Codec for u32 {
         fn encode(&self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.to_le_bytes());
@@ -735,6 +770,22 @@ pub(crate) mod state {
 
         fn decode(reader: &mut Reader<'_>) -> Option<Self> {
             reader.u32()
+        }
+    }
+
+    impl Codec for String {
+        fn encode(&self, out: &mut Vec<u8>) {
+            (self.len() as u64).encode(out);
+            out.extend_from_slice(self.as_bytes());
+        }
+
+        fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+            let len = usize::try_from(reader.u64()?).ok()?;
+            if len > MAX_ITEMS || len > reader.remaining() {
+                return None;
+            }
+            let bytes = reader.take(len)?;
+            core::str::from_utf8(bytes).ok().map(String::from)
         }
     }
 
