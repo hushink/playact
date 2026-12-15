@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use playact::{TraceDiff, TraceRecorder};
 use serde::Serialize;
 
-use crate::lint::display_path;
 use crate::Outcome;
+use crate::lint::display_path;
 
 pub(crate) const REPLAY_USAGE: &str = "\
 usage: playact replay [--json] EXPECTED ACTUAL
@@ -30,8 +30,7 @@ pub(crate) fn replay_command(arguments: Vec<OsString>) -> Result<Outcome, Box<dy
     let mut json = false;
     let mut options_done = false;
     let mut paths: Vec<PathBuf> = Vec::new();
-    let mut arguments = arguments.into_iter();
-    while let Some(argument) = arguments.next() {
+    for argument in arguments {
         if !options_done {
             match argument.to_str() {
                 Some("-h" | "--help") => {
@@ -91,10 +90,7 @@ pub(crate) fn replay_command(arguments: Vec<OsString>) -> Result<Outcome, Box<dy
             println!("  actual:   {actual_record:?}");
         }
     } else {
-        println!(
-            "traces match ({} events)",
-            report.expected_events
-        );
+        println!("traces match ({} events)", report.expected_events);
     }
 
     Ok(if matches {

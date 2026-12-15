@@ -190,9 +190,20 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
     let kind = node.kind.to_string();
     let node_kind = &node.kind;
     match kind.as_str() {
-        "action" | "condition" | "wait" | "set_value" | "raw" | "try_action"
-        | "async_action" | "wait_until" | "wait_for_event" | "wait_for_broadcast_event"
-        | "switch" | "switch_with_default" | "weighted_random_selector" | "utility_selector"
+        "action"
+        | "condition"
+        | "wait"
+        | "set_value"
+        | "raw"
+        | "try_action"
+        | "async_action"
+        | "wait_until"
+        | "wait_for_event"
+        | "wait_for_broadcast_event"
+        | "switch"
+        | "switch_with_default"
+        | "weighted_random_selector"
+        | "utility_selector"
         | "subtree" => {
             let args = require_args(node)?;
             reject_children(node)?;

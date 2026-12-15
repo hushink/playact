@@ -6,7 +6,11 @@ use playact::prelude::*;
 static BUS: BroadcastEventKey<u32> = BroadcastEventKey::new("test.broadcast.bus");
 static OTHER: BroadcastEventKey<u32> = BroadcastEventKey::new("test.broadcast.other");
 
-fn with_ctx<R>(world: &mut (), board: &mut Blackboard, f: impl FnOnce(&mut Context<'_, ()>) -> R) -> R {
+fn with_ctx<R>(
+    world: &mut (),
+    board: &mut Blackboard,
+    f: impl FnOnce(&mut Context<'_, ()>) -> R,
+) -> R {
     let mut ctx = Context::new(world, board, Time::ZERO);
     f(&mut ctx)
 }
@@ -17,16 +21,10 @@ fn subscriptions_receive_future_events_independently() {
     let mut board = Blackboard::new();
 
     let mut early = with_ctx(&mut world, &mut board, |ctx| BUS.subscribe(ctx));
-    BUS.publish(
-        &mut Context::new(&mut world, &mut board, Time::ZERO),
-        1,
-    );
+    BUS.publish(&mut Context::new(&mut world, &mut board, Time::ZERO), 1);
 
     let mut late = with_ctx(&mut world, &mut board, |ctx| BUS.subscribe(ctx));
-    BUS.publish(
-        &mut Context::new(&mut world, &mut board, Time::ZERO),
-        2,
-    );
+    BUS.publish(&mut Context::new(&mut world, &mut board, Time::ZERO), 2);
 
     let ctx = Context::new(&mut world, &mut board, Time::ZERO);
     assert_eq!(early.next(&ctx), Some(1));
@@ -63,14 +61,11 @@ fn bounded_channel_drops_oldest_events_for_slow_subscribers() {
 
 #[test]
 fn wait_node_works_with_multiple_waiters_in_parallel() {
-    let tree_result = BehaviorTreeBuilder::<()>::new("waiters").parallel(
-        Threshold::All,
-        Threshold::Any,
-        |b| {
+    let tree_result =
+        BehaviorTreeBuilder::<()>::new("waiters").parallel(Threshold::All, Threshold::Any, |b| {
             b.wait_for_broadcast_event(BUS)
                 .wait_for_broadcast_event(BUS)
-        },
-    );
+        });
     let mut tree = tree_result.build().expect("tree");
     let mut world = ();
     assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Running);

@@ -1,0 +1,89 @@
+# 工程说明与评估
+
+[English](engineering.md)
+
+本文记录版本与稳定性约定、MSRV 策略，以及不适合放进用户指南的工程评估。
+
+## 版本与稳定性
+
+- 项目采用 1.0 之前的语义化版本（`0.x`）：minor 版本可能包含破坏性变更，
+  patch 版本用于修复与兼容性新增。破坏性变更必须在变更日志中明确说明。
+- 通过 feature 保持核心精简：使用默认 feature 的 `playact` 没有第三方依赖，
+  关闭 `std` 后可在 `no_std + alloc` 上构建。
+- 序列化格式带有显式版本并在加载时校验：`TreeSpec` 顶层有 `version` 与
+  `ConfigMigrator`；`TreeSnapshot`、`NodeIdSnapshot` 与黑板载荷都有版本；
+  签名快照对原始载荷字节签名。
+- `#![forbid(unsafe_code)]`、`#![deny(missing_docs)]` 与 `-D warnings` 的
+  clippy 是每个支持平台 CI 的一部分。
+- MSRV 策略：工作区 `rust-version` 为 1.92。提高 MSRV 需要在 minor 发布说明中
+  标注，不能静默变更；降低 MSRV 需要在固定工具链的 CI 上验证。
+
+## MSRV 评估（1.92）
+
+此前 MSRV 为 Rust 1.95。在锁定依赖集下，`cargo +1.92.0 check --workspace
+--all-features` 通过，代码没有使用高于 1.92 的语言特性（edition 2024 与
+let-chains 均在支持范围内）。因此工作区 `rust-version` 与 CI 矩阵已降至
+1.92。后续依赖升级可能抬高实际最低版本；CI 固定 MSRV 工具链使这类变化可见。
+
+## SharedBlackboard 并发
+
+`SharedBlackboard::tick` 目前在整个 tick 期间持有一把互斥锁。这是节点 API 的
+结果：`Context::blackboard()` 返回 `&mut Blackboard`，`Blackboard::get` 返回
+指向内部值的引用；在保持这些签名且 `#![forbid(unsafe_code)]` 的前提下无法改为
+按 key 加锁。
+
+当前可用的缓解方式：
+
+- 独立树各自持有黑板时使用 `ParallelRunner` 并行 tick。
+- 高频并行的 AI 路径避免共享同一黑板；线程间通过快照或命令缓冲区同步。
+
+移除粗粒度锁需要上下文级别的黑板句柄 API（用 guard 替代 `&mut Blackboard`），
+计划作为后续 minor 版本的破坏性变更处理。
+
+## 异步与唤醒驱动
+
+`BehaviorTree::wake_hint()` 报告上一次 tick 是需要立即轮询、绝对时间 deadline，
+还是事件唤醒。`Wait`、`WaitForEvent` 与 `WaitForBroadcastEvent` 会登记等待
+类型；返回 `Running` 的未知自定义节点会保守地要求轮询。可以在黑板上安装
+`WakeSignal`，事件发布时通知阻塞或异步 driver。这样定时/事件驱动的树不必每帧
+轮询，同时保持同步的 `Node::tick` 契约不变。
+
+## 可观测性说明
+
+- `StatsTracer` 同时保留按路径与按 `NodeId` 聚合的统计，热重载移动节点后仍可
+  按稳定身份聚合。
+- `SampledTracer` 每 N 个事件转发一次，适合低开销日志；采样可能丢失成对的
+  `Enter`/`Exit`，因此不适合精确计时。
+- Service 与 scoped 子树 trace 使用 `trace::SERVICE_PATH_PREFIX` 加服务索引；
+  scoped 子树保留父节点路径前缀。
+
+## LSP / 编辑器扩展评估
+
+当前团队规模下构建完整 LSP 或图形编辑器成本很高：需要 AST、增量诊断、双向
+配置格式化与渲染层；而仓库已经提供 JSON Schema 生成
+（`NodeRegistry::json_schema`）、Markdown 节点目录，以及 CLI 的
+lint/fmt/graph/diff/run/replay。建议：以 JSON Schema + CLI 作为编辑器集成主路径，
+等延后的格式/编辑器互操作（Groot2/Behavior3 格式与实时调试）提上日程后再考虑
+LSP。
+
+## FFI / 多语言绑定评估
+
+C ABI 需要为泛型于 `W` 的引擎设计不透明 world/命令协议、错误映射与快照所有权
+规则，还要承担 ABI 稳定性、各语言包装与 CI 矩阵的维护成本，投入产出比偏低。
+建议：等待明确引擎集成需求；优先提供面向配置驱动树 + 命令回调的薄 C ABI，
+而不是暴露完整泛型 Rust API。
+
+## 基准对比与性能门禁
+
+`benches/engine.rs` 提供零依赖微基准，覆盖 tick、组合节点、黑板、构建与 describe
+路径。与主流引擎（BehaviorTree.CPP、py_trees、Behavior3）对比需要独立工作区，
+避免给核心引入依赖；计划固定各引擎版本，运行相同负载（平坦 sequence、响应式
+抢占、parallel、加权选择、黑板读写），报告 ns/tick 与分配次数并记录硬件信息。
+
+CI 目前执行确定性结构性能门禁：
+
+- `tests/blackboard_alloc.rs` 断言覆盖已有槽位不分配且 `with_capacity` 预分配。
+- CI 构建并运行微基准套件，保证基准自身回归会导致构建失败。
+
+由于共享托管 runner 的硬件差异，不在其上强制绝对延迟阈值；数值回归预算建议
+放在带基线文件的自托管 runner 上。

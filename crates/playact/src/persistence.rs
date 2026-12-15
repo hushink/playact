@@ -195,7 +195,10 @@ impl fmt::Debug for BlackboardCodec {
 /// [`BlackboardCodec`]. Convertible to/from JSON when the `snapshot-serde`
 /// feature is also enabled.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "snapshot-serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "snapshot-serde",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Checkpoint {
     /// Snapshot of node state (root and services).
     pub tree: TreeSnapshot,

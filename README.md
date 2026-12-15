@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
-[![MSRV](https://img.shields.io/badge/MSRV-1.95-blue)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.92-blue)](Cargo.toml)
 [![CI](https://github.com/hushink/playact/actions/workflows/ci.yml/badge.svg)](https://github.com/hushink/playact/actions/workflows/ci.yml)
 
 `playact` is a behavior-tree **engine library**, not a game framework. It knows
@@ -66,7 +66,7 @@ playact = { version = "0.3", features = ["config", "hot-reload", "macros"] }
 ```
 
 Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
-1.95** (edition 2024). See [Feature flags](#feature-flags) for the full matrix.
+1.92** (edition 2024). See [Feature flags](#feature-flags) for the full matrix.
 
 ## Highlights
 
@@ -235,7 +235,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 ```
 
 See the [crate guide](crates/playact/README.md#testing-and-benchmarks) for the
-test and benchmark layout. CI runs these checks on stable and MSRV 1.95 across
+test and benchmark layout. CI runs these checks on stable and MSRV 1.92 across
 Linux, Windows, and macOS, plus the embedded `no_std` target and individual feature
 combinations.
 

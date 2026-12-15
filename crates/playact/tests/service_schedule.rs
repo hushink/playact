@@ -31,7 +31,10 @@ fn service_interval_and_initial_delay_are_respected() {
     );
 
     let mut world = ();
-    assert_eq!(tree.tick(&mut world, Time::from_millis(0, 0)), Status::Success);
+    assert_eq!(
+        tree.tick(&mut world, Time::from_millis(0, 0)),
+        Status::Success
+    );
     assert_eq!(counter.load(Ordering::Relaxed), 0);
 
     tree.tick(&mut world, Time::from_millis(49, 49));
@@ -78,13 +81,21 @@ fn reset_and_abort_restart_the_schedule() {
 
     tree.reset();
     tree.tick(&mut world, Time::from_millis(20, 0));
-    assert_eq!(counter.load(Ordering::Relaxed), 1, "delay restarts after reset");
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "delay restarts after reset"
+    );
     tree.tick(&mut world, Time::from_millis(40, 0));
     assert_eq!(counter.load(Ordering::Relaxed), 2);
 
     tree.abort(&mut world, Time::from_millis(40, 0));
     tree.tick(&mut world, Time::from_millis(40, 0));
-    assert_eq!(counter.load(Ordering::Relaxed), 2, "delay restarts after abort");
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        2,
+        "delay restarts after abort"
+    );
     tree.tick(&mut world, Time::from_millis(60, 0));
     assert_eq!(counter.load(Ordering::Relaxed), 3);
 }

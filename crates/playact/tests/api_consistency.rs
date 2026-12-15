@@ -35,7 +35,12 @@ fn builder_switch_selects_by_key_and_reports_duplicates() {
     assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Failure);
 
     let mut with_default = BehaviorTreeBuilder::<()>::new("switch")
-        .switch_with_default("mode", &MODE, vec![(1, boxed_ok("one"))], boxed_ok("default"))
+        .switch_with_default(
+            "mode",
+            &MODE,
+            vec![(1, boxed_ok("one"))],
+            boxed_ok("default"),
+        )
         .build()
         .expect("tree");
     assert_eq!(with_default.tick(&mut world, Time::ZERO), Status::Success);
@@ -131,9 +136,11 @@ mod macros {
         );
         assert_eq!(broadcast.tick(&mut world, Time::ZERO), Status::Success);
 
-        let mut fallible = bt!((), "try", try_action("try", |_| {
-            Ok::<Status, &'static str>(Status::Success)
-        }))
+        let mut fallible = bt!(
+            (),
+            "try",
+            try_action("try", |_| { Ok::<Status, &'static str>(Status::Success) })
+        )
         .expect("tree");
         assert_eq!(fallible.tick(&mut world, Time::ZERO), Status::Success);
     }
@@ -189,25 +196,43 @@ mod macros {
         contract.blackboard_mut().set(&REQUIRED, 1_u32);
         assert_eq!(contract.tick(&mut world, Time::ZERO), Status::Success);
 
-        let mut weighted = bt!((), "weighted", weighted_random_selector(
-            vec![WeightedChild::new(1, Box::new(Action::new("ok", |_| Status::Success)) as BoxedNode<()>)],
-            7
-        ))
+        let mut weighted = bt!(
+            (),
+            "weighted",
+            weighted_random_selector(
+                vec![WeightedChild::new(
+                    1,
+                    Box::new(Action::new("ok", |_| Status::Success)) as BoxedNode<()>
+                )],
+                7
+            )
+        )
         .expect("tree");
         assert_eq!(weighted.tick(&mut world, Time::ZERO), Status::Success);
 
-        let mut utility = bt!((), "utility", utility_selector(vec![UtilityChild::new(
-            |_: &Context<'_, ()>| 1.0,
-            Box::new(Action::new("ok", |_| Status::Success)) as BoxedNode<()>
-        )]))
+        let mut utility = bt!(
+            (),
+            "utility",
+            utility_selector(vec![UtilityChild::new(
+                |_: &Context<'_, ()>| 1.0,
+                Box::new(Action::new("ok", |_| Status::Success)) as BoxedNode<()>
+            )])
+        )
         .expect("tree");
         assert_eq!(utility.tick(&mut world, Time::ZERO), Status::Success);
 
-        let mut switch = bt!((), "switch", switch(
-            "mode",
-            &MODE,
-            vec![(1, Box::new(Action::new("ok", |_| Status::Success)) as BoxedNode<()>)]
-        ))
+        let mut switch = bt!(
+            (),
+            "switch",
+            switch(
+                "mode",
+                &MODE,
+                vec![(
+                    1,
+                    Box::new(Action::new("ok", |_| Status::Success)) as BoxedNode<()>
+                )]
+            )
+        )
         .expect("tree");
         switch.blackboard_mut().set(&MODE, 1_u32);
         assert_eq!(switch.tick(&mut world, Time::ZERO), Status::Success);

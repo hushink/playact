@@ -203,9 +203,7 @@ impl<W> ScopedSubtree<W> {
 
     fn copy_outputs(&self, parent: &mut Blackboard) {
         for mapping in &self.outputs {
-            mapping
-                .source
-                .copy_to(&self.board, parent, mapping.target);
+            mapping.source.copy_to(&self.board, parent, mapping.target);
         }
     }
 

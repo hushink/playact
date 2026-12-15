@@ -256,9 +256,7 @@ impl<T: Clone + Send + 'static> BroadcastEventKey<T> {
             .get(&self.key)
             .map_or(0, |channel| channel.next_seq);
         EventSubscription {
-            key: Self {
-                key: self.key,
-            },
+            key: Self { key: self.key },
             next_seq,
         }
     }

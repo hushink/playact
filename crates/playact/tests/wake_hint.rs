@@ -33,10 +33,7 @@ fn wait_node_reports_an_absolute_deadline_instead_of_polling() {
     );
 
     assert_eq!(tick_once(&mut tree, 40), Status::Running);
-    assert_eq!(
-        tree.wake_hint().deadline,
-        Some(Duration::from_millis(100))
-    );
+    assert_eq!(tree.wake_hint().deadline, Some(Duration::from_millis(100)));
 
     assert_eq!(tick_once(&mut tree, 100), Status::Success);
     assert_eq!(tree.wake_hint(), WakeHint::poll());

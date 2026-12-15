@@ -108,12 +108,7 @@ fn replay_matches_and_reports_trace_divergence() {
     assert!(text.contains("traces match"), "{text}");
 
     let different = TempFile::new("json", &recorded_trace("other"));
-    let output = run(&[
-        "replay",
-        "--json",
-        expected.as_str(),
-        different.as_str(),
-    ]);
+    let output = run(&["replay", "--json", expected.as_str(), different.as_str()]);
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).expect("json report");
     assert_eq!(report["matches"], false);

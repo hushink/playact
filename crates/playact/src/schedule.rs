@@ -49,7 +49,7 @@ impl TickSchedule {
         if frame < self.offset {
             return false;
         }
-        (frame - self.offset) % self.interval.get() == 0
+        (frame - self.offset).is_multiple_of(self.interval.get())
     }
 
     /// The first due frame greater than or equal to `frame`.
@@ -59,7 +59,7 @@ impl TickSchedule {
             return self.offset;
         }
         let delta = frame - self.offset;
-        let remainder = delta % self.interval.get();
+        let remainder = delta % self.interval;
         if remainder == 0 {
             frame
         } else {

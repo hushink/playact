@@ -5,6 +5,7 @@
 //! and `Failure` when it does not or when the key is absent.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use crate::blackboard::Key;

@@ -963,6 +963,7 @@ struct ReportExtras<'a> {
     reload: Option<ReloadReport<'a>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_report(
     title: &str,
     tree_name: &str,

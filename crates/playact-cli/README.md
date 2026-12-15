@@ -10,7 +10,7 @@ version migrations.
 
 ## Requirements
 
-- Rust 1.95 (workspace MSRV, edition 2024).
+- Rust 1.92 (workspace MSRV, edition 2024).
 - A checkout of the workspace.
 
 ## Quick start
@@ -56,6 +56,8 @@ cargo run -p playact-cli -- migrate --explain --manifest migrations.json
 cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 cargo run -p playact-cli -- diff config/old.json config/new.json
 cargo run -p playact-cli -- diff --json config/old.toml config/new.toml
+cargo run -p playact-cli -- run --steps 4 --dt-ms 16 config/root.json
+cargo run -p playact-cli -- replay expected-trace.json actual-trace.json
 ```
 
 ## Schema and catalog
@@ -150,6 +152,19 @@ insertions and reorders report moves rather than changing every later index.
 Included files with matching relative paths are compared recursively, and their
 findings carry a `file` field. It exits nonzero when differences exist and
 supports `--json` for review tooling.
+
+## Run and replay
+
+`run` builds pure structural/built-in-leaf configurations (such as `wait`,
+composites, and decorators) with an empty registry and ticks them the requested
+number of times on a virtual clock. `--steps` (default 1), `--dt-ms` (default
+16), `--start-ms` (default 0), and `--json` control the output. Configurations
+that reference registered actions, conditions, keys, or custom nodes fail at
+build time.
+
+`replay` compares two trace recordings produced by `TraceRecorder::to_json`
+(the producing application needs `trace-serde`), prints the first divergent
+event, and exits nonzero on mismatch; `--json` emits a structured report.
 
 ## Safety guarantees
 

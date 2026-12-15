@@ -66,7 +66,7 @@ impl<'a> TraceState<'a> {
         }
     }
 
-    fn tracer_mut<'s>(&'s mut self) -> Option<&'s mut (dyn Tracer + Send)> {
+    fn tracer_mut(&mut self) -> Option<&mut (dyn Tracer + Send)> {
         match self.tracer.as_mut() {
             Some(tracer) => Some(&mut **tracer),
             None => None,
@@ -526,10 +526,7 @@ impl<'a, W> Context<'a, W> {
     /// events use paths prefixed with [`crate::trace::SERVICE_PATH_PREFIX`] and
     /// the service index, and callers should drop the returned context as soon
     /// as one service tick ends.
-    pub(crate) fn service_context_for<'b>(
-        &'b mut self,
-        service_index: usize,
-    ) -> Context<'b, W>
+    pub(crate) fn service_context_for<'b>(&'b mut self, service_index: usize) -> Context<'b, W>
     where
         'a: 'b,
     {
@@ -550,7 +547,7 @@ impl<'a, W> Context<'a, W> {
             .extend([crate::trace::SERVICE_PATH_PREFIX, service_index]);
         Context {
             world: &mut **world,
-            blackboard: &mut **blackboard,
+            blackboard,
             time: *time,
             trace: child_trace,
             step_budget: StepBudget::Borrowed(step_budget),
@@ -558,10 +555,7 @@ impl<'a, W> Context<'a, W> {
         }
     }
 
-    pub(crate) fn scoped_context<'b>(
-        &'b mut self,
-        blackboard: &'b mut Blackboard,
-    ) -> Context<'b, W>
+    pub(crate) fn scoped_context<'b>(&'b mut self, blackboard: &'b mut Blackboard) -> Context<'b, W>
     where
         'a: 'b,
     {

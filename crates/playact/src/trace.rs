@@ -226,7 +226,7 @@ impl fmt::Debug for SampledTracer {
 impl Tracer for SampledTracer {
     fn event(&mut self, event: TraceEvent<'_>) {
         self.seen += 1;
-        if self.seen % self.every as u64 == 0 {
+        if self.seen.is_multiple_of(self.every as u64) {
             self.inner.event(event);
         }
     }

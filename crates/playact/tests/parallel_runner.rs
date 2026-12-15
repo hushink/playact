@@ -83,7 +83,11 @@ fn empty_and_sequential_paths_work() {
     assert_eq!(counter.load(Ordering::Relaxed), 1);
 
     let mut empty: Vec<(&mut BehaviorTree<()>, &mut ())> = Vec::new();
-    assert!(ParallelRunner::new(4).tick_all(&mut empty, Time::ZERO).is_empty());
+    assert!(
+        ParallelRunner::new(4)
+            .tick_all(&mut empty, Time::ZERO)
+            .is_empty()
+    );
 }
 
 struct Probe {
@@ -121,8 +125,11 @@ fn runner_ticks_trees_concurrently() {
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
     });
-    let mut trees = vec![probe_tree(Arc::clone(&probe)), probe_tree(Arc::clone(&probe))];
-    let mut worlds = vec![Arc::clone(&probe), Arc::clone(&probe)];
+    let mut trees = [
+        probe_tree(Arc::clone(&probe)),
+        probe_tree(Arc::clone(&probe)),
+    ];
+    let mut worlds = [Arc::clone(&probe), Arc::clone(&probe)];
     let mut items: Vec<(&mut BehaviorTree<Arc<Probe>>, &mut Arc<Probe>)> =
         trees.iter_mut().zip(worlds.iter_mut()).collect();
 

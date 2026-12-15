@@ -22,7 +22,9 @@ fn probability_statuses(seed: Option<u64>, ticks: usize) -> Vec<Status> {
         tree.reseed(seed);
     }
     let mut world = ();
-    (0..ticks).map(|_| tree.tick(&mut world, Time::ZERO)).collect()
+    (0..ticks)
+        .map(|_| tree.tick(&mut world, Time::ZERO))
+        .collect()
 }
 
 #[test]
@@ -50,9 +52,7 @@ fn reseed_resets_an_ongoing_random_stream() {
         stream.push(tree.tick(&mut world, Time::ZERO));
     }
     tree.reseed(11);
-    let restarted: Vec<Status> = (0..16)
-        .map(|_| tree.tick(&mut world, Time::ZERO))
-        .collect();
+    let restarted: Vec<Status> = (0..16).map(|_| tree.tick(&mut world, Time::ZERO)).collect();
     assert_eq!(restarted, before);
 
     // with_seed is the builder-style equivalent.
@@ -94,8 +94,7 @@ fn random_selector_sequence(seed: Option<u64>, ticks: usize) -> Vec<&'static str
     for _ in 0..ticks {
         assert_eq!(tree.tick(&mut world, Time::ZERO), Status::Success);
     }
-    let values = trace.0.lock().expect("lock").clone();
-    values
+    trace.0.lock().expect("lock").clone()
 }
 
 #[test]
@@ -121,8 +120,7 @@ fn services_are_reseeded_with_the_tree() {
         for _ in 0..20 {
             tree.tick(&mut world, Time::ZERO);
         }
-        let values = trace.0.lock().expect("lock").clone();
-        values
+        trace.0.lock().expect("lock").clone()
     }
 
     let first = run(5);

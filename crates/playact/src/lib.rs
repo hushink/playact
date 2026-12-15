@@ -162,15 +162,15 @@ pub mod leaf;
 pub mod node;
 #[cfg(feature = "std")]
 pub mod parallel;
-pub mod random;
-pub mod schedule;
 #[cfg(feature = "blackboard-serde")]
 pub mod persistence;
+pub mod random;
 pub mod reload;
 #[cfg(feature = "remote-config")]
 pub mod remote_config;
 #[cfg(feature = "trace-record")]
 pub mod replay;
+pub mod schedule;
 pub mod scope;
 #[cfg(feature = "std")]
 pub mod shared;
@@ -221,13 +221,11 @@ pub use leaf::{
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 #[cfg(feature = "std")]
 pub use parallel::{ParallelRunner, tick_many};
-pub use random::derive_seed;
-pub use schedule::{TickSchedule, TickScheduler};
 #[cfg(feature = "blackboard-serde")]
 pub use persistence::{
-    BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint,
-    CheckpointError,
+    BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint, CheckpointError,
 };
+pub use random::derive_seed;
 pub use reload::ReloadReport;
 #[cfg(feature = "remote-config")]
 pub use remote_config::{
@@ -236,6 +234,7 @@ pub use remote_config::{
 };
 #[cfg(feature = "trace-record")]
 pub use replay::{ReplayMismatch, Scenario, ScenarioFrame, TraceDiff, TraceRecord, TraceRecorder};
+pub use schedule::{TickSchedule, TickScheduler};
 /// Re-exported for deriving parameter schemas with
 /// [`config::NodeRegistry::describe_params`].
 #[cfg(feature = "schema")]
@@ -291,19 +290,19 @@ pub mod prelude {
     pub use crate::key;
     pub use crate::{
         AbortReason, Action, AlwaysFail, AlwaysSucceed, BehaviorTree, BehaviorTreeBuilder,
-        Blackboard, BoxedNode, BranchBuilder, BuildError, BroadcastEventKey, CommandBuffer,
-        Compare, CompareOp, Condition, Context, EventSubscription,
-        Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
-        Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
-        MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,
-        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race, SampledTracer, TickSchedule, TickScheduler,
-        RandomSelector, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
-        RestoreError, Retry, SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
+        Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError, CommandBuffer,
+        Compare, CompareOp, Condition, Context, Cooldown, DEFAULT_STEP_BUDGET, DiffEntry,
+        DiffHistory, DiffNode, EventKey, EventQueue, EventSubscription, Guard, IdentifiedNode,
+        IfThenElse, Inverter, Key, KeySpec, Kind, Limiter, MAX_REPEAT_STEPS_PER_TICK, MemParallel,
+        MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot,
+        NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race, RandomSelector,
+        ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry,
+        SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
         SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
-        Throttle, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot,
-        TryAction, UntilFailure, UntilSuccess, UtilityChild, UtilitySelector, Wait,
-        WaitForBroadcastEvent, WaitForEvent, WaitUntil, WakeHint, WeightedChild,
-        WeightedRandomSelector, While,
+        Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer, TreeDescription,
+        TreeDiff, TreeSnapshot, TryAction, UntilFailure, UntilSuccess, UtilityChild,
+        UtilitySelector, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil, WakeHint,
+        WeightedChild, WeightedRandomSelector, While,
     };
     #[cfg(feature = "std")]
     pub use crate::{

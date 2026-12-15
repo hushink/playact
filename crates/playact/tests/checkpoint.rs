@@ -28,7 +28,10 @@ fn checkpoint_restores_tree_state_and_blackboard() {
         .expect("tree");
     tree.blackboard_mut().set(&HP, 10_u32);
     let mut world = ();
-    assert_eq!(tree.tick(&mut world, Time::from_millis(0, 0)), Status::Running);
+    assert_eq!(
+        tree.tick(&mut world, Time::from_millis(0, 0)),
+        Status::Running
+    );
     let checkpoint = tree.save_checkpoint(&codec).expect("save checkpoint");
 
     // Advance the tree and change the blackboard.

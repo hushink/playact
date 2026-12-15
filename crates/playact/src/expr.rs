@@ -326,10 +326,7 @@ impl CompiledExpr {
 /// `keys` supplies the blackboard key specifications that identifiers may
 /// reference. Unknown identifiers, type errors, and syntax errors are returned
 /// as [`ExprError`].
-pub fn compile(
-    source: &str,
-    keys: &[Arc<dyn ExprKeySpec>],
-) -> Result<CompiledExpr, ExprError> {
+pub fn compile(source: &str, keys: &[Arc<dyn ExprKeySpec>]) -> Result<CompiledExpr, ExprError> {
     if source.len() > MAX_EXPR_LEN {
         return Err(ExprError::at(
             MAX_EXPR_LEN,
@@ -539,10 +536,7 @@ fn lex(source: &str) -> Result<Vec<Token>, ExprError> {
                 index += 1;
                 while index < bytes.len() {
                     let next = bytes[index];
-                    if next.is_ascii_alphanumeric()
-                        || next == b'_'
-                        || next == b'.'
-                        || next == b':'
+                    if next.is_ascii_alphanumeric() || next == b'_' || next == b'.' || next == b':'
                     {
                         index += 1;
                     } else {
@@ -560,7 +554,10 @@ fn lex(source: &str) -> Result<Vec<Token>, ExprError> {
             _ => {
                 return Err(ExprError::at(
                     start,
-                    format!("unexpected character `{}`", source[start..].chars().next().unwrap_or('?')),
+                    format!(
+                        "unexpected character `{}`",
+                        source[start..].chars().next().unwrap_or('?')
+                    ),
                 ));
             }
         }
@@ -618,10 +615,7 @@ fn lex_number(source: &str, start: usize) -> Result<(ExprValue, usize), ExprErro
         index += 1;
     }
     let mut is_float = false;
-    if index + 1 < bytes.len()
-        && bytes[index] == b'.'
-        && bytes[index + 1].is_ascii_digit()
-    {
+    if index + 1 < bytes.len() && bytes[index] == b'.' && bytes[index + 1].is_ascii_digit() {
         is_float = true;
         index += 1;
         while index < bytes.len() && bytes[index].is_ascii_digit() {
@@ -648,7 +642,10 @@ fn lex_number(source: &str, start: usize) -> Result<(ExprValue, usize), ExprErro
             .parse()
             .map_err(|_| ExprError::at(start, format!("invalid number `{text}`")))?;
         if !value.is_finite() {
-            return Err(ExprError::at(start, format!("number `{text}` is not finite")));
+            return Err(ExprError::at(
+                start,
+                format!("number `{text}` is not finite"),
+            ));
         }
         Ok((ExprValue::Float(value), index))
     } else {
@@ -890,7 +887,10 @@ fn bind(
                 Some(index) => *index,
                 None => {
                     let Some(spec) = keys.iter().find(|spec| spec.name() == name.as_str()) else {
-                        return Err(ExprError::at(*pos, format!("unknown blackboard key `{name}`")));
+                        return Err(ExprError::at(
+                            *pos,
+                            format!("unknown blackboard key `{name}`"),
+                        ));
                     };
                     let index = bindings.len();
                     bindings.push(KeyBinding {
@@ -1006,9 +1006,7 @@ fn type_of_binary(
             } else {
                 Err(ExprError::at(
                     pos,
-                    format!(
-                        "arithmetic operator requires numbers, found {left} and {right}"
-                    ),
+                    format!("arithmetic operator requires numbers, found {left} and {right}"),
                 ))
             }
         }
@@ -1103,7 +1101,11 @@ fn eval_binary(
                     }
                 },
             };
-            Ok(ExprValue::Bool(if op == BinaryOp::Eq { equal } else { !equal }))
+            Ok(ExprValue::Bool(if op == BinaryOp::Eq {
+                equal
+            } else {
+                !equal
+            }))
         }
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             let ordering = match (&left, &right) {

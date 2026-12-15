@@ -427,8 +427,7 @@ impl<W> BehaviorTree<W> {
     /// staying individually reproducible. Random node state is reset to the
     /// start of its stream.
     pub fn reseed(&mut self, seed: u64) {
-        self.root
-            .reseed(crate::random::derive_seed(seed, 0));
+        self.root.reseed(crate::random::derive_seed(seed, 0));
         for (index, service) in self.services.iter_mut().enumerate() {
             service.reseed(crate::random::derive_seed(seed, 1 + index as u64));
         }

@@ -1368,10 +1368,7 @@ impl<W> Node<W> for Limiter<W> {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("max"),
-            alloc::format!("{}", self.max.get())
-        )]
+        alloc::vec![(String::from("max"), alloc::format!("{}", self.max.get()))]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1777,10 +1774,7 @@ impl<W, T: Send + 'static> Node<W> for OnChange<W, T> {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("key"),
-            String::from(self.key.name())
-        )]
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1796,8 +1790,7 @@ impl<W, T: Send + 'static> Node<W> for OnChange<W, T> {
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((last_version, child_running)) =
-            state::decode::<(Option<u64>, bool)>(bytes)
+        let Some((last_version, child_running)) = state::decode::<(Option<u64>, bool)>(bytes)
         else {
             return false;
         };

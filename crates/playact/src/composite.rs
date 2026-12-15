@@ -1924,14 +1924,8 @@ impl<W> Node<W> for Parallel<W> {
 
     fn details(&self) -> Vec<(String, String)> {
         alloc::vec![
-            (
-                String::from("success"),
-                threshold_label(self.success)
-            ),
-            (
-                String::from("failure"),
-                threshold_label(self.failure)
-            ),
+            (String::from("success"), threshold_label(self.success)),
+            (String::from("failure"), threshold_label(self.failure)),
         ]
     }
 
@@ -2165,14 +2159,8 @@ impl<W> Node<W> for MemParallel<W> {
 
     fn details(&self) -> Vec<(String, String)> {
         alloc::vec![
-            (
-                String::from("success"),
-                threshold_label(self.success)
-            ),
-            (
-                String::from("failure"),
-                threshold_label(self.failure)
-            ),
+            (String::from("success"), threshold_label(self.success)),
+            (String::from("failure"), threshold_label(self.failure)),
         ]
     }
 

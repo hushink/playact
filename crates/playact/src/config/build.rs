@@ -131,7 +131,11 @@ impl TreeSpec {
 
         for (index, service) in self.services.iter().enumerate() {
             let node = build_node(service, &ctx, &format!("services[{index}]"))?;
-            match self.service_timings.get(index).and_then(|timing| timing.interval_ms) {
+            match self
+                .service_timings
+                .get(index)
+                .and_then(|timing| timing.interval_ms)
+            {
                 Some(interval_ms) => {
                     let delay_ms = self
                         .service_timings
@@ -530,7 +534,8 @@ fn build_node<W: 'static>(
                 .build_expr_predicate(expr)
                 .map_err(|error| error.at(path))?;
             let node = Condition::new(
-                name.clone().unwrap_or_else(|| String::from("ExprCondition")),
+                name.clone()
+                    .unwrap_or_else(|| String::from("ExprCondition")),
                 predicate,
             );
             Ok(Box::new(node))
@@ -829,6 +834,7 @@ fn scoped_mapping_error(error: crate::error::BuildError) -> ConfigBuildError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scoped_with_ports<W: 'static>(
     registry: &NodeRegistry<W>,
     path: &str,
@@ -840,10 +846,7 @@ fn build_scoped_with_ports<W: 'static>(
     output_mappings: &[super::KeyMappingSpec],
     child: BoxedNode<W>,
 ) -> Result<ScopedSubtree<W>, ConfigBuildError> {
-    let mut node = ScopedSubtree::new(
-        name.unwrap_or_else(|| String::from(default_name)),
-        child,
-    );
+    let mut node = ScopedSubtree::new(name.unwrap_or_else(|| String::from(default_name)), child);
     for (index, key) in inputs.iter().enumerate() {
         let key = registry
             .resolve_scoped_key(key)
@@ -858,9 +861,9 @@ fn build_scoped_with_ports<W: 'static>(
         let to = registry
             .resolve_scoped_key(&mapping.to)
             .map_err(|error| error.at(format!("{mapping_path}.to")))?;
-        node = node.input_mapped(from, to).map_err(|error| {
-            scoped_mapping_error(error).at(mapping_path.clone())
-        })?;
+        node = node
+            .input_mapped(from, to)
+            .map_err(|error| scoped_mapping_error(error).at(mapping_path.clone()))?;
     }
     for (index, key) in outputs.iter().enumerate() {
         let key = registry
@@ -876,9 +879,9 @@ fn build_scoped_with_ports<W: 'static>(
         let to = registry
             .resolve_scoped_key(&mapping.to)
             .map_err(|error| error.at(format!("{mapping_path}.to")))?;
-        node = node.output_mapped(from, to).map_err(|error| {
-            scoped_mapping_error(error).at(mapping_path.clone())
-        })?;
+        node = node
+            .output_mapped(from, to)
+            .map_err(|error| scoped_mapping_error(error).at(mapping_path.clone()))?;
     }
     Ok(node)
 }

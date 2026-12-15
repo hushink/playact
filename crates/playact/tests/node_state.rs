@@ -29,7 +29,10 @@ fn public_state_codec_roundtrips_builtin_and_custom_types() {
 
     let custom = CounterState(42);
     let bytes = state::encode(&custom);
-    assert_eq!(state::decode::<CounterState>(&bytes), Some(CounterState(42)));
+    assert_eq!(
+        state::decode::<CounterState>(&bytes),
+        Some(CounterState(42))
+    );
     assert_eq!(state::decode::<CounterState>(&[1, 2]), None);
 }
 
@@ -152,10 +155,9 @@ fn try_action_and_async_action_expose_state_hooks() {
     try_action.load_state(&state::encode(&9_u32));
     assert_eq!(*state.lock().expect("lock"), 9);
 
-    let mut async_action = AsyncAction::<()>::new("async", |_| {
-        Box::new(ImmediateTask) as Box<dyn AsyncTask>
-    })
-    .with_state(save, load);
+    let mut async_action =
+        AsyncAction::<()>::new("async", |_| Box::new(ImmediateTask) as Box<dyn AsyncTask>)
+            .with_state(save, load);
     let bytes = async_action.save_state().expect("state");
     assert_eq!(state::decode::<u32>(&bytes), Some(9));
     async_action.load_state(&state::encode(&11_u32));

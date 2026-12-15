@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use playact::blackboard::{Blackboard, Key};
-use playact::expr::{ExprType, ExprValue, ExprKeySpec, compile};
+use playact::expr::{ExprKeySpec, ExprType, ExprValue, compile};
 
 static HP: Key<i64> = Key::new("test.expr.hp");
 static READY: Key<bool> = Key::new("test.expr.ready");
@@ -34,10 +34,7 @@ fn literals_and_arithmetic_precedence() {
     assert_eq!(eval("7 % 3", &board), ExprValue::Int(1));
     assert_eq!(eval("!false && true", &board), ExprValue::Bool(true));
     assert_eq!(eval("\"a\" == \"a\"", &board), ExprValue::Bool(true));
-    assert_eq!(
-        eval("2 < 2.5 && 2.5 <= 3.0", &board),
-        ExprValue::Bool(true)
-    );
+    assert_eq!(eval("2 < 2.5 && 2.5 <= 3.0", &board), ExprValue::Bool(true));
     assert_eq!(eval("true || false", &board), ExprValue::Bool(true));
 }
 
@@ -107,14 +104,12 @@ fn type_errors_are_rejected_at_compile_time() {
 #[test]
 fn runtime_errors_are_reported() {
     let board = Blackboard::new();
-    for source in [
-        "1 / 0",
-        "1 % 0",
-        "9223372036854775807 + 1",
-        "1e999",
-    ] {
+    for source in ["1 / 0", "1 % 0", "9223372036854775807 + 1", "1e999"] {
         let result = compile(source, &keys()).and_then(|expr| expr.eval(&board));
-        assert!(result.is_err(), "`{source}` must fail at runtime or compile");
+        assert!(
+            result.is_err(),
+            "`{source}` must fail at runtime or compile"
+        );
     }
 }
 

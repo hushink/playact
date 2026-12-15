@@ -13,14 +13,12 @@ use crate::blackboard::Key;
 use crate::compare::{Compare, CompareOp};
 use crate::composite::Switch;
 use crate::context::Context;
-use crate::expr::{AliasedExprKey, ExprConvert, ExprKeySpec, ExprType, compile};
 use crate::contract::KeySpec;
 use crate::decorator::OnChange;
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
-use crate::leaf::{
-    Action, Condition, SetValue, TryAction, WaitForBroadcastEvent, WaitForEvent,
-};
+use crate::expr::{AliasedExprKey, ExprConvert, ExprKeySpec, ExprType, compile};
+use crate::leaf::{Action, Condition, SetValue, TryAction, WaitForBroadcastEvent, WaitForEvent};
 use crate::node::BoxedNode;
 use crate::scope::ScopedKeySpec;
 use crate::status::Status;
@@ -47,14 +45,11 @@ type SwitchFactory<W> = Box<
 type SetValueFactory<W> =
     Box<dyn Fn(Option<&str>, &Value) -> Result<BoxedNode<W>, ConfigBuildError> + Send + Sync>;
 type CompareFactory<W> = Box<
-    dyn Fn(Option<&str>, CompareOp, &Value) -> Result<BoxedNode<W>, ConfigBuildError>
-        + Send
-        + Sync,
+    dyn Fn(Option<&str>, CompareOp, &Value) -> Result<BoxedNode<W>, ConfigBuildError> + Send + Sync,
 >;
 type EventFactory<W> = Box<dyn Fn(Option<&str>) -> BoxedNode<W> + Send + Sync>;
 type BroadcastEventFactory<W> = Box<dyn Fn(Option<&str>) -> BoxedNode<W> + Send + Sync>;
-type WatchFactory<W> =
-    Box<dyn Fn(Option<&str>, BoxedNode<W>) -> BoxedNode<W> + Send + Sync>;
+type WatchFactory<W> = Box<dyn Fn(Option<&str>, BoxedNode<W>) -> BoxedNode<W> + Send + Sync>;
 type BoxedScore<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> f32 + Send + 'static>;
 type ScoreFactory<W> = Box<dyn Fn(&Value) -> Result<BoxedScore<W>, ConfigBuildError> + Send + Sync>;
 type ErasedTryActionFactory<W> =
@@ -581,7 +576,9 @@ impl<W: 'static> NodeRegistry<W> {
                 })
             })?;
             let node_name = display_name.unwrap_or("Compare");
-            Ok(Box::new(Compare::<W, T>::new(node_name, &key, op, expected)))
+            Ok(Box::new(Compare::<W, T>::new(
+                node_name, &key, op, expected,
+            )))
         });
         self.compare_keys.insert(name, factory);
         Ok(())
@@ -611,19 +608,12 @@ impl<W: 'static> NodeRegistry<W> {
     /// Registers a typed broadcast event key for `wait_for_broadcast_event`.
     ///
     /// The configuration refers to the key by its `BroadcastEventKey::name()`.
-    pub fn broadcast_event_key<T>(
-        &mut self,
-        key: BroadcastEventKey<T>,
-    ) -> Result<(), RegistryError>
+    pub fn broadcast_event_key<T>(&mut self, key: BroadcastEventKey<T>) -> Result<(), RegistryError>
     where
         T: Clone + Send + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(
-            &self.broadcast_event_keys,
-            "broadcast event key",
-            &name,
-        )?;
+        ensure_name_available(&self.broadcast_event_keys, "broadcast event key", &name)?;
         let factory: BroadcastEventFactory<W> = Box::new(move |display_name| {
             let node = WaitForBroadcastEvent::<W, T>::new(key);
             match display_name {
@@ -982,7 +972,11 @@ impl<W: 'static> NodeRegistry<W> {
             ("Compare keys", "Value", NodeCategory::CompareKey),
             ("Expression keys", "Details", NodeCategory::ExprKey),
             ("Event keys", "Details", NodeCategory::EventKey),
-            ("Broadcast event keys", "Details", NodeCategory::BroadcastEventKey),
+            (
+                "Broadcast event keys",
+                "Details",
+                NodeCategory::BroadcastEventKey,
+            ),
             ("Watch keys", "Details", NodeCategory::WatchKey),
             ("Scoped keys", "Details", NodeCategory::ScopedKey),
             ("Contract keys", "Details", NodeCategory::ContractKey),
@@ -1200,9 +1194,7 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::CompareKey => self.compare_keys.contains_key(name),
             NodeCategory::ExprKey => self.expr_keys.contains_key(name),
             NodeCategory::EventKey => self.event_keys.contains_key(name),
-            NodeCategory::BroadcastEventKey => {
-                self.broadcast_event_keys.contains_key(name)
-            }
+            NodeCategory::BroadcastEventKey => self.broadcast_event_keys.contains_key(name),
             NodeCategory::WatchKey => self.watch_keys.contains_key(name),
             NodeCategory::ScopedKey => self.scoped_keys.contains_key(name),
             NodeCategory::ContractKey => self.contract_keys.contains_key(name),
@@ -1381,9 +1373,11 @@ impl<W: 'static> NodeRegistry<W> {
         let resolved = self.resolve_key_name(key);
         match self.watch_keys.get(&resolved) {
             Some(factory) => Ok(factory(name, child)),
-            None => Err(ConfigBuildError::new(ConfigBuildErrorKind::UnknownWatchKey {
-                key: key.to_string(),
-            })),
+            None => Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::UnknownWatchKey {
+                    key: key.to_string(),
+                },
+            )),
         }
     }
 
@@ -1453,7 +1447,9 @@ impl<W: 'static> NodeRegistry<W> {
             ));
         }
         Ok(Box::new(move |ctx: &Context<'_, W>| {
-            compiled.eval_condition(ctx.blackboard_ref()).unwrap_or(false)
+            compiled
+                .eval_condition(ctx.blackboard_ref())
+                .unwrap_or(false)
         }))
     }
 

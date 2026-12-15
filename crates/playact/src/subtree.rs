@@ -258,10 +258,7 @@ where
     }
 
     fn take_cached(&mut self, key: &K) -> Option<BoxedNode<W>> {
-        let index = self
-            .cache
-            .iter()
-            .position(|(cached, _)| cached == key)?;
+        let index = self.cache.iter().position(|(cached, _)| cached == key)?;
         Some(self.cache.remove(index).1)
     }
 
@@ -405,10 +402,7 @@ where
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("key"),
-            String::from(self.key.name())
-        )]
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
     }
 
     fn reseed_self(&mut self, seed: u64) {

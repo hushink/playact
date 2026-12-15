@@ -401,10 +401,7 @@ impl<W, T: Send + 'static> Node<W> for WaitForEvent<W, T> {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("event"),
-            String::from(self.key.name())
-        )]
+        alloc::vec![(String::from("event"), String::from(self.key.name()))]
     }
 }
 
@@ -482,10 +479,7 @@ impl<W, T: Clone + Send + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("event"),
-            String::from(self.key.name())
-        )]
+        alloc::vec![(String::from("event"), String::from(self.key.name()))]
     }
 }
 
@@ -625,10 +619,7 @@ impl<W, T: Clone + Send + 'static> Node<W> for SetValue<W, T> {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("key"),
-            String::from(self.key.name())
-        )]
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
     }
 }
 

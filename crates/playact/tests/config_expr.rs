@@ -104,10 +104,9 @@ fn expr_while_and_wait_until_use_blackboard_values() {
 #[test]
 fn expression_build_errors_report_the_config_path() {
     let registry = registry();
-    let unknown = TreeSpec::from_json_str(
-        r#"{"root":{"type":"expr_condition","expr":"missing < 1"}}"#,
-    )
-    .expect("parse spec");
+    let unknown =
+        TreeSpec::from_json_str(r#"{"root":{"type":"expr_condition","expr":"missing < 1"}}"#)
+            .expect("parse spec");
     let error = unknown.build(&registry).err().expect("must fail");
     assert!(matches!(
         error.kind(),
@@ -125,9 +124,7 @@ fn expression_build_errors_report_the_config_path() {
         ConfigBuildErrorKind::InvalidExpression { .. }
     ));
 
-    let malformed = TreeSpec::from_json_str(
-        r#"{"root":{"type":"expr_condition","expr":"1 +"}}"#,
-    )
-    .expect("parse spec");
+    let malformed = TreeSpec::from_json_str(r#"{"root":{"type":"expr_condition","expr":"1 +"}}"#)
+        .expect("parse spec");
     assert!(malformed.build(&registry).is_err());
 }

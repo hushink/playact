@@ -5,9 +5,9 @@
 
 use std::time::Duration;
 
+use playact::Inspector;
 use playact::blackboard::{Blackboard, BlackboardEntry};
 use playact::prelude::*;
-use playact::Inspector;
 use playact::stats::StatsTracer;
 use playact::trace::SERVICE_PATH_PREFIX;
 
@@ -101,7 +101,10 @@ impl CustomKey {
 #[test]
 fn tree_description_and_inspector_show_parameters_and_blackboard() {
     let mut tree = BehaviorTreeBuilder::<()>::new("inspector")
-        .sequence(|b| b.wait(Duration::from_millis(250)).action("ok", |_| Status::Success))
+        .sequence(|b| {
+            b.wait(Duration::from_millis(250))
+                .action("ok", |_| Status::Success)
+        })
         .build()
         .expect("tree");
     tree.blackboard_mut().set(&A, 42_u32);
@@ -109,13 +112,17 @@ fn tree_description_and_inspector_show_parameters_and_blackboard() {
     let description = tree.describe();
     let wait = &description.children[0];
     assert_eq!(wait.kind, Kind::Wait);
-    assert!(wait
-        .details
-        .iter()
-        .any(|(key, value)| key == "duration_ms" && value == "250"));
+    assert!(
+        wait.details
+            .iter()
+            .any(|(key, value)| key == "duration_ms" && value == "250")
+    );
 
     let html = Inspector::new(&tree).render();
-    assert!(html.contains("duration_ms"), "missing node parameter details");
+    assert!(
+        html.contains("duration_ms"),
+        "missing node parameter details"
+    );
     assert!(html.contains("250"));
     assert!(html.contains(Key::name(A)), "missing blackboard key");
     assert!(html.contains("42"), "missing blackboard value");
@@ -154,7 +161,11 @@ fn stats_tracer_aggregates_by_node_id_across_paths() {
     let by_id = stats.nodes_by_id();
     assert_eq!(by_id.len(), 1);
     assert_eq!(by_id[0].0.as_str(), "worker");
-    assert_eq!(stats.nodes().len(), 3, "two worker paths plus the second root");
+    assert_eq!(
+        stats.nodes().len(),
+        3,
+        "two worker paths plus the second root"
+    );
 }
 
 #[test]

@@ -146,7 +146,10 @@ fn subtree_slot_snapshot_after_key_removal_drops_active_subtree() {
     original.tick(&mut world, Time::from_millis(0, 0));
 
     original.blackboard_mut().remove(&PHASE);
-    assert_eq!(original.tick(&mut world, Time::from_millis(1, 1)), Status::Failure);
+    assert_eq!(
+        original.tick(&mut world, Time::from_millis(1, 1)),
+        Status::Failure
+    );
 
     let snapshot = original.snapshot();
     let mut restored = BehaviorTree::new(Box::new(SubtreeSlot::<(), u32>::new(
@@ -156,7 +159,10 @@ fn subtree_slot_snapshot_after_key_removal_drops_active_subtree() {
     )));
     restored.blackboard_mut().set(&PHASE, 3_u32);
     restored.restore(&snapshot).expect("restore");
-    assert_eq!(restored.tick(&mut world, Time::from_millis(500, 1)), Status::Running);
+    assert_eq!(
+        restored.tick(&mut world, Time::from_millis(500, 1)),
+        Status::Running
+    );
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -199,11 +205,11 @@ fn replace_subtree_aborts_the_old_subtree_and_installs_the_new_one() {
     let aborts_in_old = Arc::clone(&aborts);
     let mut tree = BehaviorTreeBuilder::<()>::new("replace")
         .selector(|b| {
-            b.raw(Box::new(Action::new("old", |_| Status::Running).with_abort(
-                move |_| {
+            b.raw(Box::new(
+                Action::new("old", |_| Status::Running).with_abort(move |_| {
                     aborts_in_old.fetch_add(1, Ordering::Relaxed);
-                },
-            )))
+                }),
+            ))
             .id("branch")
             .action("fallback", |_| Status::Running)
         })

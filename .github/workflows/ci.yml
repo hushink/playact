@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        toolchain: [stable, "1.95"]
+        toolchain: [stable, "1.92"]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +42,10 @@ jobs:
 
       - name: Test examples
         run: cargo test --workspace --all-features --examples
+
+      - name: Benchmarks
+        if: matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable'
+        run: cargo bench -p playact
 
       - name: no_std core
         if: matrix.toolchain == 'stable'

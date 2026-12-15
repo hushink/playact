@@ -20,10 +20,7 @@ use crate::tree::BehaviorTree;
 /// One recorded tick input: the virtual time and the user-supplied input
 /// applied to the world before ticking.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "trace-serde",
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(feature = "trace-serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScenarioFrame<I> {
     /// Time passed to the tree tick.
     pub time: Time,
@@ -40,10 +37,7 @@ pub struct ScenarioFrame<I> {
 /// recorded status sequence or [`Scenario::replay_with_trace`] to compare full
 /// trace output.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(
-    feature = "trace-serde",
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(feature = "trace-serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Scenario<I> {
     frames: Vec<ScenarioFrame<I>>,
     statuses: Vec<Status>,
@@ -139,9 +133,7 @@ impl<I> Scenario<I> {
     ) -> Result<Vec<Status>, ReplayMismatch> {
         let actual = self.replay(tree, world, apply);
         if self.statuses.len() == actual.len() {
-            for (index, (expected, actual)) in
-                self.statuses.iter().zip(actual.iter()).enumerate()
-            {
+            for (index, (expected, actual)) in self.statuses.iter().zip(actual.iter()).enumerate() {
                 if expected != actual {
                     return Err(ReplayMismatch {
                         index,

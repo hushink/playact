@@ -31,7 +31,7 @@ default features for a `no_std + alloc` core:
 playact = { version = "0.2", default-features = false }
 ```
 
-MSRV is **Rust 1.95** (edition 2024). The full feature list and the modules each
+MSRV is **Rust 1.92** (edition 2024). The full feature list and the modules each
 feature gates are in the [crate README](../README.md#feature-flags).
 
 ## 2. The tick model

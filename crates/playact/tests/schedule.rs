@@ -49,7 +49,10 @@ fn scheduler_tracks_frames_and_due_slots() {
     let slow = scheduler.register(TickSchedule::with_offset(interval(3), 1));
     let even = scheduler.register(TickSchedule::every(interval(2)));
     assert_eq!(scheduler.len(), 3);
-    assert_eq!(scheduler.slot_schedule(always), Some(TickSchedule::every(interval(1))));
+    assert_eq!(
+        scheduler.slot_schedule(always),
+        Some(TickSchedule::every(interval(1)))
+    );
     assert_eq!(scheduler.slot_schedule(99), None);
 
     let due: Vec<usize> = scheduler.due_slots().collect();

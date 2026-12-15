@@ -107,7 +107,7 @@ impl fmt::Debug for ParallelRunner {
 
 /// Ticks independent trees in parallel with at most `threads` workers.
 ///
-/// Convenience wrapper around [`ParallelRunner::new(threads).tick_all(..)`].
+/// Convenience wrapper around `ParallelRunner::new(threads).tick_all(..)`.
 pub fn tick_many<W: Send>(
     items: &mut [(&mut BehaviorTree<W>, &mut W)],
     time: Time,

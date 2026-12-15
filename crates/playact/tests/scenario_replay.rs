@@ -10,15 +10,14 @@ use playact::replay::{Scenario, ScenarioFrame};
 fn build_tree() -> BehaviorTree<Vec<u32>> {
     BehaviorTreeBuilder::<Vec<u32>>::new("scenario")
         .sequence(|b| {
-            b.wait(Duration::from_millis(100))
-                .action("sum", |ctx| {
-                    let total: u32 = ctx.world_ref().iter().sum();
-                    if total >= 3 {
-                        Status::Success
-                    } else {
-                        Status::Failure
-                    }
-                })
+            b.wait(Duration::from_millis(100)).action("sum", |ctx| {
+                let total: u32 = ctx.world_ref().iter().sum();
+                if total >= 3 {
+                    Status::Success
+                } else {
+                    Status::Failure
+                }
+            })
         })
         .build()
         .expect("tree")
@@ -79,11 +78,9 @@ fn recorded_scenario_replays_deterministically() {
     let mut second_tree = build_tree();
     let mut second_world = Vec::new();
     scenario
-        .replay_checked(
-            &mut second_tree,
-            &mut second_world,
-            |world, input| world.push(*input),
-        )
+        .replay_checked(&mut second_tree, &mut second_world, |world, input| {
+            world.push(*input)
+        })
         .expect("replay matches recorded statuses");
     assert_eq!(second_world, vec![1, 2]);
 }
@@ -97,9 +94,11 @@ fn replay_with_trace_captures_events() {
         scenario.replay_with_trace(&mut tree, &mut world, |world, input| world.push(*input));
     assert_eq!(statuses, vec![Status::Running, Status::Success]);
     assert!(!records.is_empty());
-    assert!(records
-        .iter()
-        .any(|record| matches!(record, playact::TraceRecord::Enter { .. })));
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record, playact::TraceRecord::Enter { .. }))
+    );
 }
 
 #[test]

@@ -659,12 +659,10 @@ fn restore_node_by_id<W>(
 /// Compact binary encoding/decoding of node state.
 ///
 /// Custom nodes can use this module to implement
-/// [`Node::save_own_state`](crate::Node::save_own_state),
-/// [`Node::load_own_state`](crate::Node::load_own_state),
-/// [`Node::save_state`](crate::Node::save_state), and
-/// [`Node::load_state`](crate::Node::load_state) without pulling in a
-/// serialization dependency. Implement [`Codec`] for a custom state type and
-/// call [`encode`] / [`decode`]. Built-in codecs cover primitive integers,
+/// [`crate::Node::save_own_state`], [`crate::Node::load_own_state`],
+/// [`crate::Node::save_state`], and [`crate::Node::load_state`] without
+/// pulling in a serialization dependency. Implement `Codec` for a custom state
+/// type and call `encode` / `decode`. Built-in codecs cover primitive integers,
 /// `bool`, `usize`, `String`, [`Duration`](core::time::Duration), `Option`,
 /// `Vec`, and tuples up to five elements.
 pub mod state {

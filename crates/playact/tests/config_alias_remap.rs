@@ -86,11 +86,12 @@ fn key_alias_rejects_empty_duplicates_and_shadowing() {
 #[test]
 fn unknown_alias_target_reports_the_key_used_in_config() {
     let mut registry = NodeRegistry::<()>::new();
-    registry.key_alias("ghost", "not_registered").expect("alias");
-    let spec = TreeSpec::from_json_str(
-        r#"{"root":{"type":"compare","key":"ghost","op":"eq","value":1}}"#,
-    )
-    .expect("parse spec");
+    registry
+        .key_alias("ghost", "not_registered")
+        .expect("alias");
+    let spec =
+        TreeSpec::from_json_str(r#"{"root":{"type":"compare","key":"ghost","op":"eq","value":1}}"#)
+            .expect("parse spec");
     let error = spec.build(&registry).err().expect("must fail");
     assert!(matches!(
         error.kind(),
@@ -115,7 +116,9 @@ fn scoped_registry() -> NodeRegistry<()> {
         })
         .expect("action");
     registry.key_alias("pin", PARENT_IN.name()).expect("alias");
-    registry.key_alias("pout", PARENT_OUT.name()).expect("alias");
+    registry
+        .key_alias("pout", PARENT_OUT.name())
+        .expect("alias");
     registry
 }
 
@@ -179,12 +182,10 @@ fn scoped_remap_rejects_mismatched_key_types() {
 
 #[test]
 fn builder_scoped_remap_rejects_mismatched_key_types() {
-    let error = ScopedSubtree::<()>::new(
-        "scoped",
-        Box::new(Action::new("ok", |_| Status::Success)),
-    )
-    .input_mapped(&PARENT_IN, &WRONG_TYPE)
-    .err()
-    .expect("type mismatch");
+    let error =
+        ScopedSubtree::<()>::new("scoped", Box::new(Action::new("ok", |_| Status::Success)))
+            .input_mapped(&PARENT_IN, &WRONG_TYPE)
+            .err()
+            .expect("type mismatch");
     assert!(matches!(error, BuildError::KeyTypeMismatch { .. }));
 }

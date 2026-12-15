@@ -101,6 +101,8 @@ fn format_debug<T: fmt::Debug + 'static>(value: &dyn Any) -> Option<String> {
     value.downcast_ref::<T>().map(|value| format!("{value:?}"))
 }
 
+type DebugFormatter = fn(&dyn Any) -> Option<String>;
+
 /// A read-only snapshot of one blackboard slot for diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlackboardEntry {
@@ -113,8 +115,7 @@ pub struct BlackboardEntry {
 }
 
 fn same_slot(left: SlotKey, right: SlotKey) -> bool {
-    left.1 == right.1
-        && (core::ptr::eq(left.0.as_ptr(), right.0.as_ptr()) || left.0 == right.0)
+    left.1 == right.1 && (core::ptr::eq(left.0.as_ptr(), right.0.as_ptr()) || left.0 == right.0)
 }
 
 /// Identifies a blackboard change listener registered with
@@ -164,7 +165,7 @@ pub struct Blackboard {
     slot_versions: Vec<(SlotKey, u64)>,
     clear_revision: u64,
     wake_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
-    debug_formatters: Vec<(TypeId, fn(&dyn Any) -> Option<String>)>,
+    debug_formatters: Vec<(TypeId, DebugFormatter)>,
 }
 
 impl Blackboard {
@@ -185,7 +186,9 @@ impl Blackboard {
     }
 
     fn find_slot(&self, slot: SlotKey) -> Option<usize> {
-        self.slots.iter().position(|entry| same_slot(entry.key, slot))
+        self.slots
+            .iter()
+            .position(|entry| same_slot(entry.key, slot))
     }
 
     fn find_version(&self, slot: SlotKey) -> Option<usize> {
@@ -394,8 +397,7 @@ impl Blackboard {
             .iter()
             .any(|(registered, _)| *registered == type_id)
         {
-            self.debug_formatters
-                .push((type_id, format_debug::<T>));
+            self.debug_formatters.push((type_id, format_debug::<T>));
         }
     }
 
