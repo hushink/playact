@@ -5,6 +5,7 @@ use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
+use core::time::Duration;
 
 use crate::blackboard::Blackboard;
 use crate::context::{Context, DEFAULT_STEP_BUDGET};
@@ -13,6 +14,58 @@ use crate::snapshot::{load_children, save_children, state};
 use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, Tracer};
+
+#[derive(Debug, Clone, Copy)]
+struct ServiceTiming {
+    period: Option<Duration>,
+    initial_delay: Duration,
+    first_tick: Option<Duration>,
+    last_run: Option<Duration>,
+}
+
+impl ServiceTiming {
+    fn every_tick() -> Self {
+        Self {
+            period: None,
+            initial_delay: Duration::ZERO,
+            first_tick: None,
+            last_run: None,
+        }
+    }
+
+    fn scheduled(period: Duration, initial_delay: Duration) -> Self {
+        Self {
+            period: Some(period),
+            initial_delay,
+            first_tick: None,
+            last_run: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.first_tick = None;
+        self.last_run = None;
+    }
+
+    fn due(&mut self, now: Duration) -> bool {
+        let Some(period) = self.period else {
+            return true;
+        };
+        let first = *self.first_tick.get_or_insert(now);
+        let ready_at = first.saturating_add(self.initial_delay);
+        if now < ready_at {
+            return false;
+        }
+        match self.last_run {
+            None => true,
+            Some(last) => now.saturating_sub(last) >= period,
+        }
+    }
+
+    fn mark_run(&mut self, now: Duration) {
+        self.last_run = Some(now);
+    }
+}
 
 /// A complete behavior tree.
 ///
@@ -27,6 +80,7 @@ pub struct BehaviorTree<W> {
     tracer: Option<Box<dyn Tracer + Send>>,
     services: Vec<BoxedNode<W>>,
     service_status: Vec<Option<Status>>,
+    service_timings: Vec<ServiceTiming>,
     last_status: Option<Status>,
     step_budget: usize,
 }
@@ -42,6 +96,7 @@ impl<W> BehaviorTree<W> {
             tracer: None,
             services: Vec::new(),
             service_status: Vec::new(),
+            service_timings: Vec::new(),
             last_status: None,
             step_budget: DEFAULT_STEP_BUDGET,
         }
@@ -111,6 +166,52 @@ impl<W> BehaviorTree<W> {
     pub fn add_service(&mut self, service: BoxedNode<W>) {
         self.services.push(service);
         self.service_status.push(None);
+        self.service_timings.push(ServiceTiming::every_tick());
+    }
+
+    /// Appends a service that runs at most once per `period`.
+    ///
+    /// The first tick establishes the schedule origin; the service runs on the
+    /// first tick and then whenever at least `period` has elapsed since its last
+    /// run. A zero period runs every tick.
+    pub fn add_service_with_interval(&mut self, service: BoxedNode<W>, period: Duration) {
+        self.add_service_scheduled(service, period, Duration::ZERO);
+    }
+
+    /// Appends a service with an interval and an initial delay.
+    ///
+    /// The first tick establishes the schedule origin; the service first runs
+    /// once `initial_delay` has elapsed since that tick, then at most once per
+    /// `period`. Reset and abort restart the schedule.
+    pub fn add_service_scheduled(
+        &mut self,
+        service: BoxedNode<W>,
+        period: Duration,
+        initial_delay: Duration,
+    ) {
+        self.services.push(service);
+        self.service_status.push(None);
+        self.service_timings
+            .push(ServiceTiming::scheduled(period, initial_delay));
+    }
+
+    /// Builder-style [`BehaviorTree::add_service_with_interval`].
+    #[must_use]
+    pub fn with_service_interval(mut self, service: BoxedNode<W>, period: Duration) -> Self {
+        self.add_service_with_interval(service, period);
+        self
+    }
+
+    /// Builder-style [`BehaviorTree::add_service_scheduled`].
+    #[must_use]
+    pub fn with_service_scheduled(
+        mut self,
+        service: BoxedNode<W>,
+        period: Duration,
+        initial_delay: Duration,
+    ) -> Self {
+        self.add_service_scheduled(service, period, initial_delay);
+        self
     }
 
     /// The list of service nodes.
@@ -180,6 +281,7 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                service_timings,
                 step_budget,
                 ..
             } = self;
@@ -190,9 +292,15 @@ impl<W> BehaviorTree<W> {
             let mut ctx =
                 Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
 
-            for (service, status) in services.iter_mut().zip(service_status.iter_mut()) {
+            let now = time.now;
+            for (index, service) in services.iter_mut().enumerate() {
+                if !service_timings[index].due(now) {
+                    continue;
+                }
                 let mut service_ctx = ctx.service_context();
-                *status = Some(service.tick(&mut service_ctx));
+                let service_status_value = service.tick(&mut service_ctx);
+                service_status[index] = Some(service_status_value);
+                service_timings[index].mark_run(now);
             }
 
             ctx.tick_root(root)
@@ -221,6 +329,7 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                service_timings,
                 step_budget,
                 ..
             } = self;
@@ -231,9 +340,15 @@ impl<W> BehaviorTree<W> {
             let mut ctx =
                 Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
 
-            for (service, status) in services.iter_mut().zip(service_status.iter_mut()) {
+            let now = time.now;
+            for (index, service) in services.iter_mut().enumerate() {
+                if !service_timings[index].due(now) {
+                    continue;
+                }
                 let mut service_ctx = ctx.service_context();
-                *status = Some(service.tick(&mut service_ctx));
+                let service_status_value = service.tick(&mut service_ctx);
+                service_status[index] = Some(service_status_value);
+                service_timings[index].mark_run(now);
             }
 
             ctx.tick_root(root)
@@ -251,6 +366,9 @@ impl<W> BehaviorTree<W> {
         self.root.reset();
         for service in &mut self.services {
             service.reset();
+        }
+        for timing in &mut self.service_timings {
+            timing.reset();
         }
         self.service_status.fill(None);
         self.last_status = None;
@@ -298,6 +416,9 @@ impl<W> BehaviorTree<W> {
         }
 
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
     }
 
@@ -345,6 +466,9 @@ impl<W> BehaviorTree<W> {
         }
 
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
     }
 
@@ -539,9 +663,15 @@ impl<W> BehaviorTree<W> {
 /// [`crate::SubtreeFactory`] when repeatable instantiation is needed.
 impl<W> Node<W> for BehaviorTree<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        for (service, status) in self.services.iter_mut().zip(self.service_status.iter_mut()) {
+        let now = ctx.time().now;
+        for index in 0..self.services.len() {
+            if !self.service_timings[index].due(now) {
+                continue;
+            }
             let mut service_ctx = ctx.service_context();
-            *status = Some(service.tick(&mut service_ctx));
+            let status = self.services[index].tick(&mut service_ctx);
+            self.service_status[index] = Some(status);
+            self.service_timings[index].mark_run(now);
         }
 
         let status = ctx.tick_child(0, &mut self.root);
@@ -561,6 +691,9 @@ impl<W> Node<W> for BehaviorTree<W> {
             self.services[index].reset();
         }
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
     }
 
@@ -574,6 +707,9 @@ impl<W> Node<W> for BehaviorTree<W> {
             self.services[index].reset();
         }
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
     }
 
@@ -581,6 +717,9 @@ impl<W> Node<W> for BehaviorTree<W> {
         self.root.reset();
         for service in &mut self.services {
             service.reset();
+        }
+        for timing in &mut self.service_timings {
+            timing.reset();
         }
         self.service_status.fill(None);
         self.last_status = None;

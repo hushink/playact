@@ -138,6 +138,24 @@ pub struct TreeSpec {
     /// Service nodes run before the root on every tick; defaults to empty.
     #[serde(default)]
     pub services: Vec<SpecNode>,
+    /// Optional per-service schedules; when non-empty its length must match
+    /// `services`. Entries default to running every tick.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_timings: Vec<ServiceTimingSpec>,
+}
+
+/// Optional schedule for one configured service.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTimingSpec {
+    /// Minimum interval between runs in milliseconds; when omitted the service
+    /// runs every tick.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// Delay after the first tick before the first run, in milliseconds.
+    #[serde(default)]
+    pub initial_delay_ms: u64,
 }
 
 /// Node description within a configuration.
@@ -524,6 +542,24 @@ pub enum SpecNode {
         /// Registered event key name.
         event: String,
     },
+    /// Waits for the next event from a registered broadcast event key.
+    WaitForBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key name.
+        event: String,
+    },
+    /// Aborts the child when a registered watched key changes.
+    OnChange {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered watch key name.
+        key: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
     /// Writes a fixed value to a registered typed key.
     SetValue {
         /// Display name.
@@ -767,10 +803,12 @@ impl SpecNode {
             | Self::Scoped { child, .. }
             | Self::Contract { child, .. }
             | Self::ExprGuard { child, .. }
-            | Self::ExprWhile { child, .. } => vec![(String::from("child"), child.as_ref())],
+            | Self::ExprWhile { child, .. }
+            | Self::OnChange { child, .. } => vec![(String::from("child"), child.as_ref())],
             Self::Wait { .. }
             | Self::WaitUntil { .. }
             | Self::WaitForEvent { .. }
+            | Self::WaitForBroadcastEvent { .. }
             | Self::SetValue { .. }
             | Self::Compare { .. }
             | Self::ExprCondition { .. }

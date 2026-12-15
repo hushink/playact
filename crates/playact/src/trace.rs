@@ -26,6 +26,8 @@ pub enum AbortReason {
     RaceDone,
     /// The whole tree was aborted externally.
     TreeAbort,
+    /// A watched blackboard key changed while the child was running.
+    Changed,
 }
 
 impl fmt::Display for AbortReason {
@@ -36,6 +38,7 @@ impl fmt::Display for AbortReason {
             Self::ParallelDone => "parallel_done",
             Self::RaceDone => "race_done",
             Self::TreeAbort => "tree_abort",
+            Self::Changed => "changed",
         })
     }
 }

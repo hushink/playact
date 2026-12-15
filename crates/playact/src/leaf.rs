@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use crate::blackboard::Key;
 use crate::context::Context;
-use crate::event::EventKey;
+use crate::event::{BroadcastEventKey, EventKey, EventSubscription};
 use crate::node::{Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
@@ -323,6 +323,79 @@ impl<W, T: Send + 'static> Node<W> for WaitForEvent<W, T> {
 
     fn kind(&self) -> Kind {
         Kind::WaitForEvent
+    }
+}
+
+/// Wait for the next event on a broadcast event channel.
+///
+/// The first tick subscribes at the current channel tail; each later tick
+/// probes the subscription, returning `Success` and re-arming after an event
+/// arrives. Unlike [`WaitForEvent`], multiple waiters observe the same event
+/// without consuming it from one another.
+pub struct WaitForBroadcastEvent<W, T: Clone + Send + 'static> {
+    name: String,
+    key: BroadcastEventKey<T>,
+    subscription: Option<EventSubscription<T>>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Clone + Send + 'static> WaitForBroadcastEvent<W, T> {
+    /// Creates the node for the given broadcast event key.
+    #[must_use]
+    pub fn new(key: BroadcastEventKey<T>) -> Self {
+        Self {
+            name: String::from("WaitForBroadcastEvent"),
+            key,
+            subscription: None,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The broadcast event key waited on.
+    #[must_use]
+    pub fn key(&self) -> &BroadcastEventKey<T> {
+        &self.key
+    }
+}
+
+impl<W, T: Clone + Send + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.subscription.is_none() {
+            self.subscription = Some(self.key.subscribe(ctx));
+        }
+        let received = self
+            .subscription
+            .as_mut()
+            .is_some_and(|subscription| subscription.next(ctx).is_some());
+        if received {
+            self.subscription = None;
+            Status::Success
+        } else {
+            Status::Running
+        }
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.subscription = None;
+    }
+
+    fn reset(&mut self) {
+        self.subscription = None;
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::WaitForBroadcastEvent
     }
 }
 

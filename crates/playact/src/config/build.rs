@@ -102,6 +102,17 @@ impl TreeSpec {
             .at(path)
         })?;
 
+        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+                message: format!(
+                    "service_timings length {} does not match services length {}",
+                    self.service_timings.len(),
+                    self.services.len()
+                ),
+            })
+            .at("service_timings"));
+        }
+
         let ctx = BuildCtx {
             registry,
             resolver,
@@ -120,7 +131,20 @@ impl TreeSpec {
 
         for (index, service) in self.services.iter().enumerate() {
             let node = build_node(service, &ctx, &format!("services[{index}]"))?;
-            tree.add_service(node);
+            match self.service_timings.get(index).and_then(|timing| timing.interval_ms) {
+                Some(interval_ms) => {
+                    let delay_ms = self
+                        .service_timings
+                        .get(index)
+                        .map_or(0, |timing| timing.initial_delay_ms);
+                    tree.add_service_scheduled(
+                        node,
+                        Duration::from_millis(interval_ms),
+                        Duration::from_millis(delay_ms),
+                    );
+                }
+                None => tree.add_service(node),
+            }
         }
 
         if let Some((id, node_path)) = tree.duplicate_node_id_path() {
@@ -477,6 +501,16 @@ fn build_node<W: 'static>(
             .registry
             .build_event(event, name.as_deref())
             .map_err(|error| error.at(path)),
+        SpecNode::WaitForBroadcastEvent { name, event } => ctx
+            .registry
+            .build_broadcast_event(event, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::OnChange { name, key, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_watch(key, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
         SpecNode::SetValue { name, key, value } => ctx
             .registry
             .build_set_value(key, name.as_deref(), value)

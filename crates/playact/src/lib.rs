@@ -159,16 +159,18 @@ pub use context::{Context, DEFAULT_STEP_BUDGET};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK,
-    Probability, Repeat, Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    OnChange, Probability, Repeat, Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 pub use diff::{DiffEntry, DiffHistory, DiffNode, MovedNode, RenamedNode, TreeDiff};
 pub use error::BuildError;
-pub use event::{EventKey, EventQueue};
+pub use event::{BroadcastEventKey, EventKey, EventQueue, EventSubscription};
 #[cfg(feature = "hot-reload")]
 pub use hot_reload::{HotReloadError, TreeWatcher};
 #[cfg(feature = "inspector")]
 pub use inspector::{Inspector, InspectorServer};
-pub use leaf::{Action, Condition, SetValue, TryAction, Wait, WaitForEvent, WaitUntil};
+pub use leaf::{
+    Action, Condition, SetValue, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil,
+};
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 #[cfg(feature = "blackboard-serde")]
 pub use persistence::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError};
@@ -219,18 +221,19 @@ pub mod prelude {
     pub use crate::key;
     pub use crate::{
         AbortReason, Action, AlwaysFail, AlwaysSucceed, BehaviorTree, BehaviorTreeBuilder,
-        Blackboard, BoxedNode, BranchBuilder, BuildError, CommandBuffer, Compare, CompareOp,
-        Condition, Context,
+        Blackboard, BoxedNode, BranchBuilder, BuildError, BroadcastEventKey, CommandBuffer,
+        Compare, CompareOp, Condition, Context, EventSubscription,
         Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
         Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
         MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,
-        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, Parallel, Probability, Race,
+        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race,
         RandomSelector, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
         RestoreError, Retry, SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
         SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
         Throttle, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot,
-        TryAction, UntilFailure, UntilSuccess, UtilityChild, UtilitySelector, Wait, WaitForEvent,
-        WaitUntil, WeightedChild, WeightedRandomSelector, While,
+        TryAction, UntilFailure, UntilSuccess, UtilityChild, UtilitySelector, Wait,
+        WaitForBroadcastEvent, WaitForEvent, WaitUntil, WeightedChild, WeightedRandomSelector,
+        While,
     };
     #[cfg(feature = "std")]
     pub use crate::{

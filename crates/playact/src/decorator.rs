@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
+use crate::blackboard::Key;
 use crate::context::Context;
 use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
@@ -1617,6 +1618,147 @@ impl<W> Node<W> for Throttle<W> {
         }
         self.window_start = window_start;
         self.used = used;
+        true
+    }
+}
+
+// ==================== OnChange ====================
+
+/// Aborts a running child when a watched blackboard key changes.
+///
+/// On activation the node records the current per-key version
+/// ([`crate::Blackboard::key_version`]). While the child runs, each tick checks
+/// whether the watched key was written, removed, or invalidated by a clear;
+/// when its version changed the child is `abort → reset` and the node returns
+/// `Failure` (allowing a reactive parent to re-decide). The next activation
+/// snapshots the new version and starts the child again. Changes to other keys
+/// and reads do not affect the node.
+///
+/// The observer detects writes/removals of the key, including writing the same
+/// value again.
+pub struct OnChange<W, T: Send + 'static> {
+    name: String,
+    key: Key<T>,
+    child: BoxedNode<W>,
+    last_version: Option<u64>,
+    child_running: bool,
+}
+
+impl<W, T: Send + 'static> OnChange<W, T> {
+    /// Creates the decorator for `key` around `child`; the default name is
+    /// `OnChange`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, key: &Key<T>, child: BoxedNode<W>) -> Self {
+        Self {
+            name: name.into(),
+            key: *key,
+            child,
+            last_version: None,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The watched blackboard key.
+    #[must_use]
+    pub fn key(&self) -> &Key<T> {
+        &self.key
+    }
+}
+
+impl<W, T: Send + 'static> Node<W> for OnChange<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let version = ctx.blackboard_ref().key_version(&self.key);
+        if self.last_version.is_none() {
+            self.last_version = Some(version);
+        } else if self.last_version != Some(version) {
+            self.last_version = Some(version);
+            if self.child_running {
+                ctx.abort_child(0, &mut self.child, AbortReason::Changed);
+            }
+            self.child_running = false;
+            return Status::Failure;
+        }
+
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.last_version = None;
+            self.child_running = false;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.last_version = None;
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.last_version = None;
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::OnChange
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(self.last_version, self.child_running)))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((last_version, child_running)) =
+            state::decode::<(Option<u64>, bool)>(bytes)
+        else {
+            return false;
+        };
+        self.last_version = last_version;
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.last_version,
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((last_version, child_running, child)) =
+            state::decode::<(Option<u64>, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.last_version = last_version;
+        self.child_running = child_running;
         true
     }
 }

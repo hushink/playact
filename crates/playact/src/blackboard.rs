@@ -7,7 +7,8 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use core::any::{Any, TypeId};
+use alloc::vec::Vec;
+use core::any::{Any, TypeId, type_name};
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
@@ -86,15 +87,52 @@ macro_rules! key {
 }
 
 type SlotKey = (&'static str, TypeId);
+type Listener = Box<dyn FnMut(&BlackboardChange) + Send>;
+
+/// Identifies a blackboard change listener registered with
+/// [`Blackboard::on_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlackboardListenerId(u64);
+
+/// A blackboard mutation delivered to listeners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlackboardChange {
+    /// A slot was written (inserted or replaced).
+    Set {
+        /// Key name.
+        key: &'static str,
+        /// Rust type name of the value type.
+        type_name: &'static str,
+    },
+    /// A slot was removed.
+    Removed {
+        /// Key name.
+        key: &'static str,
+        /// Rust type name of the value type.
+        type_name: &'static str,
+    },
+    /// Every slot was cleared.
+    Cleared,
+}
 
 /// Type-safe shared data slots.
 ///
 /// A blackboard lives as long as one [`crate::BehaviorTree`] and keeps its data
 /// across ticks; the same blackboard lets different nodes pass targets, caches,
 /// commands, and so on.
+///
+/// The board also tracks a monotonic revision and a per-key version
+/// ([`Blackboard::key_version`]) so observer nodes can detect changes without
+/// cloning or comparing values. Listeners registered with
+/// [`Blackboard::on_change`] are invoked synchronously after each mutation.
 #[derive(Default)]
 pub struct Blackboard {
     slots: BTreeMap<SlotKey, Box<dyn Any + Send>>,
+    listeners: Vec<(BlackboardListenerId, Listener)>,
+    next_listener_id: u64,
+    revision: u64,
+    slot_versions: BTreeMap<SlotKey, u64>,
+    clear_revision: u64,
 }
 
 impl Blackboard {
@@ -114,12 +152,81 @@ impl Blackboard {
         Self::new()
     }
 
+    fn bump(&mut self, slot: SlotKey) -> u64 {
+        self.revision += 1;
+        let revision = self.revision;
+        self.slot_versions.insert(slot, revision);
+        revision
+    }
+
+    fn notify(&mut self, change: &BlackboardChange) {
+        for (_, listener) in &mut self.listeners {
+            listener(change);
+        }
+    }
+
+    /// Registers a listener invoked after every mutation of this blackboard.
+    ///
+    /// Listeners run in registration order and only observe changes made after
+    /// registration. The callback receives metadata only; it cannot access the
+    /// blackboard directly (which would conflict with the active mutation).
+    pub fn on_change(
+        &mut self,
+        listener: impl FnMut(&BlackboardChange) + Send + 'static,
+    ) -> BlackboardListenerId {
+        self.next_listener_id += 1;
+        let id = BlackboardListenerId(self.next_listener_id);
+        self.listeners.push((id, Box::new(listener)));
+        id
+    }
+
+    /// Removes a listener previously registered with [`Blackboard::on_change`].
+    ///
+    /// Returns whether the listener existed.
+    pub fn remove_listener(&mut self, id: BlackboardListenerId) -> bool {
+        let before = self.listeners.len();
+        self.listeners.retain(|(candidate, _)| *candidate != id);
+        self.listeners.len() != before
+    }
+
+    /// The global mutation revision of the blackboard.
+    ///
+    /// Starts at zero and increases on every set, removal, or non-empty clear.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The version of a single key's slot.
+    ///
+    /// The version increases whenever the key is written, removed, or the whole
+    /// blackboard is cleared. Reading it does not allocate and does not require
+    /// cloning the stored value, which makes it suitable for change detection
+    /// in long-lived nodes.
+    #[must_use]
+    pub fn key_version<T: Send + 'static>(&self, key: &Key<T>) -> u64 {
+        let slot = (key.name, TypeId::of::<T>());
+        self.slot_versions
+            .get(&slot)
+            .copied()
+            .unwrap_or(0)
+            .max(self.clear_revision)
+    }
+
     /// Write a value, returning the old value if any.
     pub fn set<T: Send + 'static>(&mut self, key: &Key<T>, value: T) -> Option<T> {
-        self.slots
-            .insert((key.name, TypeId::of::<T>()), Box::new(value))
+        let slot = (key.name, TypeId::of::<T>());
+        let old = self
+            .slots
+            .insert(slot, Box::new(value))
             .and_then(|old| old.downcast::<T>().ok())
-            .map(|old| *old)
+            .map(|old| *old);
+        self.bump(slot);
+        self.notify(&BlackboardChange::Set {
+            key: key.name,
+            type_name: type_name::<T>(),
+        });
+        old
     }
 
     /// Read a value.
@@ -143,15 +250,26 @@ impl Blackboard {
     }
 
     /// Read a value or insert one.
+    ///
+    /// An insertion mutates the board and notifies listeners; returning an
+    /// already-present slot does not.
     pub fn get_or_insert_with<T: Send + 'static>(
         &mut self,
         key: &Key<T>,
         f: impl FnOnce() -> T,
     ) -> &mut T {
+        let slot = (key.name, TypeId::of::<T>());
+        if !self.slots.contains_key(&slot) {
+            self.slots.insert(slot, Box::new(f()));
+            self.bump(slot);
+            self.notify(&BlackboardChange::Set {
+                key: key.name,
+                type_name: type_name::<T>(),
+            });
+        }
         self.slots
-            .entry((key.name, TypeId::of::<T>()))
-            .or_insert_with(|| Box::new(f()))
-            .downcast_mut::<T>()
+            .get_mut(&slot)
+            .and_then(|slot| slot.downcast_mut::<T>())
             .expect("playact blackboard slot type invariant violated")
     }
 
@@ -163,20 +281,44 @@ impl Blackboard {
 
     /// Remove and return a value.
     pub fn remove<T: Send + 'static>(&mut self, key: &Key<T>) -> Option<T> {
-        self.slots
-            .remove(&(key.name, TypeId::of::<T>()))
+        let slot = (key.name, TypeId::of::<T>());
+        let removed = self
+            .slots
+            .remove(&slot)
             .and_then(|slot| slot.downcast::<T>().ok())
-            .map(|value| *value)
+            .map(|value| *value);
+        if removed.is_some() {
+            self.bump(slot);
+            self.notify(&BlackboardChange::Removed {
+                key: key.name,
+                type_name: type_name::<T>(),
+            });
+        }
+        removed
     }
 
     /// Remove the given key, discarding any old value.
     pub fn clear_key<T: Send + 'static>(&mut self, key: &Key<T>) {
-        self.slots.remove(&(key.name, TypeId::of::<T>()));
+        let slot = (key.name, TypeId::of::<T>());
+        if self.slots.remove(&slot).is_some() {
+            self.bump(slot);
+            self.notify(&BlackboardChange::Removed {
+                key: key.name,
+                type_name: type_name::<T>(),
+            });
+        }
     }
 
     /// Clear all slots.
     pub fn clear(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
         self.slots.clear();
+        self.revision += 1;
+        self.clear_revision = self.revision;
+        self.slot_versions.clear();
+        self.notify(&BlackboardChange::Cleared);
     }
 
     /// Number of slots.
@@ -196,6 +338,7 @@ impl fmt::Debug for Blackboard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Blackboard")
             .field("len", &self.slots.len())
+            .field("revision", &self.revision)
             .finish_non_exhaustive()
     }
 }

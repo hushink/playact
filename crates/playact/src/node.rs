@@ -78,6 +78,10 @@ pub enum Kind {
     WaitUntil,
     /// Waits for a typed event.
     WaitForEvent,
+    /// Waits for the next event on a broadcast event channel.
+    WaitForBroadcastEvent,
+    /// Aborts the child when a watched blackboard key changes.
+    OnChange,
     /// Closure action.
     Action,
     /// Fallible closure action.
@@ -136,6 +140,8 @@ impl Kind {
             Self::Wait => "wait",
             Self::WaitUntil => "wait_until",
             Self::WaitForEvent => "wait_for_event",
+            Self::WaitForBroadcastEvent => "wait_for_broadcast_event",
+            Self::OnChange => "on_change",
             Self::Action => "action",
             Self::TryAction => "try_action",
             Self::AsyncAction => "async_action",
@@ -187,6 +193,8 @@ impl Kind {
             "wait" => Self::Wait,
             "wait_until" => Self::WaitUntil,
             "wait_for_event" => Self::WaitForEvent,
+            "wait_for_broadcast_event" => Self::WaitForBroadcastEvent,
+            "on_change" => Self::OnChange,
             "action" => Self::Action,
             "try_action" => Self::TryAction,
             "async_action" => Self::AsyncAction,

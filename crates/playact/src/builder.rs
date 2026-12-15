@@ -21,12 +21,14 @@ use crate::composite::{
 };
 use crate::context::Context;
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, Probability, Repeat, Retry,
-    Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, OnChange, Probability, Repeat,
+    Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 use crate::error::BuildError;
-use crate::event::EventKey;
-use crate::leaf::{Action, Condition, SetValue, TryAction, Wait, WaitForEvent, WaitUntil};
+use crate::event::{BroadcastEventKey, EventKey};
+use crate::leaf::{
+    Action, Condition, SetValue, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil,
+};
 use crate::node::{BoxedNode, IdentifiedNode, NodeId};
 use crate::scope::{ScopedKeySpec, ScopedSubtree};
 use crate::status::Status;
@@ -250,6 +252,17 @@ where
         T: Send + 'static,
     {
         self.push_node(Box::new(WaitForEvent::new(key)))
+    }
+
+    /// Appends a leaf that waits for the next event on a broadcast channel.
+    pub fn wait_for_broadcast_event<T>(
+        self,
+        key: BroadcastEventKey<T>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + 'static,
+    {
+        self.push_node(Box::new(WaitForBroadcastEvent::new(key)))
     }
 
     /// Appends a leaf that writes a fixed value to the blackboard on every
@@ -671,6 +684,21 @@ where
         f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
     ) -> BehaviorTreeBuilder<W, S::Next> {
         self.decorator(f, move |child| Box::new(Throttle::new(window, max, child)))
+    }
+
+    /// Aborts the running child when `key` changes; see [`OnChange`].
+    pub fn on_change<T>(
+        self,
+        key: &Key<T>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + 'static,
+    {
+        let key = *key;
+        self.decorator(f, move |child| {
+            Box::new(OnChange::new("OnChange", &key, child))
+        })
     }
 
     /// Wraps a subtree in a private blackboard.
