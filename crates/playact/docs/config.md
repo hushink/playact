@@ -316,6 +316,7 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `parallel` | - | `name`, `success` (`all`), `failure` (`any`), `children` (`[]`) | single-tick threshold aggregation |
 | `mem_parallel` | - | `name`, `success` (`all`), `failure` (`any`), `children` (`[]`) | accumulates terminal states across ticks |
 | `race` | - | `name`, `children` (`[]`) | first terminal child wins |
+| `after` | - | `name`, `children` (`[]`) | children tick in parallel but must succeed in child order |
 | `switch` | `key` | `name`, `values` (`[]`), `children` (`[]`), `default` (`null`) | branch by a registered typed key |
 | `utility_selector` | - | `name`, `hysteresis` (`0.0`), `branches` (`[]`) | scores branches every tick |
 | `if_then_else` | `condition`, `then`, `else` | `name`, `params` (`null`) | predicate-selected branch |
@@ -386,7 +387,10 @@ Compact examples:
 | `delay` | `duration_ms`, `child` | `name` | waits virtual time before the first child tick of an activation |
 | `retry_backoff` | `max_attempts`, `initial_delay_ms`, `child` | `name`, `max_delay_ms` (`initial_delay_ms`) | retries failures with exponential virtual-time backoff |
 | `run_once` | `child` | `name` | runs the child once and caches its terminal status until reset |
-| `cooldown` | `duration_ms`, `child` | `name` | cooldown after Success |
+| `entry_action` | `action`, `child` | `name`, `params` (`null`) | runs a registered action before the child's first tick per activation |
+| `exit_action` | `action`, `child` | `name`, `params` (`null`) | runs a registered action when the child terminates or is aborted |
+| `status_map` | `child` | `name`, `success`, `failure`, `running` | remaps child statuses (`success`/`failure`/`running`, default identity) |
+| `cooldown` | `duration_ms`, `child` | `name`, `trigger` (`success`; `failure`/`any`) | cooldown after the trigger status |
 | `timeout` | `duration_ms`, `child` | `name` | virtual-time timeout |
 | `limiter` | `max` (`> 0`), `child` | `name` | terminal-result quota |
 | `throttle` | `window_ms`, `max` (`> 0`), `child` | `name` | terminal-result rate limit |
@@ -424,13 +428,16 @@ Compact examples:
 | `wait` | `duration_ms` | `name` | virtual-time wait |
 | `wait_until` | `condition` | `name`, `params` (`null`) | waits for a predicate |
 | `wait_for_event` | `event` | `name` | consumes the registered event queue FIFO |
+| `wait_for_any_event` | `events` | `name` | consumes the first event from any listed registered queue (all same type) |
 | `wait_for_broadcast_event` | `event` | `name` | waits for a broadcast event on a registered broadcast key |
 | `wait_for_key_change` | `key` | `name` | waits until a registered watched key version changes (wake-hint friendly) |
 | `emit_event` | `event`, `value` | `name` | pushes a typed value to a registered event queue |
+| `emit_command` | `key`, `value` | `name` | pushes a cloned command to a registered command buffer |
 | `publish_broadcast_event` | `event`, `value` | `name` | publishes a typed value to a registered broadcast channel |
 | `expr_condition` | `expr` | `name` | condition leaf driven by an inline boolean expression |
 | `expr_wait_until` | `expr` | `name` | waits until an inline boolean expression is true |
 | `expr_set_value` | `key`, `expr` | `name` | writes an inline expression result to a registered expression key |
+| `expr_script` | `script` | `name` | executes ordered `key = expression;` assignments in one transaction |
 | `compare_keys` | `left`, `right`, `op` | `name` | compares two registered compare keys |
 | `log` | `message` | `name`, `level` (`info`; `debug`/`info`/`warn`/`error`) | logs a message and returns `Success` |
 | `succeed` / `noop` | - | `name` | constant success leaves |
@@ -483,11 +490,18 @@ registered key identifiers, unary `!`/`-`, arithmetic `+ - * / %`, comparisons
 type-checked at build time; missing keys and runtime arithmetic errors make the
 condition evaluate to `false`.
 
+`expr_script` accepts statements of the form `key = expression;` separated by
+`;` (the trailing `;` is optional). Assignment targets and expression
+identifiers must be registered with `expr_key`, and each right-hand side must
+match its destination type. Statements run in order in one blackboard write
+transaction, so later statements observe earlier writes; the first evaluation or
+conversion error returns `Failure` and stops the script.
+
 ## Registry mapping
 
 | Configuration | Registration |
 |---|---|
-| `action` | `registry.action::<P>(name, factory)` |
+| `action` / `entry_action` / `exit_action` | `registry.action::<P>(name, factory)` |
 | `condition` | `registry.condition::<P>(name, factory)`; also a predicate |
 | `try_action` | `registry.try_action::<P, E>(name, factory)` |
 | `async_action` | `registry.async_action::<P>(name, factory)` |
@@ -495,8 +509,9 @@ condition evaluate to `false`.
 | `utility_selector` branch `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
-| `wait_for_event` | `registry.event_key::<T>(key)` (requires `Clone + Deserialize`) |
+| `wait_for_event` / `wait_for_any_event` | `registry.event_key::<T>(key)` (requires `Clone + Deserialize`; all queues in `wait_for_any_event` must share `T`) |
 | `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
+| `emit_command` | `registry.command_key::<C>(key)` (requires `Clone + Deserialize`) |
 | `wait_for_broadcast_event` | `registry.broadcast_event_key::<T>(key)` (requires `Clone + Deserialize`) |
 | `publish_broadcast_event` / `on_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
 | `compare` | `registry.compare_key::<T>(key)` |
@@ -504,6 +519,7 @@ condition evaluate to `false`.
 | `on_change` / `wait_for_key_change` | `registry.watch_key::<T>(key)` |
 | `expr_*` identifiers | `registry.expr_key::<T>(key)` |
 | `expr_set_value` destination | `registry.expr_key::<T>(key)` with an `ExprConvert` type that supports assignment |
+| `expr_script` identifiers and targets | `registry.expr_key::<T>(key)` |
 | key aliases | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)` (value must be `Clone`) |
 | `contract` | `registry.contract_key(&KEY)` |
@@ -511,9 +527,9 @@ condition evaluate to `false`.
 | `custom` | `registry.custom::<P>(kind, factory)` |
 
 Key aliases are resolved at build time anywhere a key name is accepted (`switch`,
-`set_value`, `compare`, `wait_for_event`, broadcast/scheduled events, `scoped`,
-`contract`, and expression identifiers). An alias cannot shadow another key or
-alias name.
+`set_value`, `compare`, `wait_for_event`, `wait_for_any_event`, `emit_command`,
+broadcast/scheduled events, `scoped`, `contract`, and expression identifiers). An
+alias cannot shadow another key or alias name.
 
 Factories receive typed params once per node and return that node's independent
 tick/condition/score closure. `condition` names are also predicates; use
@@ -554,8 +570,8 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 - Parse errors are `ConfigError` with an optional path.
 - Build errors are `ConfigBuildError` with a path and a typed
   `ConfigBuildErrorKind` such as `UnknownAction`, `UnknownSwitchKey`,
-  `UnknownSubtreeTemplate`, `InvalidParams`, `DuplicateNodeId`, or
-  `DuplicateSwitchValue`.
+  `UnknownCommandKey`, `UnknownSubtreeTemplate`, `InvalidParams`,
+  `DuplicateNodeId`, or `DuplicateSwitchValue`.
 - `TreeSpec::json_schema()` (feature `schema`) returns a JSON Schema for editor
   completion and external validation.
 - `NodeRegistry::json_schema()` (feature `schema`) returns the same schema with

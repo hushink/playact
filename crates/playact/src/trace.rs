@@ -28,6 +28,8 @@ pub enum AbortReason {
     TreeAbort,
     /// A watched blackboard key changed while the child was running.
     Changed,
+    /// A status-mapping decorator turned a running child into a terminal result.
+    Mapped,
 }
 
 impl fmt::Display for AbortReason {
@@ -39,6 +41,7 @@ impl fmt::Display for AbortReason {
             Self::RaceDone => "race_done",
             Self::TreeAbort => "tree_abort",
             Self::Changed => "changed",
+            Self::Mapped => "mapped",
         })
     }
 }

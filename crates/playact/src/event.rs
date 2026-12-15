@@ -8,7 +8,7 @@
 use alloc::collections::VecDeque;
 use core::fmt;
 
-use crate::blackboard::Key;
+use crate::blackboard::{Blackboard, Key};
 use crate::context::Context;
 
 /// A FIFO queue of events of one type.
@@ -133,6 +133,10 @@ impl<T: Send + Sync + 'static> EventKey<T> {
     /// Removes the oldest event, if any.
     pub fn pop<W>(&self, ctx: &mut Context<'_, W>) -> Option<T> {
         ctx.with_blackboard_mut(|board| board.get_mut(&self.key)?.pop())
+    }
+
+    pub(crate) fn pop_from(&self, board: &mut Blackboard) -> Option<T> {
+        board.get_mut(&self.key)?.pop()
     }
 
     /// Number of queued events.

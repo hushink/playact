@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
-    ReactiveSequence, Selector, Sequence, SimpleParallel, Threshold, UtilityChild, UtilitySelector,
-    WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
+    After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
+    ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Threshold,
+    UtilityChild, UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::contract::SubtreeContract;
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Delay, Guard, Inverter, Limiter, OnBroadcastEvent,
-    OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce, Throttle,
-    Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, Delay, EntryAction, ExitAction, Guard, Inverter, Limiter,
+    OnBroadcastEvent, OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff,
+    RunOnce, StatusMap, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
@@ -353,6 +353,10 @@ fn build_node<W: 'static>(
             let node = Race::new(build_children(children, ctx, path)?);
             Ok(Box::new(with_name(node, name)))
         }
+        SpecNode::After { name, children } => {
+            let node = After::new(build_children(children, ctx, path)?);
+            Ok(Box::new(with_name(node, name)))
+        }
         SpecNode::MemParallel {
             name,
             success,
@@ -508,13 +512,13 @@ fn build_node<W: 'static>(
         SpecNode::Cooldown {
             name,
             duration_ms,
+            trigger,
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
-            Ok(Box::new(with_name(
-                Cooldown::new(Duration::from_millis(*duration_ms), child),
-                name,
-            )))
+            let node =
+                Cooldown::new(Duration::from_millis(*duration_ms), child).with_trigger(*trigger);
+            Ok(Box::new(with_name(node, name)))
         }
         SpecNode::Timeout {
             name,
@@ -563,6 +567,10 @@ fn build_node<W: 'static>(
             .registry
             .build_event(event, name.as_deref())
             .map_err(|error| error.at(path)),
+        SpecNode::WaitForAnyEvent { name, events } => ctx
+            .registry
+            .build_wait_for_any_event(events, name.as_deref())
+            .map_err(|error| error.at(path)),
         SpecNode::WaitForBroadcastEvent { name, event } => ctx
             .registry
             .build_broadcast_event(event, name.as_deref())
@@ -574,6 +582,10 @@ fn build_node<W: 'static>(
         SpecNode::EmitEvent { name, event, value } => ctx
             .registry
             .build_emit_event(event, name.as_deref(), value)
+            .map_err(|error| error.at(path)),
+        SpecNode::EmitCommand { name, key, value } => ctx
+            .registry
+            .build_emit_command(key, name.as_deref(), value)
             .map_err(|error| error.at(path)),
         SpecNode::PublishBroadcastEvent { name, event, value } => ctx
             .registry
@@ -652,6 +664,54 @@ fn build_node<W: 'static>(
             let node = RunOnce::new(child);
             Ok(Box::new(with_name(node, name)))
         }
+        SpecNode::EntryAction {
+            name,
+            action,
+            params,
+            child,
+        } => {
+            let action_node = ctx
+                .registry
+                .build_action(action, params, Vec::new())
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = EntryAction::from_node("EntryAction", action_node, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::ExitAction {
+            name,
+            action,
+            params,
+            child,
+        } => {
+            let action_node = ctx
+                .registry
+                .build_action(action, params, Vec::new())
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = ExitAction::from_node("ExitAction", action_node, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::StatusMap {
+            name,
+            success,
+            failure,
+            running,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let mut node = StatusMap::new(child);
+            if let Some(status) = success {
+                node = node.map_success((*status).into());
+            }
+            if let Some(status) = failure {
+                node = node.map_failure((*status).into());
+            }
+            if let Some(status) = running {
+                node = node.map_running((*status).into());
+            }
+            Ok(Box::new(with_name(node, name)))
+        }
         SpecNode::SetValue { name, key, value } => ctx
             .registry
             .build_set_value(key, name.as_deref(), value)
@@ -677,6 +737,10 @@ fn build_node<W: 'static>(
         SpecNode::ExprSetValue { name, key, expr } => ctx
             .registry
             .build_expr_set_value(key, name.as_deref(), expr)
+            .map_err(|error| error.at(path)),
+        SpecNode::ExprScript { name, script } => ctx
+            .registry
+            .build_expr_script(script, name.as_deref())
             .map_err(|error| error.at(path)),
         SpecNode::ExprCondition { name, expr } => {
             let predicate = ctx
@@ -1073,6 +1137,7 @@ impl_named_node!(
     WeightedRandomSequence,
     Parallel,
     Race,
+    After,
     MemParallel,
     UtilitySelector,
     SimpleParallel,
@@ -1084,6 +1149,9 @@ impl_named_node!(
     Delay,
     RetryBackoff,
     RunOnce,
+    EntryAction,
+    ExitAction,
+    StatusMap,
     Repeat,
     Retry,
     UntilSuccess,

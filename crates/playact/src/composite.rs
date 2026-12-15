@@ -3017,6 +3017,170 @@ impl<W> Node<W> for MemParallel<W> {
 
 // ==================== Race ====================
 
+/// Parallel node whose children must succeed in child order.
+///
+/// Every child from the first not-yet-succeeded index onward is ticked each
+/// activation. A child may return `Running`; children after it are still ticked
+/// in parallel, but if a later child succeeds before an earlier one has
+/// succeeded, the node aborts the remaining running children and returns
+/// `Failure`. When all children succeed in order the node returns `Success` and
+/// starts fresh on the next tick. An empty `After` returns `Success`.
+pub struct After<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    next_success_index: usize,
+    running: Vec<bool>,
+}
+
+impl<W> After<W> {
+    /// Creates the node from its children.
+    #[must_use]
+    pub fn new(children: Vec<BoxedNode<W>>) -> Self {
+        let running = alloc::vec![false; children.len()];
+        Self {
+            name: String::from("After"),
+            children,
+            next_success_index: 0,
+            running,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn abort_running(&mut self, ctx: &mut Context<'_, W>, reason: AbortReason) {
+        for index in 0..self.children.len() {
+            if self.running[index] {
+                ctx.abort_child(index, &mut self.children[index], reason);
+            }
+            self.running[index] = false;
+        }
+    }
+}
+
+impl<W> Node<W> for After<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.children.is_empty() {
+            return Status::Success;
+        }
+
+        let start = self.next_success_index;
+        for index in start..self.children.len() {
+            let status = ctx.tick_child(index, &mut self.children[index]);
+            self.running[index] = status.is_running();
+            match status {
+                Status::Running => {}
+                Status::Failure => {
+                    self.running[index] = false;
+                    self.abort_running(ctx, AbortReason::ParallelDone);
+                    self.next_success_index = 0;
+                    return Status::Failure;
+                }
+                Status::Success => {
+                    self.running[index] = false;
+                    if index != self.next_success_index {
+                        self.abort_running(ctx, AbortReason::ParallelDone);
+                        self.next_success_index = 0;
+                        return Status::Failure;
+                    }
+                    self.next_success_index += 1;
+                }
+            }
+        }
+
+        if self.next_success_index == self.children.len() {
+            self.next_success_index = 0;
+            Status::Success
+        } else {
+            Status::Running
+        }
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        self.abort_running(ctx, AbortReason::Preempted);
+        self.next_success_index = 0;
+    }
+
+    fn reset(&mut self) {
+        self.next_success_index = 0;
+        self.running.fill(false);
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::After
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("next_success_index"),
+            alloc::format!("{}", self.next_success_index)
+        )]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.next_success_index,
+            self.running.clone(),
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((next_success_index, running)) = state::decode::<(usize, Vec<bool>)>(bytes) else {
+            return false;
+        };
+        if next_success_index > self.children.len() || running.len() != self.children.len() {
+            return false;
+        }
+        self.next_success_index = next_success_index;
+        self.running = running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.next_success_index,
+            self.running.clone(),
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((next_success_index, running, children)) =
+            state::decode::<(usize, Vec<bool>, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if next_success_index > self.children.len()
+            || running.len() != self.children.len()
+            || !load_children(&mut self.children, &children)
+        {
+            return false;
+        }
+        self.next_success_index = next_success_index;
+        self.running = running;
+        true
+    }
+}
+
 /// Race node: all children advance in parallel, and the first child to return a
 /// terminal status wins.
 ///

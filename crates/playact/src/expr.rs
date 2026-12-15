@@ -36,6 +36,8 @@ use crate::status::Status;
 
 /// Maximum expression source length in bytes.
 const MAX_EXPR_LEN: usize = 4096;
+/// Maximum script source length in bytes.
+const MAX_SCRIPT_LEN: usize = MAX_EXPR_LEN * 4;
 /// Maximum nesting depth during parsing.
 const MAX_PARSE_DEPTH: usize = 64;
 
@@ -630,6 +632,338 @@ impl<W> Node<W> for ExprSetValue<W> {
         alloc::vec![
             (String::from("key"), String::from(self.target.name())),
             (String::from("expr"), String::from(self.expr.source())),
+        ]
+    }
+}
+
+struct ScriptStatement {
+    target: Arc<dyn ExprKeySpec>,
+    expr: CompiledExpr,
+}
+
+/// A compiled sequence of expression assignments against blackboard keys.
+///
+/// Statements are separated by `;` (a trailing `;` is optional) and have the
+/// form `key = expression`. Each right-hand side is type-checked against its
+/// destination key at compile time. Execution runs all statements in order
+/// inside one blackboard transaction, so later statements observe earlier
+/// writes.
+pub struct CompiledScript {
+    statements: Vec<ScriptStatement>,
+    source: String,
+}
+
+impl fmt::Debug for CompiledScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledScript")
+            .field("source", &self.source)
+            .field("statements", &self.statements.len())
+            .finish()
+    }
+}
+
+impl CompiledScript {
+    /// The source script text.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Number of assignment statements.
+    #[must_use]
+    pub fn statement_count(&self) -> usize {
+        self.statements.len()
+    }
+
+    /// Executes every statement in order against one blackboard.
+    ///
+    /// Stops at the first evaluation or conversion error.
+    pub fn execute(&self, board: &mut Blackboard) -> Result<(), ExprError> {
+        for statement in &self.statements {
+            let value = statement.expr.eval(board)?;
+            if !statement.target.set_value(board, value) {
+                return Err(ExprError::new(format!(
+                    "cannot assign expression result to key `{}`",
+                    statement.target.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RawStatement<'a> {
+    text: &'a str,
+    offset: usize,
+}
+
+fn split_script(source: &str) -> Result<Vec<RawStatement<'_>>, ExprError> {
+    let bytes = source.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == quote {
+                in_string = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => in_string = Some(byte),
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Err(ExprError::at(index, "unexpected `)`"));
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => {
+                let raw = &source[start..index];
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    let offset = start + (raw.len() - raw.trim_start().len());
+                    return Err(ExprError::at(offset, "empty statement"));
+                }
+                let offset = start + (raw.len() - raw.trim_start().len());
+                statements.push(RawStatement {
+                    text: trimmed,
+                    offset,
+                });
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+
+    if in_string.is_some() {
+        return Err(ExprError::at(source.len(), "unterminated string literal"));
+    }
+    if depth != 0 {
+        return Err(ExprError::at(source.len(), "unterminated parenthesis"));
+    }
+
+    let tail = &source[start..];
+    let trimmed = tail.trim();
+    if !trimmed.is_empty() {
+        let offset = start + (tail.len() - tail.trim_start().len());
+        statements.push(RawStatement {
+            text: trimmed,
+            offset,
+        });
+    }
+    if statements.is_empty() {
+        return Err(ExprError::at(0, "script has no statements"));
+    }
+    Ok(statements)
+}
+
+fn valid_key_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == ':')
+}
+
+fn split_assignment<'a>(
+    statement: &RawStatement<'a>,
+) -> Result<(&'a str, usize, &'a str, usize), ExprError> {
+    let bytes = statement.text.as_bytes();
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == quote {
+                in_string = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => in_string = Some(byte),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
+                let previous = index.checked_sub(1).and_then(|i| bytes.get(i).copied());
+                let next = bytes.get(index + 1).copied();
+                if next == Some(b'=') || matches!(previous, Some(b'=' | b'!' | b'<' | b'>')) {
+                    index += 1;
+                    continue;
+                }
+                let raw_lhs = &statement.text[..index];
+                let lhs = raw_lhs.trim();
+                let lhs_offset = statement.offset + (raw_lhs.len() - raw_lhs.trim_start().len());
+                if !valid_key_name(lhs) {
+                    return Err(ExprError::at(
+                        lhs_offset,
+                        format!("invalid assignment target `{lhs}`"),
+                    ));
+                }
+                let raw_rhs = &statement.text[index + 1..];
+                let rhs = raw_rhs.trim();
+                let rhs_offset =
+                    statement.offset + index + 1 + (raw_rhs.len() - raw_rhs.trim_start().len());
+                if rhs.is_empty() {
+                    return Err(ExprError::at(rhs_offset, "missing expression after `=`"));
+                }
+                return Ok((lhs, lhs_offset, rhs, rhs_offset));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Err(ExprError::at(
+        statement.offset,
+        "expected `key = expression` statement",
+    ))
+}
+
+/// Parses, binds, and type-checks a script of `key = expression` statements.
+///
+/// Statements are separated by `;`; a trailing `;` is optional. `keys` supplies
+/// the blackboard key specifications used by both assignment targets and
+/// right-hand expressions.
+pub fn compile_script(
+    source: &str,
+    keys: &[Arc<dyn ExprKeySpec>],
+) -> Result<CompiledScript, ExprError> {
+    if source.len() > MAX_SCRIPT_LEN {
+        return Err(ExprError::at(
+            MAX_SCRIPT_LEN,
+            format!("script exceeds {MAX_SCRIPT_LEN} bytes"),
+        ));
+    }
+    let raw_statements = split_script(source)?;
+    let mut statements = Vec::with_capacity(raw_statements.len());
+    for raw in &raw_statements {
+        let (lhs, lhs_offset, rhs, rhs_offset) = split_assignment(raw)?;
+        let target = keys
+            .iter()
+            .find(|spec| spec.name() == lhs)
+            .cloned()
+            .ok_or_else(|| ExprError::at(lhs_offset, format!("unknown assignment key `{lhs}`")))?;
+        if !target.supports_set() {
+            return Err(ExprError::at(
+                lhs_offset,
+                format!("key `{lhs}` does not support expression assignment"),
+            ));
+        }
+        let expr = compile(rhs, keys).map_err(|error| {
+            let position = error
+                .position
+                .map_or(rhs_offset, |position| rhs_offset + position);
+            ExprError {
+                message: error.message,
+                position: Some(position),
+            }
+        })?;
+        if expr.result_type() != target.value_type() {
+            return Err(ExprError::at(
+                rhs_offset,
+                format!(
+                    "expression returns {}, but key `{lhs}` requires {}",
+                    expr.result_type(),
+                    target.value_type()
+                ),
+            ));
+        }
+        statements.push(ScriptStatement { target, expr });
+    }
+    Ok(CompiledScript {
+        statements,
+        source: String::from(source),
+    })
+}
+
+/// Leaf that executes a compiled expression script inside one transaction.
+///
+/// All statements run in order within a single blackboard write transaction, so
+/// later statements observe writes from earlier ones and on a
+/// [`crate::SharedBlackboard`] the whole script is atomic. Evaluation or
+/// conversion errors are reported through the tracer and return `Failure`.
+pub struct ExprScript<W> {
+    name: String,
+    script: CompiledScript,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W> ExprScript<W> {
+    /// Creates the leaf from a compiled script.
+    #[must_use]
+    pub fn new(name: impl Into<String>, script: CompiledScript) -> Self {
+        Self {
+            name: name.into(),
+            script,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The compiled script executed by this leaf.
+    #[must_use]
+    pub fn script(&self) -> &CompiledScript {
+        &self.script
+    }
+
+    /// The original script source text.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        self.script.source()
+    }
+}
+
+impl<W> Node<W> for ExprScript<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        match ctx.with_blackboard_mut(|board| self.script.execute(board)) {
+            Ok(()) => Status::Success,
+            Err(error) => {
+                ctx.report_error(&self.name, Kind::ExprScript, &error);
+                Status::Failure
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::ExprScript
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (
+                String::from("statements"),
+                alloc::format!("{}", self.script.statement_count())
+            ),
+            (String::from("script"), String::from(self.script.source())),
         ]
     }
 }

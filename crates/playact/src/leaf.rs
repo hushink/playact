@@ -8,6 +8,7 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use crate::blackboard::Key;
+use crate::command::CommandBuffer;
 use crate::context::Context;
 use crate::event::{BroadcastEventKey, EventKey, EventSubscription};
 use crate::node::{Kind, Node};
@@ -405,6 +406,68 @@ impl<W, T: Send + Sync + 'static> Node<W> for WaitForEvent<W, T> {
     }
 }
 
+/// Waits for the next event from any of several typed event queues.
+///
+/// Each tick checks the configured queues in order and consumes the oldest
+/// event from the first non-empty queue, returning `Success`. If all queues are
+/// empty the node registers an event wake hint and returns `Running`.
+pub struct WaitForAnyEvent<W, T: Send + Sync + 'static> {
+    name: String,
+    keys: Vec<EventKey<T>>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Send + Sync + 'static> WaitForAnyEvent<W, T> {
+    /// Creates the node for a list of event keys.
+    #[must_use]
+    pub fn new(keys: Vec<EventKey<T>>) -> Self {
+        Self {
+            name: String::from("WaitForAnyEvent"),
+            keys,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The event keys checked in order.
+    #[must_use]
+    pub fn keys(&self) -> &[EventKey<T>] {
+        &self.keys
+    }
+}
+
+impl<W, T: Send + Sync + 'static> Node<W> for WaitForAnyEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let received = ctx
+            .with_blackboard_mut(|board| self.keys.iter().any(|key| key.pop_from(board).is_some()));
+        if received {
+            Status::Success
+        } else {
+            ctx.wake_on_event();
+            Status::Running
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::WaitForAnyEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let names: Vec<&str> = self.keys.iter().map(EventKey::name).collect();
+        alloc::vec![(String::from("events"), names.join(","))]
+    }
+}
+
 /// Wait for the next event on a broadcast event channel.
 ///
 /// The first tick subscribes at the current channel tail; each later tick
@@ -683,6 +746,74 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for EmitEvent<W, T> {
 
     fn details(&self) -> Vec<(String, String)> {
         alloc::vec![(String::from("event"), String::from(self.key.name()))]
+    }
+}
+
+/// Leaf that appends a cloned command to a typed [`CommandBuffer`].
+///
+/// The buffer is stored in a typed blackboard key and created on first use.
+/// Each tick pushes one clone of `command` and returns `Success`; the driver
+/// drains the buffer outside the tick.
+pub struct EmitCommand<W, C: Clone + Send + Sync + 'static> {
+    name: String,
+    key: Key<CommandBuffer<C>>,
+    command: C,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, C: Clone + Send + Sync + 'static> EmitCommand<W, C> {
+    /// Creates the leaf for a command buffer key and command value.
+    #[must_use]
+    pub fn new(name: impl Into<String>, key: &Key<CommandBuffer<C>>, command: C) -> Self {
+        Self {
+            name: name.into(),
+            key: *key,
+            command,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The blackboard key storing the command buffer.
+    #[must_use]
+    pub fn key(&self) -> &Key<CommandBuffer<C>> {
+        &self.key
+    }
+
+    /// The command pushed on each tick.
+    #[must_use]
+    pub fn command(&self) -> &C {
+        &self.command
+    }
+}
+
+impl<W, C: Clone + Send + Sync + 'static> Node<W> for EmitCommand<W, C> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let command = self.command.clone();
+        ctx.with_blackboard_mut(|board| {
+            board
+                .get_or_insert_with(&self.key, CommandBuffer::new)
+                .push(command);
+        });
+        Status::Success
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::EmitCommand
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
     }
 }
 

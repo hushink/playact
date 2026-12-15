@@ -98,20 +98,33 @@ impl Parse for Node {
 /// Composite nodes: `sequence`, `reactive_sequence`, `selector`,
 /// `reactive_selector`, `random_selector(seed)`, `weighted_random_selector(children, seed)`,
 /// `utility_selector(children)`, `parallel(success, failure)`,
-/// `mem_parallel(success, failure)`, `race`, `switch(name, key, branches)`,
+/// `mem_parallel(success, failure)`, `race`, `after`,
+/// `switch(name, key, branches)`,
 /// `if_then_else(condition) { then_child, else_child }` (exactly two children).
 ///
 /// Decorator nodes: `inverter`, `always_succeed`, `always_fail`, `repeat(n)`,
 /// `retry(n)`, `until_success`, `until_failure`, `probability(chance, seed)`,
-/// `cooldown(duration)`, `timeout(duration)`, `limiter(n)`, `throttle(window, max)`,
-/// `guard(condition)`, `while_do(condition)`, `on_change(key)`,
-/// `scoped(name, inputs, outputs)`, `contract(name, required, provided)`,
-/// `identified(id)`; a decorator block must contain exactly one child.
+/// `cooldown(duration)`, `cooldown_on_failure(duration)`,
+/// `cooldown_on_any(duration)`, `cooldown_with_trigger(duration, trigger)`,
+/// `entry_action(closure)`, `exit_action(closure)`,
+/// `status_map(success, failure, running)`, `timeout(duration)`, `limiter(n)`,
+/// `throttle(window, max)`, `guard(condition)`, `while_do(condition)`,
+/// `on_change(key)`, `delay(duration)`, `retry_backoff(attempts, initial, max)`,
+/// `run_once`, `scoped(name, inputs, outputs)`,
+/// `contract(name, required, provided)`, `identified(id)`; a decorator block
+/// must contain exactly one child.
 ///
 /// Leaves: `action(name, closure)`, `try_action(name, closure)`,
-/// `async_action(name, closure)`, `condition(name, closure)`, `wait(duration)`,
+/// `async_action(name, closure)`, `async_sequence(steps)`, `async_fallback(steps)`,
+/// `async_parallel(steps)`, `condition(name, closure)`, `wait(duration)`,
 /// `wait_until(name, predicate)`, `wait_for_event(key)`,
-/// `wait_for_broadcast_event(key)`, `set_value(name, key, value)`,
+/// `wait_for_any_event(keys)`, `wait_for_broadcast_event(key)`,
+/// `wait_for_key_change(key)`, `emit_event(name, key, event)`,
+/// `emit_command(name, key, command)`, `set_value(name, key, value)`,
+/// `expr_condition(name, expr)`, `expr_wait_until(name, expr)`,
+/// `expr_set_value(name, key, expr)`, `expr_script(name, script)`,
+/// `compare(name, key, op, value)`, `compare_keys(name, left, right, op)`,
+/// `log`, `log_with_level`, `succeed`, `fail`, `always_running`, `noop`,
 /// `subtree(factory)`, `raw(expression)`.
 ///
 /// Expands to `Result<BehaviorTree<WorldType>, BuildError>`.
@@ -197,8 +210,12 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "raw"
         | "try_action"
         | "async_action"
+        | "async_sequence"
+        | "async_fallback"
+        | "async_parallel"
         | "wait_until"
         | "wait_for_event"
+        | "wait_for_any_event"
         | "wait_for_broadcast_event"
         | "wait_for_key_change"
         | "switch"
@@ -209,12 +226,14 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "compare"
         | "compare_keys"
         | "emit_event"
+        | "emit_command"
         | "publish_broadcast_event"
         | "log"
         | "log_with_level"
         | "expr_condition"
         | "expr_wait_until"
         | "expr_set_value"
+        | "expr_script"
         | "simple_parallel"
         | "subtree" => {
             let args = require_args(node)?;
@@ -260,7 +279,7 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
                 |__b| __b #else_call
             )))
         }
-        "sequence" | "reactive_sequence" | "selector" | "reactive_selector" | "race" => {
+        "sequence" | "reactive_sequence" | "selector" | "reactive_selector" | "race" | "after" => {
             reject_args(node)?;
             let body = expand_children(require_children(node)?, path)?;
             Ok(quote!(.#node_kind(|__b| #body)))
@@ -299,6 +318,12 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "on_broadcast_event"
         | "delay"
         | "retry_backoff"
+        | "cooldown_on_failure"
+        | "cooldown_on_any"
+        | "cooldown_with_trigger"
+        | "entry_action"
+        | "exit_action"
+        | "status_map"
         | "scoped"
         | "contract"
         | "identified" => {

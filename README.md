@@ -92,17 +92,17 @@ Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
 | Area | Included |
 |---|---|
 | Core | `Status`, `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind` |
-| Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector` (curves/weights), `Parallel`, `MemParallel`, `Race`, `SimpleParallel`, `IfThenElse`, `Switch`, `Compare`, `CompareKeys` |
-| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `Delay`, `RunOnce` |
-| Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `PublishBroadcastEvent`, `SetValue`, `ExprSetValue`, `TryAction`, `AsyncAction`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
+| Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector` (curves/weights), `Parallel`, `MemParallel`, `Race`, `After`, `SimpleParallel`, `IfThenElse`, `Switch`, `Compare`, `CompareKeys` |
+| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown` (`Success`/`Failure`/`Any` trigger), `EntryAction`, `ExitAction`, `StatusMap`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `Delay`, `RunOnce` |
+| Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `EmitCommand`, `PublishBroadcastEvent`, `SetValue`, `ExprSetValue`, `ExprScript`, `TryAction`, `AsyncAction`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
 | Composition | Typestate builder, `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` with port remapping, nested `BehaviorTree`, scheduled services |
-| Events & state | Blackboard change listeners/versions, broadcast event channels, typed event leaves, `OnChange`/`OnConditionChange` abort, inline expression engine with writes, checkpoints, scenarios |
+| Events & state | Blackboard change listeners/versions, broadcast event channels, typed event/command leaves, `OnChange`/`OnConditionChange` abort, inline expression engine with writes and scripts, checkpoints, scenarios |
 | Observability | `Tracer`, `MultiTracer`, `StatsTracer` (path and `NodeId`), `SampledTracer`, `AsyncStatsTracer`, Prometheus text export, live status tree, error events, `last_status`, ASCII/DOT/Mermaid `describe`, structural `TreeDiff`, HTML inspector |
 | Persistence | Versioned structural and ID-keyed node snapshots, closure/task state hooks, atomic checkpoints, opt-in typed blackboard serialization |
 | Runtime control | `WakeHint`/`WakeSignal`/`WakeDriver` event-driven ticking, deterministic reseeding, `TickSchedule`/`TickScheduler` LOD scheduling, `ParallelRunner` parallel independent trees |
 | Shared state | `SharedBlackboard` across trees and threads; `ParallelRunner` for independent trees |
 | Configuration | `TreeSpec` + `NodeRegistry`, JSON/TOML/YAML/RON, typed params, includes, key aliases, declarative comparisons/expressions, subtree ports, application-supplied and declarative version migrations, registry-aware JSON Schema with descriptions, params, and key values, Markdown node catalogs, validation, hot reload, remote loading |
-| Async | Runtime-agnostic `AsyncTask`, `ThreadTask`, optional `TokioTask`, in-flight task state snapshots |
+| Async | Runtime-agnostic `AsyncTask`, `AsyncSequence`/`AsyncFallback`/`AsyncParallel`, `ThreadTask`, optional `TokioTask`, in-flight task state snapshots |
 | Portability | `no_std + alloc` core; optional integrations gated by features |
 | Developer experience | `bt!` DSL covering all built-in nodes, `BtNode` derive with compile-time checks, runnable examples, CLI `run`/`replay` tooling, benchmarks, deterministic performance gates and stress tests |
 

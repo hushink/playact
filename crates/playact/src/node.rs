@@ -50,6 +50,8 @@ pub enum Kind {
     MemParallel,
     /// Parallel node where the first terminal state wins.
     Race,
+    /// Parallel node whose children must succeed in child order.
+    After,
     /// Inverts the result.
     Inverter,
     /// Always succeeds.
@@ -82,6 +84,8 @@ pub enum Kind {
     WaitUntil,
     /// Waits for a typed event.
     WaitForEvent,
+    /// Waits for the next event from any of several typed event queues.
+    WaitForAnyEvent,
     /// Waits for the next event on a broadcast event channel.
     WaitForBroadcastEvent,
     /// Waits until a watched blackboard key changes.
@@ -100,6 +104,12 @@ pub enum Kind {
     RetryBackoff,
     /// Runs the child once and caches its terminal status.
     RunOnce,
+    /// Runs an action before the first tick of the child in each activation.
+    EntryAction,
+    /// Runs an action when the wrapped child terminates or is aborted.
+    ExitAction,
+    /// Remaps each child status to a configured status.
+    StatusMap,
     /// Default-parallel point of entry.
     SimpleParallel,
     /// Closure action.
@@ -108,6 +118,12 @@ pub enum Kind {
     TryAction,
     /// Async/remote action.
     AsyncAction,
+    /// Runs async task starters in sequence.
+    AsyncSequence,
+    /// Runs async task starters until one succeeds.
+    AsyncFallback,
+    /// Runs async task starters concurrently until all succeed or one fails.
+    AsyncParallel,
     /// Typed blackboard value comparison.
     Compare,
     /// Comparison between two typed blackboard keys.
@@ -118,6 +134,10 @@ pub enum Kind {
     SetValue,
     /// Writes an expression result to a typed blackboard key.
     ExprSetValue,
+    /// Executes a sequence of expression assignments.
+    ExprScript,
+    /// Appends a command to a typed command buffer.
+    EmitCommand,
     /// Appends a value to a queue event key.
     EmitEvent,
     /// Publishes a value to a broadcast event key.
@@ -164,6 +184,7 @@ impl Kind {
             Self::Parallel => "parallel",
             Self::MemParallel => "mem_parallel",
             Self::Race => "race",
+            Self::After => "after",
             Self::Inverter => "inverter",
             Self::AlwaysSucceed => "always_succeed",
             Self::AlwaysFail => "always_fail",
@@ -180,6 +201,7 @@ impl Kind {
             Self::Wait => "wait",
             Self::WaitUntil => "wait_until",
             Self::WaitForEvent => "wait_for_event",
+            Self::WaitForAnyEvent => "wait_for_any_event",
             Self::WaitForBroadcastEvent => "wait_for_broadcast_event",
             Self::WaitForKeyChange => "wait_for_key_change",
             Self::OnChange => "on_change",
@@ -189,15 +211,23 @@ impl Kind {
             Self::Delay => "delay",
             Self::RetryBackoff => "retry_backoff",
             Self::RunOnce => "run_once",
+            Self::EntryAction => "entry_action",
+            Self::ExitAction => "exit_action",
+            Self::StatusMap => "status_map",
             Self::SimpleParallel => "simple_parallel",
             Self::Action => "action",
             Self::TryAction => "try_action",
             Self::AsyncAction => "async_action",
+            Self::AsyncSequence => "async_sequence",
+            Self::AsyncFallback => "async_fallback",
+            Self::AsyncParallel => "async_parallel",
             Self::Compare => "compare",
             Self::CompareKeys => "compare_keys",
             Self::Condition => "condition",
             Self::SetValue => "set_value",
             Self::ExprSetValue => "expr_set_value",
+            Self::ExprScript => "expr_script",
+            Self::EmitCommand => "emit_command",
             Self::EmitEvent => "emit_event",
             Self::PublishBroadcastEvent => "publish_broadcast_event",
             Self::Log => "log",
@@ -236,6 +266,7 @@ impl Kind {
             "parallel" => Self::Parallel,
             "mem_parallel" => Self::MemParallel,
             "race" => Self::Race,
+            "after" => Self::After,
             "inverter" => Self::Inverter,
             "always_succeed" => Self::AlwaysSucceed,
             "always_fail" => Self::AlwaysFail,
@@ -252,6 +283,7 @@ impl Kind {
             "wait" => Self::Wait,
             "wait_until" => Self::WaitUntil,
             "wait_for_event" => Self::WaitForEvent,
+            "wait_for_any_event" => Self::WaitForAnyEvent,
             "wait_for_broadcast_event" => Self::WaitForBroadcastEvent,
             "wait_for_key_change" => Self::WaitForKeyChange,
             "on_change" => Self::OnChange,
@@ -261,15 +293,23 @@ impl Kind {
             "delay" => Self::Delay,
             "retry_backoff" => Self::RetryBackoff,
             "run_once" => Self::RunOnce,
+            "entry_action" => Self::EntryAction,
+            "exit_action" => Self::ExitAction,
+            "status_map" => Self::StatusMap,
             "simple_parallel" => Self::SimpleParallel,
             "action" => Self::Action,
             "try_action" => Self::TryAction,
             "async_action" => Self::AsyncAction,
+            "async_sequence" => Self::AsyncSequence,
+            "async_fallback" => Self::AsyncFallback,
+            "async_parallel" => Self::AsyncParallel,
             "compare" => Self::Compare,
             "compare_keys" => Self::CompareKeys,
             "condition" => Self::Condition,
             "set_value" => Self::SetValue,
             "expr_set_value" => Self::ExprSetValue,
+            "expr_script" => Self::ExprScript,
+            "emit_command" => Self::EmitCommand,
             "emit_event" => Self::EmitEvent,
             "publish_broadcast_event" => Self::PublishBroadcastEvent,
             "log" => Self::Log,

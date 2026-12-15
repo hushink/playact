@@ -1,6 +1,6 @@
 ﻿# playact API 使用指南
 
-面向任务的 `playact` 0.2.x API 参考：覆盖日常会调用的公开类型与方法，并给出示例代码、使用方式与适用场景。
+面向任务的 `playact` 0.4.x API 参考：覆盖日常会调用的公开类型与方法，并给出示例代码、使用方式与适用场景。
 
 - [README](../README.zh-CN.md) - 项目概览与 feature。
 - [入门指南](guide.zh-CN.md) - 从第一棵树到配置、热重载与快照。
@@ -349,6 +349,7 @@ ID 用于快照、按节点统计、差异、重复 ID 校验与状态保持重�
 | `Parallel` | 同一帧 tick 全部子节点，按 success/failure 阈值结算；结算后 abort 其余 | 同时播放动画与移动 |
 | `MemParallel` | 跨帧累计终态 | 长时间并行目标 |
 | `Race` | 第一个终态子节点获胜，其余 abort | "谁先完成算谁" |
+| `After` | 并行 tick 所有子节点，但成功必须按子节点顺序发生；靠后的子节点先成功会失败并 abort 其余节点 | 有序并行步骤 |
 | `IfThenElse` | 每帧选择分支；切换时 abort 旧 Running 分支 | 带状态的二选一 |
 | `Switch` | 按类型化黑板 key 选分支；可选 default 处理缺失/无匹配；key 变化时 abort 旧分支 | Boss 阶段、任务阶段 |
 
@@ -429,10 +430,17 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 | `Probability(chance, seed)` | 确定性随机门 | 命中率、行为变化 |
 | `While(predicate)` | 条件为真时重复子节点；变假时 abort | 持续压制循环 |
 | `Guard(predicate)` | 条件为假时不 tick 子节点并返回 Failure；Running 期间变假会 abort | 前置条件检查 |
-| `Cooldown(duration)` | 成功后 `duration` 内直接 Failure，不 tick 子节点 | 攻击冷却 |
+| `Cooldown(duration)` | 触发状态后 `duration` 内直接 Failure，不 tick 子节点；默认 Success 触发（见 `CooldownTrigger`） | 攻击冷却 |
 | `Timeout(duration)` | 超时 abort 子节点并失败 | 有界交互 |
 | `Limiter(max)` | 最多允许 max 个终态结果 | 消耗品、一次性任务 |
 | `Throttle(window, max)` | 时间窗口内最多 max 个终态结果 | 限流 |
+| `EntryAction` | 每次激活首次 tick 子节点前运行 action；`Running` 会重试，`Failure` 跳过子节点 | 延迟初始化、一次性设置 |
+| `ExitAction` | 子节点终态或被 abort 时运行 action（忽略其返回状态） | 清理、释放锁/瞄准状态 |
+| `StatusMap` | 将子节点 Success/Failure/Running 映射为指定状态；Running 映射到终态时会先 abort 子节点 | 适配状态约定、把 Running 当作 Success/Failure |
+
+`CooldownTrigger` 支持 `Success`（默认）、`Failure` 与 `Any`；可用 builder
+`cooldown_on_failure`、`cooldown_on_any`、`cooldown_with_trigger` 选择。`EntryAction`、
+`ExitAction` 与 `StatusMap` 同样提供 builder 方法与 `bt!` 语法。
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("attack")
@@ -455,6 +463,9 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 | `Wait<W>` | `Wait::new(duration)` / `.wait(...)` | 虚拟时间到达前 Running |
 | `WaitUntil<W>` | `WaitUntil::new(name, predicate)` / `.wait_until(...)` | 轮询谓词 |
 | `WaitForEvent<W, T>` | `WaitForEvent::new(EventKey<T>)` / `.wait_for_event(...)` | FIFO 消费事件 |
+| `WaitForAnyEvent<W, T>` | `WaitForAnyEvent::new(Vec<EventKey<T>>)` / `.wait_for_any_event(...)` | 按 key 顺序消费第一个非空队列 |
+| `EmitCommand<W, C>` | `EmitCommand::new(name, &Key<CommandBuffer<C>>, command)` / `.emit_command(...)` | 每帧向命令缓冲推入克隆命令 |
+| `ExprScript<W>` | `ExprScript::new(name, CompiledScript)` / `.expr_script(...)` | 在单个事务中顺序执行 `key = expr;` 赋值 |
 | `TryAction<W, E>` | `TryAction::new(name, fallible_tick)` / `.try_action(...)` | `Err` -> trace error + Failure |
 | `SetValue<W, T>` | `SetValue::new(name, &Key<T>, value)` / `.set_value(...)` | 每帧写值 |
 
@@ -558,6 +569,11 @@ for command in tree
 }
 ```
 
+固定命令可以直接使用 `EmitCommand` 叶子，每帧推入一个克隆而无需自定义闭包：
+`.emit_command("attack", &COMMANDS, Command::Attack(7))`。配置层通过
+`NodeRegistry::command_key(COMMANDS)` 注册，并使用
+`{"type": "emit_command", "key": "commands", "value": ...}`。
+
 ## 9. 异步与远程 action
 
 `AsyncAction` 在首次 tick 启动任务，后续 tick 轮询，abort/reset/drop 时取消；
@@ -571,6 +587,14 @@ for command in tree
 | `TokioTask::spawn(future)` | 在当前 Tokio runtime 上启动 |
 | `TokioTask::spawn_on(&handle, future)` | 指定 runtime handle |
 | `AsyncAction::new(name, start)` | 叶子包装；`start` 返回任务 |
+| `AsyncTaskStarter::new(start)` | 供异步组合节点使用的任务启动器 |
+| `AsyncSequence` | 顺序运行任务启动器；一步失败即停止 |
+| `AsyncFallback` | 依次尝试任务启动器直到某个成功 |
+| `AsyncParallel` | 启动全部任务；全部成功才 Success，任一失败则取消其余并 Failure |
+
+Builder 方法 `.async_sequence`、`.async_fallback` 与 `.async_parallel` 接收
+`Vec<AsyncTaskStarter<W>>`。每个任务按需创建、每帧轮询一次，在 abort/reset 时取消；
+任务实现 `AsyncTask::save_state` / `load_state` 时会参与快照恢复。
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("remote")
@@ -916,6 +940,8 @@ let mut tree = spec.build(&registry)?;
 | `subtree(name, factory)` | 供 `subtree` 节点使用的代码构建 `SubtreeFactory` 模板 |
 | `subtree_with_params::<P>(name, factory)` | 同上，`"params"` 会按节点反序列化为 `P` |
 | `switch_key(key)` / `set_value_key(key)` / `event_key(key)` | 供配置引用的类型化 key |
+| `compare_key(key)` / `expr_key(key)` / `watch_key(key)` / `broadcast_event_key(key)` | 供比较/表达式/监视/广播事件使用的类型化 key |
+| `command_key(key)` | 供 `emit_command` 使用的类型化 `Key<CommandBuffer<C>>` |
 | `contract_key(key)` / `scoped_key(key)` | 供 `contract` / `scoped` 边界使用的 key；scoped 值需实现 `Clone` |
 
 Factory 形状为 `Fn(P) -> TickClosure`。外层 factory 每个节点执行一次，因此实例之间闭包状态隔离。
@@ -924,15 +950,24 @@ Factory 形状为 `Fn(P) -> TickClosure`。外层 factory 每个节点执行一�
 ### 支持的配置节点
 
 组合：`sequence`、`reactive_sequence`、`selector`、`reactive_selector`、
-`random_selector`、`weighted_random_selector`、`parallel`、`mem_parallel`、
-`race`、`switch`、`utility_selector`、`if_then_else`。
+`random_selector`、`weighted_random_selector`、`random_sequence`、
+`weighted_random_sequence`、`parallel`、`mem_parallel`、`race`、`after`、
+`simple_parallel`、`switch`、`utility_selector`、`if_then_else`、`compare`、
+`compare_keys`、`expr_if_then_else`。
 
 装饰：`inverter`、`always_succeed`、`always_fail`、`repeat`、`retry`、
-`until_success`、`until_failure`、`probability`、`while`、`guard`、`cooldown`、
-`timeout`、`limiter`、`throttle`。
+`until_success`、`until_failure`、`probability`、`while`、`guard`、`expr_guard`、
+`expr_while`、`cooldown`（可选 `trigger`：`success`/`failure`/`any`）、
+`entry_action`、`exit_action`、`status_map`、`timeout`、`limiter`、`throttle`、
+`on_change`、`on_condition_change`、`on_event`、`on_broadcast_event`、`delay`、
+`retry_backoff`、`run_once`。
 
-叶子：`wait`、`wait_until`、`wait_for_event`、`set_value`、`action`、
-`condition`、`try_action`、`async_action`。
+叶子：`wait`、`wait_until`、`wait_for_event`、`wait_for_any_event`、
+`wait_for_broadcast_event`、`wait_for_key_change`、`emit_event`、`emit_command`、
+`publish_broadcast_event`、`set_value`、`compare`、`compare_keys`、
+`expr_condition`、`expr_wait_until`、`expr_set_value`、`expr_script`、`log`、
+`succeed`、`fail`、`always_running`、`noop`、`action`、`condition`、`try_action`、
+`async_action`。
 
 结构：`include`、`subtree`、`custom`、`identified`、`scoped`、`contract`。
 
@@ -1275,7 +1310,9 @@ shared.tick(&mut goblin_b, &mut world, time);
 - `Compare` / `CompareOp` 将类型化黑板 key 与固定值比较。
 - `playact::expr` 针对已注册的类型化 key 编译内联表达式（如
   `hp < 30 && target_visible`），构建期完成类型检查并在需要时求值。
-  配置层提供 `compare` 与 `expr_*` 节点。
+  `compile_script` 将有序的 `key = expression;` 赋值编译为 `CompiledScript`；
+  `ExprScript` 在单个黑板写事务中顺序执行全部语句。配置层提供 `compare`、
+  `expr_*` 节点与 `expr_script`。
 - `NodeRegistry::compare_key`、`expr_key`、`key_alias` 注册比较/表达式 key
   与配置短别名。
 
@@ -1289,6 +1326,8 @@ shared.tick(&mut goblin_b, &mut world, time);
   `WaitForBroadcastEvent` 基于订阅等待。`EventKey::push` 与
   `BroadcastEventKey::publish` 都会通知黑板上安装的 wake notifier。
 - `OnChange` 在监视 key 的版本变化时 abort 运行中的子节点。
+- `WaitForAnyEvent` 在一组 `EventKey<T>` 中按顺序消费第一个非空队列的事件；
+  `EmitCommand` 向黑板中的类型化 `CommandBuffer<C>` 推入克隆命令。
 
 ### 调度、确定性与唤醒
 
@@ -1312,8 +1351,8 @@ shared.tick(&mut goblin_b, &mut world, time);
   `restore_checkpoint_at` 同时钳制绝对时间戳。
 - `Action::with_state`、`TryAction::with_state`、`AsyncAction::with_state` 以及
   builder 的 `*_with_state` 方法可挂接闭包状态保存/加载钩子。
-  `AsyncTask::save_state` / `load_state` 还能在 `AsyncAction` 快照中保留
-  运行中任务的进度。
+  `AsyncTask::save_state` / `load_state` 还能在 `AsyncAction` 以及
+  `AsyncSequence` / `AsyncFallback` / `AsyncParallel` 快照中保留运行中任务的进度。
 - `Scenario` 记录每帧输入与状态，随后用 `replay`、`replay_checked` 或
   `replay_with_trace` 验证；启用 `trace-serde` 后可 JSON 往返。
 
@@ -1324,8 +1363,11 @@ shared.tick(&mut goblin_b, &mut world, time);
   （`AsyncStatsHandle::stats`、`flush`、`dropped_events`）。
   Service 与 scoped 子树的 tick 也会产生 trace 事件。
 - Builder 提供 `.switch`、`.switch_with_default`、`.contract`、`.identified`、
-  `.compare`、`.on_change`、`.wait_for_broadcast_event` 与 `*_with_state`；
-  `bt!` 覆盖全部内置节点；`#[derive(BtNode)]` 在缺少固有节点方法时产生编译期错误。
+  `.compare`、`.compare_keys`、`.expr_*`、`.emit_event`、`.emit_command`、
+  `.wait_for_any_event`、`.after`、`.entry_action`、`.exit_action`、`.status_map`、
+  `.delay`、`.retry_backoff`、`.run_once`、`.async_sequence`、`.async_fallback`、
+  `.async_parallel` 与 `*_with_state`；`bt!` 覆盖全部内置节点；`#[derive(BtNode)]`
+  在缺少固有节点方法时产生编译期错误。
 - CLI 新增 `playact run`（无界面虚拟时钟执行）与 `playact replay`（trace 对比）。
 
 ## 17. 模块索引
@@ -1336,12 +1378,12 @@ shared.tick(&mut goblin_b, &mut world, time);
 | `blackboard` | `Blackboard`、`Key`、`BlackboardChange` |
 | `tree` | `BehaviorTree`、`TreeDescription`、`NodePath` |
 | `builder` | `BehaviorTreeBuilder`、`BranchBuilder` |
-| `composite` | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`、`UtilityCurve`、`Parallel`、`MemParallel`、`Race`、`SimpleParallel`、`IfThenElse`、`Switch`、`Threshold` |
-| `compare` / `expr` | `Compare`、`CompareKeys`、`CompareOp`、`CompiledExpr`、`ExprSetValue`、`ExprValue`、`ExprType` |
-| `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`Delay`、`RunOnce` |
-| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`PublishBroadcastEvent`、`TryAction`、`SetValue`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
+| `composite` | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`、`UtilityCurve`、`Parallel`、`MemParallel`、`Race`、`After`、`SimpleParallel`、`IfThenElse`、`Switch`、`Threshold` |
+| `compare` / `expr` | `Compare`、`CompareKeys`、`CompareOp`、`CompiledExpr`、`CompiledScript`、`ExprSetValue`、`ExprScript`、`ExprValue`、`ExprType` |
+| `decorator` | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`Probability`、`While`、`Guard`、`Cooldown`、`CooldownTrigger`、`EntryAction`、`ExitAction`、`StatusMap`、`Timeout`、`Limiter`、`Throttle`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`Delay`、`RunOnce` |
+| `leaf` | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、`WaitForBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`EmitCommand`、`PublishBroadcastEvent`、`TryAction`、`SetValue`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
 | `event` / `command` | `EventKey`、`BroadcastEventKey`、`EventSubscription`、`EventQueue`、`CommandBuffer` |
-| `async_action` / `shared` | `AsyncAction`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard`、`SharedReadGuard`、`SharedWriteGuard` |
+| `async_action` / `shared` | `AsyncAction`、`AsyncSequence`、`AsyncFallback`、`AsyncParallel`、`AsyncTaskStarter`、`AsyncTask`、`ThreadTask`、`TokioTask`、`SharedBlackboard`、`SharedReadGuard`、`SharedWriteGuard` |
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`NodeIdSnapshot`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |

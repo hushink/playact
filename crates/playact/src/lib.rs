@@ -190,39 +190,45 @@ pub mod wake;
 #[cfg(feature = "tokio")]
 pub use async_action::TokioTask;
 #[cfg(feature = "std")]
-pub use async_action::{AsyncAction, AsyncTask, CancellationToken, ThreadTask};
+pub use async_action::{
+    AsyncAction, AsyncFallback, AsyncParallel, AsyncSequence, AsyncTask, AsyncTaskStarter,
+    CancellationToken, ThreadTask,
+};
 pub use blackboard::{Blackboard, Key};
 pub use builder::{BehaviorTreeBuilder, BranchBuilder};
 pub use command::CommandBuffer;
 pub use compare::{Compare, CompareKeys, CompareOp};
 pub use composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
-    ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold, UtilityChild,
-    UtilityCurve, UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
+    After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
+    ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold,
+    UtilityChild, UtilityCurve, UtilitySelector, WeightedChild, WeightedRandomSelector,
+    WeightedRandomSequence,
 };
 #[cfg(feature = "config")]
 pub use config::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
 pub use context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Delay, Guard, Inverter, Limiter,
-    MAX_REPEAT_STEPS_PER_TICK, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Probability,
-    Repeat, Retry, RetryBackoff, RunOnce, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, CooldownTrigger, Delay, EntryAction, ExitAction, Guard,
+    Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK, OnBroadcastEvent, OnChange, OnConditionChange,
+    OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce, StatusMap, Throttle, Timeout,
+    UntilFailure, UntilSuccess, While,
 };
 pub use diff::{DiffEntry, DiffHistory, DiffNode, MovedNode, RenamedNode, TreeDiff};
 pub use error::BuildError;
 pub use event::{BroadcastEventKey, EventKey, EventQueue, EventSubscription};
 pub use expr::{
-    CompiledExpr, ExprConvert, ExprError, ExprKeySpec, ExprSetValue, ExprType, ExprValue, compile,
+    CompiledExpr, CompiledScript, ExprConvert, ExprError, ExprKeySpec, ExprScript, ExprSetValue,
+    ExprType, ExprValue, compile, compile_script,
 };
 #[cfg(feature = "hot-reload")]
 pub use hot_reload::{HotReloadError, TreeWatcher};
 #[cfg(feature = "inspector")]
 pub use inspector::{Inspector, InspectorServer};
 pub use leaf::{
-    Action, AlwaysRunning, Condition, EmitEvent, Fail, Log, LogLevel, Noop, PublishBroadcastEvent,
-    SetValue, Succeed, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
-    WaitUntil,
+    Action, AlwaysRunning, Condition, EmitCommand, EmitEvent, Fail, Log, LogLevel, Noop,
+    PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyEvent,
+    WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
 };
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 #[cfg(feature = "std")]
@@ -295,11 +301,12 @@ pub mod prelude {
     pub use crate::event_key;
     pub use crate::key;
     pub use crate::{
-        AbortReason, Action, AlwaysFail, AlwaysRunning, AlwaysSucceed, BehaviorTree,
+        AbortReason, Action, After, AlwaysFail, AlwaysRunning, AlwaysSucceed, BehaviorTree,
         BehaviorTreeBuilder, Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError,
-        CommandBuffer, Compare, CompareKeys, CompareOp, CompiledExpr, Condition, Context, Cooldown,
-        DEFAULT_STEP_BUDGET, Delay, DiffEntry, DiffHistory, DiffNode, EmitEvent, EventKey,
-        EventQueue, EventSubscription, ExprConvert, ExprError, ExprKeySpec, ExprSetValue, ExprType,
+        CommandBuffer, Compare, CompareKeys, CompareOp, CompiledExpr, CompiledScript, Condition,
+        Context, Cooldown, CooldownTrigger, DEFAULT_STEP_BUDGET, Delay, DiffEntry, DiffHistory,
+        DiffNode, EmitCommand, EmitEvent, EntryAction, EventKey, EventQueue, EventSubscription,
+        ExitAction, ExprConvert, ExprError, ExprKeySpec, ExprScript, ExprSetValue, ExprType,
         ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
         Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer,
         NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath,
@@ -307,16 +314,17 @@ pub mod prelude {
         PublishBroadcastEvent, Race, RandomSelector, RandomSequence, ReactiveSelector,
         ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry, RetryBackoff,
         RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
-        SetValue, SimpleParallel, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed,
-        Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent,
-        Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure, UntilSuccess,
-        UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForBroadcastEvent, WaitForEvent,
-        WaitForKeyChange, WaitUntil, WakeHint, WeightedChild, WeightedRandomSelector,
-        WeightedRandomSequence, While, compile,
+        SetValue, SimpleParallel, Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot,
+        Succeed, Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout,
+        TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure,
+        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyEvent,
+        WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil, WakeHint, WeightedChild,
+        WeightedRandomSelector, WeightedRandomSequence, While, compile, compile_script,
     };
     #[cfg(feature = "std")]
     pub use crate::{
-        AsyncAction, AsyncStatsHandle, AsyncStatsTracer, AsyncTask, CancellationToken, NodeStats,
+        AsyncAction, AsyncFallback, AsyncParallel, AsyncSequence, AsyncStatsHandle,
+        AsyncStatsTracer, AsyncTask, AsyncTaskStarter, CancellationToken, NodeStats,
         ParallelRunner, SharedBlackboard, SharedReadGuard, SharedWriteGuard, StatsTracer,
         ThreadTask, WakeDriver, WakeOutcome, WakeSignal, tick_many,
     };

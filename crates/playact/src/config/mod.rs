@@ -252,6 +252,15 @@ pub enum SpecNode {
         #[serde(default)]
         children: Vec<SpecNode>,
     },
+    /// Parallel node whose children must succeed in child order.
+    After {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Child nodes.
+        #[serde(default)]
+        children: Vec<SpecNode>,
+    },
     /// Parallel that accumulates terminal states across ticks.
     MemParallel {
         /// Display name.
@@ -520,13 +529,16 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
-    /// Cooldown after success.
+    /// Cooldown after a trigger status (success by default).
     Cooldown {
         /// Display name.
         #[serde(default)]
         name: Option<String>,
         /// Cooldown duration (milliseconds).
         duration_ms: u64,
+        /// Which child outcome starts the cooldown; defaults to `success`.
+        #[serde(default)]
+        trigger: crate::decorator::CooldownTrigger,
         /// Child nodes.
         child: Box<SpecNode>,
     },
@@ -589,6 +601,14 @@ pub enum SpecNode {
         /// Registered event key name.
         event: String,
     },
+    /// Waits for the next event from any of several registered event keys.
+    WaitForAnyEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered event key names.
+        events: Vec<String>,
+    },
     /// Waits for the next event from a registered broadcast event key.
     WaitForBroadcastEvent {
         /// Display name.
@@ -613,6 +633,16 @@ pub enum SpecNode {
         /// Registered event key name.
         event: String,
         /// Event value deserialized into the key's event type.
+        value: Value,
+    },
+    /// Appends a value to a registered command buffer.
+    EmitCommand {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered command buffer key name.
+        key: String,
+        /// Command value deserialized into the buffer's command type.
         value: Value,
     },
     /// Publishes a value to a registered broadcast event channel.
@@ -737,6 +767,49 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
+    /// Runs a registered action before the child's first tick per activation.
+    EntryAction {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered action name.
+        action: String,
+        /// Action parameters.
+        #[serde(default)]
+        params: Value,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Runs a registered action when the child terminates or is aborted.
+    ExitAction {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered action name.
+        action: String,
+        /// Action parameters.
+        #[serde(default)]
+        params: Value,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Remaps child statuses to configured statuses.
+    StatusMap {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Replacement status for child success.
+        #[serde(default)]
+        success: Option<StatusSpec>,
+        /// Replacement status for child failure.
+        #[serde(default)]
+        failure: Option<StatusSpec>,
+        /// Replacement status for a running child.
+        #[serde(default)]
+        running: Option<StatusSpec>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
     /// Main child plus optional background child running in parallel.
     SimpleParallel {
         /// Display name.
@@ -757,6 +830,14 @@ pub enum SpecNode {
         key: String,
         /// Value deserialized into the key's value type.
         value: Value,
+    },
+    /// Executes a compiled expression script against registered expression keys.
+    ExprScript {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Script source of `key = expression;` statements.
+        script: String,
     },
     /// A registered action.
     Action {
@@ -927,6 +1008,29 @@ fn default_weight() -> f32 {
     1.0
 }
 
+/// The three node statuses as named in configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSpec {
+    /// Success status.
+    Success,
+    /// Failure status.
+    Failure,
+    /// Running status.
+    Running,
+}
+
+impl From<StatusSpec> for crate::status::Status {
+    fn from(value: StatusSpec) -> Self {
+        match value {
+            StatusSpec::Success => Self::Success,
+            StatusSpec::Failure => Self::Failure,
+            StatusSpec::Running => Self::Running,
+        }
+    }
+}
+
 /// Parallel threshold in a configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -963,6 +1067,7 @@ impl SpecNode {
             | Self::WeightedRandomSequence { children, .. }
             | Self::Parallel { children, .. }
             | Self::Race { children, .. }
+            | Self::After { children, .. }
             | Self::MemParallel { children, .. }
             | Self::Custom { children, .. } => children
                 .iter()
@@ -1034,18 +1139,24 @@ impl SpecNode {
             | Self::OnBroadcastEvent { child, .. }
             | Self::Delay { child, .. }
             | Self::RetryBackoff { child, .. }
-            | Self::RunOnce { child, .. } => vec![(String::from("child"), child.as_ref())],
+            | Self::RunOnce { child, .. }
+            | Self::EntryAction { child, .. }
+            | Self::ExitAction { child, .. }
+            | Self::StatusMap { child, .. } => vec![(String::from("child"), child.as_ref())],
             Self::Wait { .. }
             | Self::WaitUntil { .. }
             | Self::WaitForEvent { .. }
+            | Self::WaitForAnyEvent { .. }
             | Self::WaitForBroadcastEvent { .. }
             | Self::WaitForKeyChange { .. }
             | Self::EmitEvent { .. }
+            | Self::EmitCommand { .. }
             | Self::PublishBroadcastEvent { .. }
             | Self::SetValue { .. }
             | Self::Compare { .. }
             | Self::CompareKeys { .. }
             | Self::ExprSetValue { .. }
+            | Self::ExprScript { .. }
             | Self::Log { .. }
             | Self::Succeed { .. }
             | Self::Fail { .. }

@@ -1041,28 +1041,82 @@ impl<W> Node<W> for While<W> {
 
 // ==================== Cooldown ====================
 
-/// Enters cooldown after the child succeeds; during cooldown it returns Failure without ticking the child.
+/// Which child outcome starts a [`Cooldown`] timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "config",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "snake_case")
+)]
+pub enum CooldownTrigger {
+    /// Start cooldown after `Success` (the default).
+    #[default]
+    Success,
+    /// Start cooldown after `Failure`.
+    Failure,
+    /// Start cooldown after any terminal status.
+    Any,
+}
+
+impl CooldownTrigger {
+    /// Stable lowercase name used in configuration files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Any => "any",
+        }
+    }
+
+    fn matches(self, status: Status) -> bool {
+        match self {
+            Self::Success => status.is_success(),
+            Self::Failure => status.is_failure(),
+            Self::Any => status.is_terminal(),
+        }
+    }
+}
+
+/// Enters cooldown after a configured trigger status; during cooldown it returns
+/// Failure without ticking the child.
 ///
+/// By default the cooldown starts after the child succeeds. Use
+/// [`Cooldown::with_trigger`] to start it after failure or any terminal status.
 /// The cooldown is per activation: when the engine abandons a Running subtree it
-/// calls `abort → reset`, which clears `last_success`, matching [`Limiter`].
-/// Store the timestamp in a blackboard slot if it must survive preemption.
+/// calls `abort → reset`, which clears the timer, matching [`Limiter`]. Store
+/// the timestamp in a blackboard slot if it must survive preemption.
 pub struct Cooldown<W> {
     name: String,
     child: BoxedNode<W>,
     duration: Duration,
-    last_success: Option<Duration>,
+    trigger: CooldownTrigger,
+    last_triggered: Option<Duration>,
 }
 
 impl<W> Cooldown<W> {
-    /// Creates the node.
+    /// Creates the node with the default `Success` trigger.
     #[must_use]
     pub fn new(duration: Duration, child: BoxedNode<W>) -> Self {
         Self {
             name: String::from("Cooldown"),
             child,
             duration,
-            last_success: None,
+            trigger: CooldownTrigger::Success,
+            last_triggered: None,
         }
+    }
+
+    /// Sets which child outcome starts the cooldown timer.
+    #[must_use]
+    pub fn with_trigger(mut self, trigger: CooldownTrigger) -> Self {
+        self.trigger = trigger;
+        self
     }
 
     /// Overrides the display name.
@@ -1071,20 +1125,26 @@ impl<W> Cooldown<W> {
         self.name = name.into();
         self
     }
+
+    /// The configured cooldown trigger.
+    #[must_use]
+    pub fn trigger(&self) -> CooldownTrigger {
+        self.trigger
+    }
 }
 
 impl<W> Node<W> for Cooldown<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         let now = ctx.time().now;
-        if let Some(last) = self.last_success
+        if let Some(last) = self.last_triggered
             && now.saturating_sub(last) < self.duration
         {
             return Status::Failure;
         }
 
         let status = ctx.tick_child(0, &mut self.child);
-        if status.is_success() {
-            self.last_success = Some(now);
+        if self.trigger.matches(status) {
+            self.last_triggered = Some(now);
         }
         status
     }
@@ -1094,16 +1154,16 @@ impl<W> Node<W> for Cooldown<W> {
     }
 
     fn reset(&mut self) {
-        self.last_success = None;
+        self.last_triggered = None;
         self.child.reset();
     }
 
     fn normalize_time(&mut self, now: Time) {
         if self
-            .last_success
-            .is_some_and(|last_success| last_success > now.now)
+            .last_triggered
+            .is_some_and(|last_triggered| last_triggered > now.now)
         {
-            self.last_success = Some(now.now);
+            self.last_triggered = Some(now.now);
         }
     }
 
@@ -1116,10 +1176,13 @@ impl<W> Node<W> for Cooldown<W> {
     }
 
     fn details(&self) -> Vec<(String, String)> {
-        alloc::vec![(
-            String::from("duration_ms"),
-            alloc::format!("{}", self.duration.as_millis())
-        )]
+        alloc::vec![
+            (
+                String::from("duration_ms"),
+                alloc::format!("{}", self.duration.as_millis())
+            ),
+            (String::from("trigger"), String::from(self.trigger.as_str())),
+        ]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1131,23 +1194,26 @@ impl<W> Node<W> for Cooldown<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&self.last_success))
+        Some(state::encode(&self.last_triggered))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some(last_success) = state::decode::<Option<Duration>>(bytes) else {
+        let Some(last_triggered) = state::decode::<Option<Duration>>(bytes) else {
             return false;
         };
-        self.last_success = last_success;
+        self.last_triggered = last_triggered;
         true
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&(self.last_success, self.child.save_state())))
+        Some(state::encode(&(
+            self.last_triggered,
+            self.child.save_state(),
+        )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((last_success, child)) =
+        let Some((last_triggered, child)) =
             state::decode::<(Option<Duration>, Option<Vec<u8>>)>(bytes)
         else {
             return false;
@@ -1155,7 +1221,7 @@ impl<W> Node<W> for Cooldown<W> {
         if !load_child_state(&mut self.child, child) {
             return false;
         }
-        self.last_success = last_success;
+        self.last_triggered = last_triggered;
         true
     }
 }
@@ -2661,6 +2727,546 @@ impl<W> Node<W> for RunOnce<W> {
             },
             None => None,
         };
+        self.child_running = child_running;
+        true
+    }
+}
+
+// ==================== EntryAction / ExitAction / StatusMap ====================
+
+type ActionHookFn<W> = Box<dyn for<'a> FnMut(&mut Context<'a, W>) -> Status + Send>;
+
+enum ActionHook<W> {
+    Closure(ActionHookFn<W>),
+    Node(BoxedNode<W>),
+}
+
+impl<W> ActionHook<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        match self {
+            Self::Closure(entry) => entry(ctx),
+            Self::Node(node) => node.tick(ctx),
+        }
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if let Self::Node(node) = self {
+            node.abort(ctx);
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Self::Node(node) = self {
+            node.reset();
+        }
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Closure(_) => None,
+            Self::Node(node) => node.save_own_state(),
+        }
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Closure(_) => bytes.is_empty(),
+            Self::Node(node) => node.load_own_state(bytes),
+        }
+    }
+}
+
+/// Runs an entry action before the wrapped child's first tick in each activation.
+///
+/// The entry action is ticked at most once per activation until it returns a
+/// terminal status. `Success` proceeds to tick the child in the same tick;
+/// `Running` keeps returning `Running` and retries the entry action on later
+/// ticks; `Failure` ends the activation without ticking the child. Once the
+/// child reaches a terminal status the next tick starts a new activation and
+/// runs the entry action again.
+pub struct EntryAction<W> {
+    name: String,
+    entry: ActionHook<W>,
+    child: BoxedNode<W>,
+    active: bool,
+    entry_done: bool,
+    child_running: bool,
+}
+
+impl<W> EntryAction<W> {
+    /// Creates the decorator from an entry action closure and child.
+    #[must_use]
+    pub fn new<F>(entry: F, child: BoxedNode<W>) -> Self
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+    {
+        Self {
+            name: String::from("EntryAction"),
+            entry: ActionHook::Closure(Box::new(entry)),
+            child,
+            active: false,
+            entry_done: false,
+            child_running: false,
+        }
+    }
+
+    /// Creates the decorator from a node that runs on entry.
+    #[must_use]
+    pub fn from_node(name: impl Into<String>, entry: BoxedNode<W>, child: BoxedNode<W>) -> Self {
+        Self {
+            name: name.into(),
+            entry: ActionHook::Node(entry),
+            child,
+            active: false,
+            entry_done: false,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+}
+
+impl<W> Node<W> for EntryAction<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if !self.active {
+            self.active = true;
+            self.entry_done = false;
+            self.child_running = false;
+        }
+        if !self.entry_done {
+            match self.entry.tick(ctx) {
+                Status::Failure => {
+                    self.active = false;
+                    self.entry.reset();
+                    return Status::Failure;
+                }
+                Status::Running => return Status::Running,
+                Status::Success => {
+                    self.entry_done = true;
+                    self.entry.reset();
+                }
+            }
+        }
+
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.active = false;
+            self.entry_done = false;
+            self.child_running = false;
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.active && !self.entry_done {
+            self.entry.abort(ctx);
+            self.entry.reset();
+        }
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.active = false;
+        self.entry_done = false;
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.entry_done = false;
+        self.child_running = false;
+        self.entry.reset();
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::EntryAction
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.entry_done,
+            self.child_running,
+            self.entry.save_own_state(),
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, entry_done, child_running, entry_state)) =
+            state::decode::<(bool, bool, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if !active && (entry_done || child_running) {
+            return false;
+        }
+        if let Some(entry_state) = entry_state
+            && !self.entry.load_own_state(&entry_state)
+        {
+            return false;
+        }
+        self.active = active;
+        self.entry_done = entry_done;
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.entry_done,
+            self.child_running,
+            self.entry.save_own_state(),
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, entry_done, child_running, entry_state, child)) =
+            state::decode::<(bool, bool, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if !active && (entry_done || child_running) {
+            return false;
+        }
+        if let Some(entry_state) = entry_state
+            && !self.entry.load_own_state(&entry_state)
+        {
+            return false;
+        }
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.active = active;
+        self.entry_done = entry_done;
+        self.child_running = child_running;
+        true
+    }
+}
+
+/// Runs an exit action when the wrapped child terminates or is aborted.
+///
+/// The exit action runs after the child reaches `Success`/`Failure` or after a
+/// running child is aborted; its returned status is ignored because the child's
+/// status is what the decorator reports. It never runs twice for one activation.
+/// When the decorator is reset without an active child, the exit action does not
+/// run.
+pub struct ExitAction<W> {
+    name: String,
+    exit: ActionHook<W>,
+    child: BoxedNode<W>,
+    active: bool,
+    child_running: bool,
+}
+
+impl<W> ExitAction<W> {
+    /// Creates the decorator from an exit action closure and child.
+    #[must_use]
+    pub fn new<F>(exit: F, child: BoxedNode<W>) -> Self
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+    {
+        Self {
+            name: String::from("ExitAction"),
+            exit: ActionHook::Closure(Box::new(exit)),
+            child,
+            active: false,
+            child_running: false,
+        }
+    }
+
+    /// Creates the decorator from a node that runs on exit.
+    #[must_use]
+    pub fn from_node(name: impl Into<String>, exit: BoxedNode<W>, child: BoxedNode<W>) -> Self {
+        Self {
+            name: name.into(),
+            exit: ActionHook::Node(exit),
+            child,
+            active: false,
+            child_running: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn run_exit(&mut self, ctx: &mut Context<'_, W>) {
+        let _ = self.exit.tick(ctx);
+        self.exit.reset();
+    }
+}
+
+impl<W> Node<W> for ExitAction<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        self.active = true;
+        let status = ctx.tick_child(0, &mut self.child);
+        self.child_running = status.is_running();
+        if !status.is_running() {
+            self.active = false;
+            self.child_running = false;
+            self.run_exit(ctx);
+        }
+        status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        let was_active = self.active;
+        self.active = false;
+        self.child_running = false;
+        if was_active {
+            self.run_exit(ctx);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.child_running = false;
+        self.exit.reset();
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::ExitAction
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.child_running,
+            self.exit.save_own_state(),
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, child_running, exit_state)) =
+            state::decode::<(bool, bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if child_running && !active {
+            return false;
+        }
+        if let Some(exit_state) = exit_state
+            && !self.exit.load_own_state(&exit_state)
+        {
+            return false;
+        }
+        self.active = active;
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.child_running,
+            self.exit.save_own_state(),
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, child_running, exit_state, child)) =
+            state::decode::<(bool, bool, Option<Vec<u8>>, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if child_running && !active {
+            return false;
+        }
+        if let Some(exit_state) = exit_state
+            && !self.exit.load_own_state(&exit_state)
+        {
+            return false;
+        }
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.active = active;
+        self.child_running = child_running;
+        true
+    }
+}
+
+/// Remaps each child status through a configurable table.
+///
+/// By default all three statuses map to themselves. `map_success`,
+/// `map_failure`, and `map_running` change the returned status. When a running
+/// child is mapped to a terminal status, the child is aborted and reset before
+/// the mapped status is returned so it starts fresh on the next activation.
+pub struct StatusMap<W> {
+    name: String,
+    child: BoxedNode<W>,
+    success: Status,
+    failure: Status,
+    running: Status,
+    child_running: bool,
+}
+
+impl<W> StatusMap<W> {
+    /// Creates an identity status-mapping decorator.
+    #[must_use]
+    pub fn new(child: BoxedNode<W>) -> Self {
+        Self {
+            name: String::from("StatusMap"),
+            child,
+            success: Status::Success,
+            failure: Status::Failure,
+            running: Status::Running,
+            child_running: false,
+        }
+    }
+
+    /// Sets the status returned when the child succeeds.
+    #[must_use]
+    pub fn map_success(mut self, status: Status) -> Self {
+        self.success = status;
+        self
+    }
+
+    /// Sets the status returned when the child fails.
+    #[must_use]
+    pub fn map_failure(mut self, status: Status) -> Self {
+        self.failure = status;
+        self
+    }
+
+    /// Sets the status returned when the child is running.
+    #[must_use]
+    pub fn map_running(mut self, status: Status) -> Self {
+        self.running = status;
+        self
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+}
+
+impl<W> Node<W> for StatusMap<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let raw = ctx.tick_child(0, &mut self.child);
+        let mapped = match raw {
+            Status::Success => self.success,
+            Status::Failure => self.failure,
+            Status::Running => self.running,
+        };
+        if raw.is_running() {
+            if mapped.is_running() {
+                self.child_running = true;
+            } else {
+                self.child_running = false;
+                ctx.abort_child(0, &mut self.child, AbortReason::Mapped);
+            }
+        } else {
+            self.child_running = false;
+        }
+        mapped
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.child_running {
+            ctx.abort_child(0, &mut self.child, AbortReason::Preempted);
+        }
+        self.child_running = false;
+    }
+
+    fn reset(&mut self) {
+        self.child_running = false;
+        self.child.reset();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::StatusMap
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("success"), alloc::format!("{}", self.success)),
+            (String::from("failure"), alloc::format!("{}", self.failure)),
+            (String::from("running"), alloc::format!("{}", self.running)),
+        ]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        single_child(&self.child)
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        single_child_mut(&mut self.child)
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&self.child_running))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(child_running) = state::decode::<bool>(bytes) else {
+            return false;
+        };
+        self.child_running = child_running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
         self.child_running = child_running;
         true
     }

@@ -11,28 +11,31 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 #[cfg(feature = "std")]
-use crate::async_action::{AsyncAction, AsyncTask};
+use crate::async_action::{
+    AsyncAction, AsyncFallback, AsyncParallel, AsyncSequence, AsyncTask, AsyncTaskStarter,
+};
 use crate::blackboard::Key;
+use crate::command::CommandBuffer;
 use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
-    ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold, UtilityChild,
-    UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
+    After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
+    ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold,
+    UtilityChild, UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::context::Context;
 use crate::contract::{KeySpec, SubtreeContract};
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Delay, Guard, Inverter, Limiter, OnBroadcastEvent,
-    OnChange, OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce,
-    Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, CooldownTrigger, Delay, EntryAction, ExitAction, Guard,
+    Inverter, Limiter, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent, Probability, Repeat,
+    Retry, RetryBackoff, RunOnce, StatusMap, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
-use crate::expr::{CompiledExpr, ExprConvert, ExprSetValue};
+use crate::expr::{CompiledExpr, CompiledScript, ExprConvert, ExprScript, ExprSetValue};
 use crate::leaf::{
-    Action, AlwaysRunning, Condition, EmitEvent, Fail, Log, LogLevel, Noop, PublishBroadcastEvent,
-    SetValue, Succeed, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
-    WaitUntil,
+    Action, AlwaysRunning, Condition, EmitCommand, EmitEvent, Fail, Log, LogLevel, Noop,
+    PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyEvent,
+    WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
 };
 use crate::node::{BoxedNode, IdentifiedNode, NodeId};
 use crate::scope::{ScopedKeySpec, ScopedSubtree};
@@ -282,6 +285,33 @@ where
         ))
     }
 
+    /// Appends an async sequence of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_sequence(
+        self,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncSequence::new(steps)))
+    }
+
+    /// Appends an async fallback of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_fallback(
+        self,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncFallback::new(steps)))
+    }
+
+    /// Appends an async parallel of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_parallel(
+        self,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncParallel::new(steps)))
+    }
+
     /// Appends a read-only condition.
     pub fn condition<F>(self, name: impl Into<String>, f: F) -> BehaviorTreeBuilder<W, S::Next>
     where
@@ -315,6 +345,15 @@ where
         self.push_node(Box::new(WaitForEvent::new(key)))
     }
 
+    /// Appends a leaf that waits for the next event from any of several typed
+    /// event queues.
+    pub fn wait_for_any_event<T>(self, keys: Vec<EventKey<T>>) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForAnyEvent::new(keys)))
+    }
+
     /// Appends a leaf that waits until the typed blackboard key changes.
     pub fn wait_for_key_change<T>(self, key: &Key<T>) -> BehaviorTreeBuilder<W, S::Next>
     where
@@ -334,6 +373,20 @@ where
         T: Clone + Send + Sync + 'static,
     {
         self.push_node(Box::new(EmitEvent::new(name, key, event)))
+    }
+
+    /// Appends a leaf that pushes a cloned command to a typed blackboard
+    /// command buffer.
+    pub fn emit_command<C>(
+        self,
+        name: impl Into<String>,
+        key: &Key<CommandBuffer<C>>,
+        command: C,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        C: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(EmitCommand::new(name, key, command)))
     }
 
     /// Appends a leaf that publishes a value to a broadcast event channel.
@@ -467,6 +520,15 @@ where
                 BuildError::ExpressionNotAssignable { key: key.name() },
             )),
         }
+    }
+
+    /// Appends a leaf that executes a compiled expression script.
+    pub fn expr_script(
+        self,
+        name: impl Into<String>,
+        script: CompiledScript,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(ExprScript::new(name, script)))
     }
 
     /// Runs the child only while an expression evaluates to `true`.
@@ -845,6 +907,21 @@ where
         }
     }
 
+    /// Opens an `After` node: children tick in parallel but must succeed in
+    /// child order.
+    pub fn after<S2>(
+        self,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, S2>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        S2: BuilderState,
+    {
+        let branch = f(BehaviorTreeBuilder::branch());
+        let (children, error) = branch.into_parts();
+        self.push_node(Box::new(After::new(children)))
+            .set_error(error)
+    }
+
     /// Opens a race node: the first child to return a terminal status wins.
     pub fn race<S2>(
         self,
@@ -990,6 +1067,85 @@ where
         f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
     ) -> BehaviorTreeBuilder<W, S::Next> {
         self.decorator(f, move |child| Box::new(Cooldown::new(duration, child)))
+    }
+
+    /// Cooldown after failure.
+    pub fn cooldown_on_failure(
+        self,
+        duration: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Cooldown::new(duration, child).with_trigger(CooldownTrigger::Failure))
+        })
+    }
+
+    /// Cooldown after any terminal status, whether success or failure.
+    pub fn cooldown_on_any(
+        self,
+        duration: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Cooldown::new(duration, child).with_trigger(CooldownTrigger::Any))
+        })
+    }
+
+    /// Cooldown after the configured trigger status.
+    pub fn cooldown_with_trigger(
+        self,
+        duration: Duration,
+        trigger: CooldownTrigger,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Cooldown::new(duration, child).with_trigger(trigger))
+        })
+    }
+
+    /// Runs an entry action before the wrapped child's first tick in each
+    /// activation; see [`EntryAction`].
+    pub fn entry_action<F>(
+        self,
+        entry: F,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+    {
+        self.decorator(f, move |child| Box::new(EntryAction::new(entry, child)))
+    }
+
+    /// Runs an exit action when the wrapped child terminates or is aborted; see
+    /// [`ExitAction`].
+    pub fn exit_action<F>(
+        self,
+        exit: F,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+    {
+        self.decorator(f, move |child| Box::new(ExitAction::new(exit, child)))
+    }
+
+    /// Remaps each child status through the given success/failure/running
+    /// table; see [`StatusMap`].
+    pub fn status_map(
+        self,
+        success: Status,
+        failure: Status,
+        running: Status,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(
+                StatusMap::new(child)
+                    .map_success(success)
+                    .map_failure(failure)
+                    .map_running(running),
+            )
+        })
     }
 
     /// Enforces a timeout on the running child.

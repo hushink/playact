@@ -154,6 +154,11 @@ pub enum ConfigBuildErrorKind {
         /// Event key name.
         key: String,
     },
+    /// Unregistered command buffer key name.
+    UnknownCommandKey {
+        /// Command buffer key name.
+        key: String,
+    },
     /// Unregistered broadcast event key name.
     UnknownBroadcastEventKey {
         /// Broadcast event key name.
@@ -270,6 +275,7 @@ impl fmt::Display for ConfigBuildErrorKind {
             Self::UnknownSetValueKey { key } => write!(f, "unknown set-value key `{key}`"),
             Self::UnknownCompareKey { key } => write!(f, "unknown compare key `{key}`"),
             Self::UnknownEventKey { key } => write!(f, "unknown event key `{key}`"),
+            Self::UnknownCommandKey { key } => write!(f, "unknown command key `{key}`"),
             Self::UnknownBroadcastEventKey { key } => {
                 write!(f, "unknown broadcast event key `{key}`")
             }

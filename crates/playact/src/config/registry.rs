@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::async_action::{AsyncAction, AsyncTask};
 use crate::blackboard::Key;
+use crate::command::CommandBuffer;
 use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::Switch;
 use crate::context::Context;
@@ -20,11 +21,12 @@ use crate::decorator::{OnBroadcastEvent, OnChange, OnEvent};
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
 use crate::expr::{
-    AliasedExprKey, CompiledExpr, ExprConvert, ExprKeySpec, ExprSetValue, ExprType, compile,
+    AliasedExprKey, CompiledExpr, ExprConvert, ExprKeySpec, ExprScript, ExprSetValue, ExprType,
+    compile, compile_script,
 };
 use crate::leaf::{
-    Action, Condition, EmitEvent, PublishBroadcastEvent, SetValue, TryAction,
-    WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
+    Action, Condition, EmitCommand, EmitEvent, PublishBroadcastEvent, SetValue, TryAction,
+    WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
 };
 use crate::node::BoxedNode;
 use crate::scope::ScopedKeySpec;
@@ -56,6 +58,7 @@ type CompareFactory<W> = Box<
 >;
 
 trait EventRegistration<W>: Send + Sync {
+    fn as_any(&self) -> &dyn Any;
     fn build_wait(&self, name: Option<&str>) -> BoxedNode<W>;
     fn build_emit(
         &self,
@@ -63,6 +66,11 @@ trait EventRegistration<W>: Send + Sync {
         value: &Value,
     ) -> Result<BoxedNode<W>, ConfigBuildError>;
     fn build_on_event(&self, name: Option<&str>, child: BoxedNode<W>) -> BoxedNode<W>;
+    fn build_wait_any(
+        &self,
+        name: Option<&str>,
+        others: &[&dyn EventRegistration<W>],
+    ) -> Option<BoxedNode<W>>;
 }
 
 struct EventRegistrationImpl<W, T: Send + Sync + 'static> {
@@ -74,6 +82,10 @@ impl<W: 'static, T> EventRegistration<W> for EventRegistrationImpl<W, T>
 where
     T: Clone + DeserializeOwned + Send + Sync + 'static,
 {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
     fn build_wait(&self, name: Option<&str>) -> BoxedNode<W> {
         let node = WaitForEvent::<W, T>::new(self.key);
         let node = match name {
@@ -107,6 +119,62 @@ where
             None => node,
         };
         Box::new(node)
+    }
+
+    fn build_wait_any(
+        &self,
+        name: Option<&str>,
+        others: &[&dyn EventRegistration<W>],
+    ) -> Option<BoxedNode<W>> {
+        let mut keys = Vec::with_capacity(others.len() + 1);
+        keys.push(self.key);
+        for other in others {
+            let other = other
+                .as_any()
+                .downcast_ref::<EventRegistrationImpl<W, T>>()?;
+            keys.push(other.key);
+        }
+        let node = WaitForAnyEvent::<W, T>::new(keys);
+        let node = match name {
+            Some(name) => node.with_name(name),
+            None => node,
+        };
+        Some(Box::new(node))
+    }
+}
+
+trait CommandRegistration<W>: Send + Sync {
+    fn build_emit(
+        &self,
+        name: Option<&str>,
+        value: &Value,
+    ) -> Result<BoxedNode<W>, ConfigBuildError>;
+}
+
+struct CommandRegistrationImpl<W, C: Clone + Send + Sync + 'static> {
+    key: Key<CommandBuffer<C>>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W: 'static, C> CommandRegistration<W> for CommandRegistrationImpl<W, C>
+where
+    C: Clone + DeserializeOwned + Send + Sync + 'static,
+{
+    fn build_emit(
+        &self,
+        name: Option<&str>,
+        value: &Value,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        let command: C = serde_json::from_value(value.clone()).map_err(|error| {
+            ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                message: format!("command value: {error}"),
+            })
+        })?;
+        Ok(Box::new(EmitCommand::<W, C>::new(
+            name.unwrap_or("EmitCommand"),
+            &self.key,
+            command,
+        )))
     }
 }
 
@@ -294,6 +362,8 @@ pub enum NodeCategory {
     WatchKey,
     /// Key registered with [`NodeRegistry::event_key`].
     EventKey,
+    /// Key registered with [`NodeRegistry::command_key`].
+    CommandKey,
     /// Key registered with [`NodeRegistry::scoped_key`].
     ScopedKey,
     /// Key registered with [`NodeRegistry::contract_key`].
@@ -319,6 +389,7 @@ impl NodeCategory {
             Self::BroadcastEventKey => "broadcast event key",
             Self::WatchKey => "watch key",
             Self::EventKey => "event key",
+            Self::CommandKey => "command key",
             Self::ScopedKey => "scoped key",
             Self::ContractKey => "contract key",
         }
@@ -461,6 +532,7 @@ pub struct NodeRegistry<W: 'static> {
     expr_keys: HashMap<String, Arc<dyn ExprKeySpec>>,
     aliases: HashMap<String, String>,
     event_keys: HashMap<String, Arc<dyn EventRegistration<W>>>,
+    command_keys: HashMap<String, Arc<dyn CommandRegistration<W>>>,
     broadcast_event_keys: HashMap<String, Arc<dyn BroadcastEventRegistration<W>>>,
     watch_keys: HashMap<String, Arc<dyn WatchRegistration<W>>>,
     contract_keys: HashMap<String, &'static dyn KeySpec>,
@@ -489,6 +561,7 @@ impl<W: 'static> NodeRegistry<W> {
             expr_keys: HashMap::new(),
             aliases: HashMap::new(),
             event_keys: HashMap::new(),
+            command_keys: HashMap::new(),
             broadcast_event_keys: HashMap::new(),
             watch_keys: HashMap::new(),
             contract_keys: HashMap::new(),
@@ -718,6 +791,7 @@ impl<W: 'static> NodeRegistry<W> {
             || self.set_value_keys.contains_key(&alias)
             || self.compare_keys.contains_key(&alias)
             || self.event_keys.contains_key(&alias)
+            || self.command_keys.contains_key(&alias)
             || self.contract_keys.contains_key(&alias)
             || self.scoped_keys.contains_key(&alias)
             || self.expr_keys.contains_key(&alias)
@@ -794,6 +868,25 @@ impl<W: 'static> NodeRegistry<W> {
         self.event_keys.insert(
             name,
             Arc::new(EventRegistrationImpl::<W, T> {
+                key,
+                _marker: PhantomData,
+            }),
+        );
+        Ok(())
+    }
+
+    /// Registers a typed command buffer key for `emit_command`.
+    ///
+    /// The configuration refers to the key by its `Key::name()`.
+    pub fn command_key<C>(&mut self, key: Key<CommandBuffer<C>>) -> Result<(), RegistryError>
+    where
+        C: Clone + DeserializeOwned + Send + Sync + 'static,
+    {
+        let name = String::from(key.name());
+        ensure_name_available(&self.command_keys, "command key", &name)?;
+        self.command_keys.insert(
+            name,
+            Arc::new(CommandRegistrationImpl::<W, C> {
                 key,
                 _marker: PhantomData,
             }),
@@ -1010,6 +1103,7 @@ impl<W: 'static> NodeRegistry<W> {
         let compare_keys = sorted_names(&self.compare_keys);
         let expr_keys = sorted_names(&self.expr_keys);
         let event_keys = sorted_names(&self.event_keys);
+        let command_keys = sorted_names(&self.command_keys);
         let broadcast_event_keys = sorted_names(&self.broadcast_event_keys);
         let watch_keys = sorted_names(&self.watch_keys);
         let scoped_keys = sorted_names(&self.scoped_keys);
@@ -1110,6 +1204,30 @@ impl<W: 'static> NodeRegistry<W> {
             "event",
             &event_keys,
             &[NodeCategory::EventKey],
+        );
+        if let Some(variant) = variant_mut(&mut schema, "wait_for_any_event") {
+            injection.items(variant, "events", &event_keys, &[NodeCategory::EventKey]);
+        }
+        injection.variant(
+            &mut schema,
+            "entry_action",
+            "action",
+            &actions,
+            &[NodeCategory::Action],
+        );
+        injection.variant(
+            &mut schema,
+            "exit_action",
+            "action",
+            &actions,
+            &[NodeCategory::Action],
+        );
+        injection.variant(
+            &mut schema,
+            "emit_command",
+            "key",
+            &command_keys,
+            &[NodeCategory::CommandKey],
         );
         injection.variant(
             &mut schema,
@@ -1223,6 +1341,7 @@ impl<W: 'static> NodeRegistry<W> {
             ("Compare keys", "Value", NodeCategory::CompareKey),
             ("Expression keys", "Details", NodeCategory::ExprKey),
             ("Event keys", "Details", NodeCategory::EventKey),
+            ("Command keys", "Details", NodeCategory::CommandKey),
             (
                 "Broadcast event keys",
                 "Details",
@@ -1445,6 +1564,7 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::CompareKey => self.compare_keys.contains_key(name),
             NodeCategory::ExprKey => self.expr_keys.contains_key(name),
             NodeCategory::EventKey => self.event_keys.contains_key(name),
+            NodeCategory::CommandKey => self.command_keys.contains_key(name),
             NodeCategory::BroadcastEventKey => self.broadcast_event_keys.contains_key(name),
             NodeCategory::WatchKey => self.watch_keys.contains_key(name),
             NodeCategory::ScopedKey => self.scoped_keys.contains_key(name),
@@ -1477,6 +1597,7 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::CompareKey => sorted_names(&self.compare_keys),
             NodeCategory::ExprKey => sorted_names(&self.expr_keys),
             NodeCategory::EventKey => sorted_names(&self.event_keys),
+            NodeCategory::CommandKey => sorted_names(&self.command_keys),
             NodeCategory::BroadcastEventKey => sorted_names(&self.broadcast_event_keys),
             NodeCategory::WatchKey => sorted_names(&self.watch_keys),
             NodeCategory::ScopedKey => sorted_names(&self.scoped_keys),
@@ -1593,6 +1714,55 @@ impl<W: 'static> NodeRegistry<W> {
             Some(registration) => Ok(registration.build_wait(name)),
             None => Err(ConfigBuildError::new(
                 ConfigBuildErrorKind::UnknownEventKey {
+                    key: key.to_string(),
+                },
+            )),
+        }
+    }
+
+    pub(crate) fn build_wait_for_any_event(
+        &self,
+        keys: &[String],
+        name: Option<&str>,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        if keys.is_empty() {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                message: String::from("wait_for_any_event requires at least one event"),
+            }));
+        }
+        let mut registrations: Vec<&Arc<dyn EventRegistration<W>>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let resolved = self.resolve_key_name(key);
+            let registration = self.event_keys.get(&resolved).ok_or_else(|| {
+                ConfigBuildError::new(ConfigBuildErrorKind::UnknownEventKey { key: key.clone() })
+            })?;
+            registrations.push(registration);
+        }
+        let first = Arc::clone(registrations[0]);
+        let others: Vec<&dyn EventRegistration<W>> = registrations[1..]
+            .iter()
+            .map(|registration| registration.as_ref() as &dyn EventRegistration<W>)
+            .collect();
+        first.build_wait_any(name, &others).ok_or_else(|| {
+            ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
+                message: String::from(
+                    "wait_for_any_event event keys must have the same value type",
+                ),
+            })
+        })
+    }
+
+    pub(crate) fn build_emit_command(
+        &self,
+        key: &str,
+        name: Option<&str>,
+        value: &Value,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        let resolved = self.resolve_key_name(key);
+        match self.command_keys.get(&resolved) {
+            Some(registration) => registration.build_emit(name, value),
+            None => Err(ConfigBuildError::new(
+                ConfigBuildErrorKind::UnknownCommandKey {
                     key: key.to_string(),
                 },
             )),
@@ -1770,7 +1940,7 @@ impl<W: 'static> NodeRegistry<W> {
         })
     }
 
-    pub(crate) fn compile_expr(&self, source: &str) -> Result<CompiledExpr, ConfigBuildError> {
+    fn expr_key_specs(&self) -> Vec<Arc<dyn ExprKeySpec>> {
         let mut names: Vec<&String> = self.expr_keys.keys().collect();
         names.sort();
         let mut keys: Vec<Arc<dyn ExprKeySpec>> = names
@@ -1792,8 +1962,24 @@ impl<W: 'static> NodeRegistry<W> {
                 )));
             }
         }
+        keys
+    }
 
+    pub(crate) fn compile_expr(&self, source: &str) -> Result<CompiledExpr, ConfigBuildError> {
+        let keys = self.expr_key_specs();
         compile(source, &keys).map_err(|error| {
+            ConfigBuildError::new(ConfigBuildErrorKind::InvalidExpression {
+                message: error.to_string(),
+            })
+        })
+    }
+
+    pub(crate) fn compile_script(
+        &self,
+        source: &str,
+    ) -> Result<crate::expr::CompiledScript, ConfigBuildError> {
+        let keys = self.expr_key_specs();
+        compile_script(source, &keys).map_err(|error| {
             ConfigBuildError::new(ConfigBuildErrorKind::InvalidExpression {
                 message: error.to_string(),
             })
@@ -1840,6 +2026,16 @@ impl<W: 'static> NodeRegistry<W> {
                     message: error.to_string(),
                 })
             })
+    }
+
+    pub(crate) fn build_expr_script(
+        &self,
+        source: &str,
+        name: Option<&str>,
+    ) -> Result<BoxedNode<W>, ConfigBuildError> {
+        let compiled = self.compile_script(source)?;
+        let node = ExprScript::<W>::new(name.unwrap_or("ExprScript"), compiled);
+        Ok(Box::new(node))
     }
 
     pub(crate) fn build_score(

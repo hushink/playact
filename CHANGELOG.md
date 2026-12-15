@@ -56,6 +56,13 @@ release branches.
   - `bt!` macro covers `compare`, `compare_keys`, event/expr/log/constant
     leaves, random sequences, batch-2 observers/decorators, and
     `simple_parallel`.
+  - Batch 3 nodes: `After` (parallel children succeeding in child order),
+    `EntryAction` / `ExitAction` hooks, `StatusMap` status remapping,
+    `CooldownTrigger` (`Success`/`Failure`/`Any`) variants, `WaitForAnyEvent`,
+    `EmitCommand` with `NodeRegistry::command_key`, and `ExprScript` /
+    `CompiledScript` for ordered `key = expression;` scripts in one blackboard
+    transaction. Async composites `AsyncSequence`, `AsyncFallback`, and
+    `AsyncParallel` compose `AsyncTaskStarter`s and participate in snapshots.
 - **Dynamicity, state, and replay**
   - `SubtreeSlot` caches inactive subtrees and snapshots its active key, state,
     and child state (built-in key codec plus `with_key_codec`).
