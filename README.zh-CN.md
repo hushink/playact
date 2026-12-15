@@ -66,6 +66,12 @@ playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 使用 `no_std + alloc` 核心时关闭默认 feature。最低 Rust 版本：**1.95**
 （edition 2024）。完整矩阵见 [Feature 矩阵](#feature-矩阵)。
 
+更多文档：[入门指南](crates/playact/docs/guide.zh-CN.md) ·
+[API 指南](crates/playact/docs/api.zh-CN.md) ·
+[配置参考](crates/playact/docs/config.zh-CN.md) ·
+[迁移指南](crates/playact/docs/migration.zh-CN.md)（破坏性变更与共享黑板改造）·
+[工程说明](crates/playact/docs/engineering.zh-CN.md)。
+
 ## 核心特性
 
 - **唯一节点契约。** 所有节点实现 `tick(&mut Context<W>) -> Status`；控制节点

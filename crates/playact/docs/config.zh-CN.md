@@ -426,6 +426,21 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 {"type": "set_value", "key": "combat.phase", "value": 2}
 ```
 
+### 现代节点示例
+
+```json
+{"type": "after", "children": [{"type": "succeed"}, {"type": "succeed"}]}
+{"type": "cooldown", "duration_ms": 1000, "trigger": "failure", "child": {"type": "action", "name": "attack"}}
+{"type": "entry_action", "action": "enter", "child": {"type": "succeed"}}
+{"type": "status_map", "success": "failure", "child": {"type": "action", "name": "probe"}}
+{"type": "on_any_broadcast_event", "events": ["combat.hit", "combat.stun"], "child": {"type": "always_running"}}
+{"type": "wait_for_any_broadcast_event", "events": ["combat.hit", "combat.stun"]}
+{"type": "expr_script", "script": "if (combat.hp < 30) { combat.hp = clamp(combat.hp + 20, 0, 100); }"}
+{"type": "async_parallel", "success": {"at_least": 1}, "tasks": [{"task": "fetch", "params": {"id": 1}}, {"task": "sense"}]}
+{"type": "async_race", "tasks": [{"task": "fetch"}, {"task": "sense"}]}
+{"type": "async_timeout", "duration_ms": 500, "task": {"task": "fetch"}}
+```
+
 ## 结构节点
 
 | `type` | 必填 | 可选（默认） | 含义 |

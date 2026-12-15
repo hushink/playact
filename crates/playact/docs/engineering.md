@@ -62,6 +62,27 @@ Trade-offs of this design:
   blackboards; `SharedBlackboard::tick` can run trees concurrently without an
   outer whole-tick lock.
 
+Impact and migration for custom nodes:
+
+```rust
+// Before (valid on local boards only; panics on SharedBlackboard):
+let hp = ctx.blackboard_ref().get(&HP).copied().unwrap_or(0);
+ctx.blackboard().set(&HP, hp - 10);
+
+// After (works on both local and shared boards):
+let hp = ctx.with_blackboard(|board| board.get(&HP).copied().unwrap_or(0));
+ctx.with_blackboard_mut(|board| {
+    board.set(&HP, (hp - 10).max(0));
+});
+```
+
+`SharedBlackboard::read_lock` / `try_read_lock` return `SharedReadGuard`
+(dereferencing to `Blackboard`); `lock` / `try_lock` return `SharedWriteGuard`
+(dereferencing mutably). `BehaviorTree::tick_with_shared_blackboard` and
+`abort_with_shared_blackboard` are the underlying entry points used by
+`SharedBlackboard::tick` / `abort`. See the
+[migration guide](migration.md) for the full checklist and guard examples.
+
 ## Engine / ECS integration assessment
 
 The engine is already shaped for ECS integration: trees are plain values generic
@@ -76,12 +97,25 @@ engine target is chosen.
 ## Asynchronous and wake-driven driving
 
 `BehaviorTree::wake_hint()` reports whether the last tick needs immediate
-polling, an absolute timer deadline, or event wakeup. `Wait`,
-`WaitForEvent`, and `WaitForBroadcastEvent` register their wait type; unknown
-custom nodes that return `Running` conservatively force polling. `WakeSignal`
-can be installed on the blackboard so event publishes notify a blocking or
-async driver. This lets timer/event-driven trees avoid per-frame polling
-without changing the synchronous `Node::tick` contract.
+polling, an absolute timer deadline, or event wakeup. `Wait`, `WaitUntil`,
+`WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`,
+`WaitForAnyBroadcastEvent`, `WaitForKeyChange`, `Delay`, `RetryBackoff`, and
+`AsyncTimeout` register timing/event hints as appropriate; unknown custom nodes
+that return `Running` conservatively force polling.
+
+`AsyncTask::is_event_driven()` lets a task opt out of forced polling:
+`AsyncAction` and async composites call `Context::wake_on_event()` when all
+still-running tasks are event-driven. `Context::wake_notifier()` exposes the
+blackboard's installed notifier so `ThreadTask::spawn_with_wake` and
+`TokioTask::spawn_with_wake` can wake `WakeSignal`/`WakeDriver` on completion.
+Tasks returning `false` (the default) keep polling semantics.
+
+`WakeSignal` can be installed on the blackboard so event publishes notify a
+blocking or async driver. This lets timer/event-driven trees avoid per-frame
+polling without changing the synchronous `Node::tick` contract. Entry/exit hook
+nodes built from real nodes emit trace events with
+`trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX` so their paths do
+not collide with the wrapped child.
 
 ## Observability notes
 

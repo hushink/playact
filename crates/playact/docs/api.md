@@ -6,6 +6,7 @@ API is designed for.
 
 - [README](../README.md) - project overview and feature flags.
 - [Onboarding guide](guide.md) - from a first tree to config, reload, and snapshots.
+- [Migration guide](migration.md) - breaking changes, shared-blackboard conversions, and upgrade checklist.
 - This guide - API usage, method tables, and scenario recipes.
 - [Configuration reference](config.md) - every configuration node, field, and default.
 - [docs.rs/playact](https://docs.rs/playact) - per-item rustdoc, including every field and error variant.
@@ -1466,6 +1467,170 @@ changing the synchronous `Node::tick` contract.
 - `Scenario` records per-tick inputs and statuses, then `replay`,
   `replay_checked`, or `replay_with_trace` verifies them; optional
   `trace-serde` gives JSON round-trips.
+
+### Usage examples
+
+Advanced nodes, events, and command leaves:
+
+```rust
+use playact::prelude::*;
+
+static EVENTS_A: EventKey<u32> = EventKey::new("combat.events_a");
+static EVENTS_B: EventKey<u32> = EventKey::new("combat.events_b");
+static BUS: BroadcastEventKey<u32> = BroadcastEventKey::new("combat.bus");
+static COMMANDS: Key<CommandBuffer<u32>> = Key::new("combat.commands");
+
+let ordered = BehaviorTreeBuilder::<()>::new("ordered")
+    .after(|b| {
+        b.action("prepare", |_| Status::Success)
+            .action("strike", |_| Status::Running)
+    })
+    .build()?;
+
+let mapped = BehaviorTreeBuilder::<()>::new("mapped")
+    .status_map(Status::Success, Status::Success, Status::Running, |b| {
+        b.entry_action(
+            |_| Status::Success,
+            |b| {
+                b.exit_action(
+                    |_| Status::Success,
+                    |b| b.action("work", |_| Status::Success),
+                )
+            },
+        )
+    })
+    .build()?;
+
+let observer = BehaviorTreeBuilder::<()>::new("observer")
+    .on_any_broadcast_event(vec![BUS], |b| b.action("hold", |_| Status::Running))
+    .build()?;
+
+let wait = BehaviorTreeBuilder::<()>::new("wait")
+    .wait_for_any_event(vec![EVENTS_A, EVENTS_B])
+    .build()?;
+
+let commands = BehaviorTreeBuilder::<()>::new("commands")
+    .sequence(|b| {
+        b.emit_command("fixed", &COMMANDS, 7_u32)
+            .emit_command_with("dynamic", &COMMANDS, |_| 8_u32)
+    })
+    .build()?;
+```
+
+Expression scripts (builtins + control flow + explicit budget):
+
+```rust
+use playact::expr::{ExprKeySpec, compile_script};
+use std::sync::Arc;
+
+static HP: Key<i32> = Key::new("combat.hp");
+static LOW: Key<bool> = Key::new("combat.low");
+
+let keys: Vec<Arc<dyn ExprKeySpec>> = vec![Arc::new(HP), Arc::new(LOW)];
+let script = compile_script(
+    r#"
+    if (combat.hp < 30) {
+        combat.hp = clamp(combat.hp + 20, 0, 100);
+        combat.low = true;
+    } else {
+        combat.low = false;
+    }
+    "#,
+    &keys,
+)?;
+let mut board = Blackboard::new();
+let mut budget = 16;
+script.execute_with_budget(&mut board, &mut budget)?;
+let tree = BehaviorTreeBuilder::<()>::new("heal_script")
+    .expr_script("heal", script)
+    .build()?;
+```
+
+Async composites, event-driven wakeups, and thresholds:
+
+```rust
+use playact::prelude::*;
+use std::time::Duration;
+
+struct ReadyTask;
+impl AsyncTask for ReadyTask {
+    fn poll(&mut self) -> Status {
+        Status::Success
+    }
+    fn cancel(&mut self) {}
+}
+
+fn ready_step() -> AsyncTaskStarter<()> {
+    AsyncTaskStarter::new(|_: &mut Context<'_, ()>| -> Box<dyn AsyncTask> {
+        Box::new(ReadyTask)
+    })
+}
+
+let parallel = BehaviorTreeBuilder::<()>::new("parallel")
+    .async_parallel_with_thresholds(
+        Threshold::Any,
+        Threshold::Any,
+        vec![ready_step(), ready_step()],
+    )
+    .build()?;
+let race = BehaviorTreeBuilder::<()>::new("race")
+    .async_race(vec![ready_step(), ready_step()])
+    .build()?;
+let timeout = BehaviorTreeBuilder::<()>::new("timeout")
+    .async_timeout(Duration::from_millis(500), ready_step())
+    .build()?;
+
+let mut woken = BehaviorTreeBuilder::<()>::new("wake")
+    .async_action("work", |ctx| {
+        let wake = ctx.wake_notifier();
+        Box::new(ThreadTask::spawn_with_wake(|_cancel| Status::Success, wake))
+    })
+    .build()?;
+let driver = WakeDriver::new();
+driver.install(woken.blackboard_mut());
+let generation = driver.generation();
+let mut world = ();
+woken.tick(&mut world, Time::ZERO);
+let outcome = driver.wait(woken.wake_hint(), Duration::ZERO, generation);
+```
+
+Filtered listeners, typed blackboard derive, and snapshot diffs:
+
+```rust
+use playact::blackboard::BlackboardChange;
+use playact::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, playact::BlackboardState)]
+#[blackboard(prefix = "combat")]
+struct CombatState {
+    hp: i32,
+    #[blackboard(rename = "max_hp")]
+    max_hp: i32,
+}
+
+let mut board = Blackboard::new();
+let listener = board.on_change_key(&CombatState::HP, |_change| { /* key changed */ });
+let filtered = board.on_change_where(
+    |change| matches!(change, BlackboardChange::Set { key, .. } if *key == CombatState::HP.name()),
+    |_change| { /* matching set */ },
+);
+CombatState { hp: 5, max_hp: 100 }.write_to(&mut board);
+let state = CombatState::read_from(&board);
+board.remove_listener(listener);
+board.remove_listener(filtered);
+
+let old_tree = BehaviorTreeBuilder::<()>::new("old")
+    .action("step", |_| Status::Success)
+    .build()?;
+let new_tree = BehaviorTreeBuilder::<()>::new("new")
+    .action("step", |_| Status::Running)
+    .build()?;
+let snapshot_diff = old_tree.snapshot().diff(&new_tree.snapshot());
+let id_diff = old_tree.snapshot_by_id()?.diff(&new_tree.snapshot_by_id()?);
+if !snapshot_diff.is_empty() || !id_diff.is_empty() {
+    // inspect changed root/services or added/removed/changed IDs
+}
+```
 
 ### Observability and tooling
 

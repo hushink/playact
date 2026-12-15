@@ -49,6 +49,26 @@
 - 完全独立黑板的多树仍使用 `ParallelRunner`；`SharedBlackboard::tick` 本身可以在
   无外层整 tick 锁的情况下并发运行。
 
+自定义节点的迁移影响：
+
+```rust
+// 改造前（仅适用于本地黑板；在 SharedBlackboard 上会 panic）：
+let hp = ctx.blackboard_ref().get(&HP).copied().unwrap_or(0);
+ctx.blackboard().set(&HP, hp - 10);
+
+// 改造后（本地与共享黑板都适用）：
+let hp = ctx.with_blackboard(|board| board.get(&HP).copied().unwrap_or(0));
+ctx.with_blackboard_mut(|board| {
+    board.set(&HP, (hp - 10).max(0));
+});
+```
+
+`SharedBlackboard::read_lock` / `try_read_lock` 返回 `SharedReadGuard`（可解引用为
+`Blackboard`）；`lock` / `try_lock` 返回 `SharedWriteGuard`（可变解引用）。
+`BehaviorTree::tick_with_shared_blackboard` 与 `abort_with_shared_blackboard` 是
+`SharedBlackboard::tick` / `abort` 底层调用的入口。完整检查清单与 guard 示例见
+[迁移指南](migration.zh-CN.md)。
+
 ## 引擎 / ECS 集成评估
 
 引擎本身已经适合 ECS 集成：树是泛型于 `W` 的普通值，`tick` 是同步的，
@@ -60,10 +80,21 @@ Bevy/Godot/Unity 插件 crate 会把发布节奏绑定到引擎版本并固化�
 ## 异步与唤醒驱动
 
 `BehaviorTree::wake_hint()` 报告上一次 tick 是需要立即轮询、绝对时间 deadline，
-还是事件唤醒。`Wait`、`WaitForEvent` 与 `WaitForBroadcastEvent` 会登记等待
-类型；返回 `Running` 的未知自定义节点会保守地要求轮询。可以在黑板上安装
-`WakeSignal`，事件发布时通知阻塞或异步 driver。这样定时/事件驱动的树不必每帧
-轮询，同时保持同步的 `Node::tick` 契约不变。
+还是事件唤醒。`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、
+`WaitForBroadcastEvent`、`WaitForAnyBroadcastEvent`、`WaitForKeyChange`、`Delay`、
+`RetryBackoff` 与 `AsyncTimeout` 会按需登记定时/事件 hint；返回 `Running` 的未知
+自定义节点会保守地要求轮询。
+
+`AsyncTask::is_event_driven()` 允许任务退出强制轮询语义：当所有仍在运行的任务都是
+事件驱动时，`AsyncAction` 与异步组合会调用 `Context::wake_on_event()`。
+`Context::wake_notifier()` 暴露黑板安装的唤醒通知器，使
+`ThreadTask::spawn_with_wake` 与 `TokioTask::spawn_with_wake` 能在完成时唤醒
+`WakeSignal`/`WakeDriver`。返回 `false`（默认）的任务保持轮询语义。
+
+可以在黑板上安装 `WakeSignal`，事件发布时通知阻塞或异步 driver。这样定时/事件驱动
+的树不必每帧轮询，同时保持同步的 `Node::tick` 契约不变。由真实节点构建的
+entry/exit 钩子会产生 trace 事件，路径使用 `trace::ENTRY_HOOK_PATH_INDEX` /
+`trace::EXIT_HOOK_PATH_INDEX`，不会与被包装子节点冲突。
 
 ## 可观测性说明
 

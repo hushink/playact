@@ -68,6 +68,12 @@ playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
 1.95** (edition 2024). See [Feature flags](#feature-flags) for the full matrix.
 
+More documentation: [onboarding guide](crates/playact/docs/guide.md) ·
+[API guide](crates/playact/docs/api.md) ·
+[configuration reference](crates/playact/docs/config.md) ·
+[migration guide](crates/playact/docs/migration.md) (breaking changes and
+shared-blackboard upgrades) · [engineering notes](crates/playact/docs/engineering.md).
+
 ## Highlights
 
 - **One node contract.** Every node implements `tick(&mut Context<W>) -> Status`;
