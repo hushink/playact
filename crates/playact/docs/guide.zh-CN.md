@@ -318,6 +318,162 @@ let mut tree = BehaviorTreeBuilder::<World>::new("attack")
 `while_true`、`only_if`、`on_start` 简写装饰器，例如
 `skip_if(cond) { action("child", |_| Status::Success) }`。
 
+### `Skipped` 与 `Guard`、`While`、`Condition`、`skip_if` 的对比示例
+
+这些门控看起来相似，但条件不满足时返回的状态不同：
+
+| 节点 / 前置条件 | 条件为假时 | 在 `Sequence` 中的效果 |
+|---|---|---|
+| `Guard` | `Failure` | 中止序列，后续子节点不执行 |
+| `Condition` | `Failure` | 中止序列，后续子节点不执行 |
+| `While` | `Success`（并 abort 运行中的子节点） | 装饰器成功结束 |
+| `skip_if(true)` / `only_if(false)` / `while_true(false)` | `Skipped` | 序列跳过它并继续；全部子节点跳过时返回 `Skipped` |
+
+对比 `Guard` 与 `skip_if`：
+
+```rust
+use playact::prelude::*;
+
+let mut world = ();
+
+// Guard 为假 -> Failure；Sequence 在 patrol 前中止。
+let mut guarded = BehaviorTreeBuilder::<()>::new("guarded")
+    .sequence(|b| {
+        b.guard(|_| false, |b| b.action("attack", |_| Status::Success))
+            .action("patrol", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(guarded.tick(&mut world, Time::ZERO), Status::Failure);
+
+// skip_if 为真 -> attack 返回 Skipped；Sequence 仍继续执行 patrol。
+let mut skipped = BehaviorTreeBuilder::<()>::new("skipped")
+    .sequence(|b| {
+        b.skip_if(|_| true, |b| b.action("attack", |_| Status::Success))
+            .action("patrol", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(skipped.tick(&mut world, Time::ZERO), Status::Success);
+
+// 所有子节点都被跳过 -> Sequence 返回 Skipped，而不是 Failure。
+let mut all_skipped = BehaviorTreeBuilder::<()>::new("all_skipped")
+    .sequence(|b| {
+        b.skip_if(|_| true, |b| b.action("attack", |_| Status::Success))
+            .only_if(|_| false, |b| b.action("patrol", |_| Status::Success))
+    })
+    .build()?;
+assert_eq!(all_skipped.tick(&mut world, Time::ZERO), Status::Skipped);
+```
+
+对比 `Condition` 与 `only_if`：
+
+```rust
+let mut world = ();
+
+// Condition 为假 -> Failure。
+let mut condition = BehaviorTreeBuilder::<()>::new("condition")
+    .sequence(|b| {
+        b.condition("ready", |_| false)
+            .action("attack", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(condition.tick(&mut world, Time::ZERO), Status::Failure);
+
+// only_if 为假 -> Skipped；Sequence 继续执行 patrol。
+let mut only_if = BehaviorTreeBuilder::<()>::new("only_if")
+    .sequence(|b| {
+        b.only_if(|_| false, |b| b.action("attack", |_| Status::Success))
+            .action("patrol", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(only_if.tick(&mut world, Time::ZERO), Status::Success);
+```
+
+子节点处于 `Running` 时对比 `While` 与 `while_true`：
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+let mut world = ();
+
+// While：条件变假时 abort 子节点并返回 Success。
+let active = Arc::new(AtomicBool::new(true));
+let check = Arc::clone(&active);
+let mut looping = BehaviorTreeBuilder::<()>::new("while")
+    .while_do(
+        move |_| check.load(Ordering::Relaxed),
+        |b| b.action("hold", |_| Status::Running),
+    )
+    .build()?;
+assert_eq!(looping.tick(&mut world, Time::ZERO), Status::Running);
+active.store(false, Ordering::Relaxed);
+assert_eq!(
+    looping.tick(&mut world, Time::from_millis(16, 16)),
+    Status::Success
+);
+
+// while_true：条件变假时 abort 子节点并返回 Skipped。
+let alive = Arc::new(AtomicBool::new(true));
+let check = Arc::clone(&alive);
+let mut preconditioned = BehaviorTreeBuilder::<()>::new("while_true")
+    .while_true(
+        move |_| check.load(Ordering::Relaxed),
+        |b| b.action("hold", |_| Status::Running),
+    )
+    .build()?;
+assert_eq!(
+    preconditioned.tick(&mut world, Time::ZERO),
+    Status::Running
+);
+alive.store(false, Ordering::Relaxed);
+assert_eq!(
+    preconditioned.tick(&mut world, Time::from_millis(32, 16)),
+    Status::Skipped
+);
+```
+
+precondition 按顺序短路，必要时也可以用 `StatusMap` 转换跳过结果：
+
+```rust
+let mut world = ();
+let never_runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+let never_runs_in = std::sync::Arc::clone(&never_runs);
+
+// failure_if 先于 skip_if 求值；子节点不会 tick。
+let mut failure_first = BehaviorTreeBuilder::<()>::new("failure_first")
+    .precondition(
+        Preconditions::<()>::new()
+            .skip_if(|_| true)
+            .failure_if(|_| true),
+        |b| {
+            b.action("never_runs", move |_| {
+                never_runs_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Status::Success
+            })
+        },
+    )
+    .build()?;
+assert_eq!(failure_first.tick(&mut world, Time::ZERO), Status::Failure);
+assert_eq!(
+    never_runs.load(std::sync::atomic::Ordering::Relaxed),
+    0
+);
+
+// 需要把跳过视为成功时，可用 StatusMap 映射 Skipped。
+let mut mapped = BehaviorTreeBuilder::<()>::new("map_skipped")
+    .status_map_with_skipped(
+        Status::Success,
+        Status::Failure,
+        Status::Running,
+        Status::Success,
+        |b| b.skip_if(|_| true, |b| b.action("optional", |_| Status::Success)),
+    )
+    .build()?;
+assert_eq!(mapped.tick(&mut world, Time::ZERO), Status::Success);
+```
+
+完整可运行程序见 [`examples/skip_and_guard.rs`](../examples/skip_and_guard.rs)。
+
 ### 新节点用法示例
 
 ```rust

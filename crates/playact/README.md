@@ -1488,6 +1488,7 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 
 ```text
 cargo run -p playact --example first_tree
+cargo run -p playact --example skip_and_guard
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -1501,6 +1502,8 @@ cargo run -p playact --example config_lint --features config,schema,toml,yaml,ro
 
 - `first_tree`: the smallest complete tree from the onboarding guide: a
   ReactiveSelector that heals, attacks, then idles.
+- `skip_and_guard`: compares `Status::Skipped` with `Guard`, `While`,
+  `Condition`, `only_if`, `while_true`, `on_start`, and `StatusMap` remapping.
 - `battle_ai`: deterministic 1D duel between a player and three goblins. Shows
   ReactiveSelector interrupts, Cooldown, Timeout, Inverter, Tracer, abort cleanup,
   and CommandBuffer/Executor separation.
