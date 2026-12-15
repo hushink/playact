@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::time::Duration;
 
 use crate::blackboard::Blackboard;
 use crate::node::{BoxedNode, Kind, NodeId};
@@ -70,6 +71,124 @@ impl<'a> TraceState<'a> {
     }
 }
 
+/// A hint for drivers describing when a tree next needs attention.
+///
+/// [`BehaviorTree::wake_hint`](crate::BehaviorTree::wake_hint) reports the
+/// aggregate hint of the last tick. A driver can keep ticking every frame when
+/// [`WakeHint::poll`] is true, or sleep until [`WakeHint::deadline`] and wake
+/// early on event notifications when [`WakeHint::on_event`] is true.
+///
+/// Nodes that return `Running` without registering a timing or event wait are
+/// conservatively treated as needing polling, so custom nodes remain correct
+/// without opting in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeHint {
+    /// The tree should be ticked again on the next frame or signal.
+    pub poll: bool,
+    /// Earliest absolute time deadline (same clock as [`Time::now`]) at which
+    /// the tree needs a tick.
+    pub deadline: Option<Duration>,
+    /// An event-waiting node may become runnable when an event is published.
+    pub on_event: bool,
+}
+
+impl WakeHint {
+    /// A hint that requires immediate polling.
+    #[must_use]
+    pub const fn poll() -> Self {
+        Self {
+            poll: true,
+            deadline: None,
+            on_event: false,
+        }
+    }
+
+    /// Whether a driver may sleep until the deadline/event instead of polling.
+    #[must_use]
+    pub const fn is_sleepable(&self) -> bool {
+        !self.poll
+    }
+}
+
+impl Default for WakeHint {
+    fn default() -> Self {
+        Self::poll()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WakeTracker {
+    hint: WakeHint,
+    marks: u64,
+}
+
+impl WakeTracker {
+    const fn clean() -> Self {
+        Self {
+            hint: WakeHint {
+                poll: false,
+                deadline: None,
+                on_event: false,
+            },
+            marks: 0,
+        }
+    }
+
+    fn request_poll(&mut self) {
+        self.hint.poll = true;
+        self.marks += 1;
+    }
+
+    fn wake_at(&mut self, at: Duration) {
+        self.hint.deadline = Some(match self.hint.deadline {
+            Some(existing) => existing.min(at),
+            None => at,
+        });
+        self.marks += 1;
+    }
+
+    fn wake_on_event(&mut self) {
+        self.hint.on_event = true;
+        self.marks += 1;
+    }
+
+    fn marks(&self) -> u64 {
+        self.marks
+    }
+
+    fn hint(&self) -> WakeHint {
+        self.hint
+    }
+}
+
+enum WakeState<'a> {
+    Owned(WakeTracker),
+    Borrowed(&'a mut WakeTracker),
+}
+
+impl WakeState<'_> {
+    fn tracker(&self) -> &WakeTracker {
+        match self {
+            Self::Owned(tracker) => tracker,
+            Self::Borrowed(tracker) => tracker,
+        }
+    }
+
+    fn tracker_mut(&mut self) -> &mut WakeTracker {
+        match self {
+            Self::Owned(tracker) => tracker,
+            Self::Borrowed(tracker) => tracker,
+        }
+    }
+
+    fn borrow_mut(&mut self) -> &mut WakeTracker {
+        match self {
+            Self::Owned(tracker) => tracker,
+            Self::Borrowed(tracker) => tracker,
+        }
+    }
+}
+
 /// The context passed to a node on every tick.
 ///
 /// All fields are private: nodes cannot replace the world/blackboard/time, nor
@@ -82,6 +201,7 @@ pub struct Context<'a, W> {
     time: Time,
     trace: TraceState<'a>,
     step_budget: StepBudget<'a>,
+    wake: WakeState<'a>,
 }
 
 impl<'a, W> Context<'a, W> {
@@ -95,6 +215,7 @@ impl<'a, W> Context<'a, W> {
             time,
             trace: TraceState::new(None),
             step_budget: StepBudget::Owned(DEFAULT_STEP_BUDGET),
+            wake: WakeState::Owned(WakeTracker::clean()),
         }
     }
 
@@ -122,6 +243,7 @@ impl<'a, W> Context<'a, W> {
             time,
             trace: TraceState::new(tracer),
             step_budget: StepBudget::Owned(step_budget),
+            wake: WakeState::Owned(WakeTracker::clean()),
         }
     }
 
@@ -191,6 +313,35 @@ impl<'a, W> Context<'a, W> {
         self.time
     }
 
+    /// Marks that this node needs to be ticked again next frame rather than
+    /// sleeping until a timer or event.
+    ///
+    /// Returning `Running` without calling any wake method has the same
+    /// effect, so custom nodes are safe by default.
+    pub fn request_poll(&mut self) {
+        self.wake.tracker_mut().request_poll();
+    }
+
+    /// Registers an absolute deadline at which this node can next advance.
+    ///
+    /// Typical time-based leaves such as `Wait` call this while returning
+    /// `Running`; drivers may sleep until the earliest deadline across the
+    /// tree.
+    pub fn wake_at(&mut self, deadline: Duration) {
+        self.wake.tracker_mut().wake_at(deadline);
+    }
+
+    /// Marks that this node waits for an event notification.
+    pub fn wake_on_event(&mut self) {
+        self.wake.tracker_mut().wake_on_event();
+    }
+
+    /// The wake hint accumulated so far during this tick.
+    #[must_use]
+    pub fn wake_hint(&self) -> WakeHint {
+        self.wake.tracker().hint()
+    }
+
     /// Reports a recoverable node error through the installed [`Tracer`].
     ///
     /// The message is formatted only when a tracer is installed. Use this from
@@ -247,7 +398,11 @@ impl<'a, W> Context<'a, W> {
             }
         }
 
+        let marks_before = self.wake.tracker().marks();
         let status = child.tick(self);
+        if status.is_running() && self.wake.tracker().marks() == marks_before {
+            self.wake.tracker_mut().request_poll();
+        }
 
         if tracing {
             let id = self.trace.current_id.as_ref();
@@ -330,7 +485,11 @@ impl<'a, W> Context<'a, W> {
             }
         }
 
+        let marks_before = self.wake.tracker().marks();
         let status = root.tick(self);
+        if status.is_running() && self.wake.tracker().marks() == marks_before {
+            self.wake.tracker_mut().request_poll();
+        }
 
         if self.trace.tracer.is_some() {
             let kind = root.kind();
@@ -359,12 +518,14 @@ impl<'a, W> Context<'a, W> {
     /// drop the returned context as soon as one service tick ends.
     pub(crate) fn service_context(&mut self) -> Context<'_, W> {
         let step_budget = self.step_budget.borrow_mut();
+        let wake = self.wake.borrow_mut();
         Context {
             world: &mut *self.world,
             blackboard: &mut *self.blackboard,
             time: self.time,
             trace: TraceState::new(None),
             step_budget: StepBudget::Borrowed(step_budget),
+            wake: WakeState::Borrowed(wake),
         }
     }
 
@@ -373,12 +534,14 @@ impl<'a, W> Context<'a, W> {
         blackboard: &'b mut Blackboard,
     ) -> Context<'b, W> {
         let step_budget = self.step_budget.borrow_mut();
+        let wake = self.wake.borrow_mut();
         Context {
             world: &mut *self.world,
             blackboard,
             time: self.time,
             trace: TraceState::scoped(),
             step_budget: StepBudget::Borrowed(step_budget),
+            wake: WakeState::Borrowed(wake),
         }
     }
 

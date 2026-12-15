@@ -247,6 +247,7 @@ impl<W> Node<W> for Wait<W> {
             self.start = None;
             Status::Success
         } else {
+            ctx.wake_at(start.saturating_add(self.duration));
             Status::Running
         }
     }
@@ -379,6 +380,7 @@ impl<W, T: Send + 'static> Node<W> for WaitForEvent<W, T> {
         if self.key.pop(ctx).is_some() {
             Status::Success
         } else {
+            ctx.wake_on_event();
             Status::Running
         }
     }
@@ -444,6 +446,7 @@ impl<W, T: Clone + Send + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
             self.subscription = None;
             Status::Success
         } else {
+            ctx.wake_on_event();
             Status::Running
         }
     }

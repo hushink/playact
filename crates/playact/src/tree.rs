@@ -8,12 +8,17 @@ use core::fmt::{self, Write};
 use core::time::Duration;
 
 use crate::blackboard::Blackboard;
-use crate::context::{Context, DEFAULT_STEP_BUDGET};
+use crate::context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 use crate::node::{BoxedNode, Kind, Node, NodeId};
 use crate::snapshot::{load_children, save_children, state};
 use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, Tracer};
+
+enum ServiceWake {
+    Poll,
+    At(Duration),
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ServiceTiming {
@@ -65,6 +70,24 @@ impl ServiceTiming {
     fn mark_run(&mut self, now: Duration) {
         self.last_run = Some(now);
     }
+
+    fn next_wake(&self, now: Duration) -> ServiceWake {
+        let Some(period) = self.period else {
+            return ServiceWake::Poll;
+        };
+        if period.is_zero() {
+            return ServiceWake::Poll;
+        }
+        let first = self.first_tick.unwrap_or(now);
+        let ready_at = first.saturating_add(self.initial_delay);
+        if now < ready_at {
+            return ServiceWake::At(ready_at);
+        }
+        match self.last_run {
+            Some(last) => ServiceWake::At(last.saturating_add(period)),
+            None => ServiceWake::At(now),
+        }
+    }
 }
 
 /// A complete behavior tree.
@@ -82,6 +105,7 @@ pub struct BehaviorTree<W> {
     service_status: Vec<Option<Status>>,
     service_timings: Vec<ServiceTiming>,
     last_status: Option<Status>,
+    wake_hint: WakeHint,
     step_budget: usize,
 }
 
@@ -98,6 +122,7 @@ impl<W> BehaviorTree<W> {
             service_status: Vec::new(),
             service_timings: Vec::new(),
             last_status: None,
+            wake_hint: WakeHint::poll(),
             step_budget: DEFAULT_STEP_BUDGET,
         }
     }
@@ -274,7 +299,7 @@ impl<W> BehaviorTree<W> {
 
     /// Drives one logic frame.
     pub fn tick(&mut self, world: &mut W, time: Time) -> Status {
-        let status = {
+        let (status, hint) = {
             let Self {
                 root,
                 blackboard,
@@ -303,11 +328,35 @@ impl<W> BehaviorTree<W> {
                 service_timings[index].mark_run(now);
             }
 
-            ctx.tick_root(root)
+            let status = ctx.tick_root(root);
+            if !status.is_running() {
+                ctx.request_poll();
+            }
+            for timing in service_timings.iter() {
+                match timing.next_wake(now) {
+                    ServiceWake::Poll => ctx.request_poll(),
+                    ServiceWake::At(at) => ctx.wake_at(at),
+                }
+            }
+            let hint = ctx.wake_hint();
+            (status, hint)
         };
 
         self.last_status = Some(status);
+        self.wake_hint = hint;
         status
+    }
+
+    /// The wake hint computed by the most recent tick.
+    ///
+    /// When [`WakeHint::is_sleepable`] returns true, the tree returned
+    /// `Running` and is only waiting on the reported deadline and/or an event
+    /// notification, so a driver may sleep instead of polling every frame.
+    /// Before the first tick (and after reset/abort/restore) the hint is
+    /// [`WakeHint::poll`].
+    #[must_use]
+    pub fn wake_hint(&self) -> WakeHint {
+        self.wake_hint
     }
 
     /// Ticks with an external blackboard; intended for `SharedBlackboard` or
@@ -323,7 +372,7 @@ impl<W> BehaviorTree<W> {
         time: Time,
         blackboard: &mut Blackboard,
     ) -> Status {
-        let status = {
+        let (status, hint) = {
             let Self {
                 root,
                 tracer,
@@ -351,11 +400,45 @@ impl<W> BehaviorTree<W> {
                 service_timings[index].mark_run(now);
             }
 
-            ctx.tick_root(root)
+            let status = ctx.tick_root(root);
+            if !status.is_running() {
+                ctx.request_poll();
+            }
+            for timing in service_timings.iter() {
+                match timing.next_wake(now) {
+                    ServiceWake::Poll => ctx.request_poll(),
+                    ServiceWake::At(at) => ctx.wake_at(at),
+                }
+            }
+            let hint = ctx.wake_hint();
+            (status, hint)
         };
 
         self.last_status = Some(status);
+        self.wake_hint = hint;
         status
+    }
+
+    /// Installs a deterministic base seed on every random node in the tree and
+    /// its services.
+    ///
+    /// Each node receives a seed derived from `seed` and its position, so two
+    /// trees built from the same blueprint produce independent behavior while
+    /// staying individually reproducible. Random node state is reset to the
+    /// start of its stream.
+    pub fn reseed(&mut self, seed: u64) {
+        self.root
+            .reseed(crate::random::derive_seed(seed, 0));
+        for (index, service) in self.services.iter_mut().enumerate() {
+            service.reseed(crate::random::derive_seed(seed, 1 + index as u64));
+        }
+    }
+
+    /// Builder-style [`BehaviorTree::reseed`].
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.reseed(seed);
+        self
     }
 
     /// Resets only internal node state; does not clear the blackboard and does
@@ -372,6 +455,7 @@ impl<W> BehaviorTree<W> {
         }
         self.service_status.fill(None);
         self.last_status = None;
+        self.wake_hint = WakeHint::poll();
     }
 
     /// Abandons the whole tree: the root runs `abort` only if its last tick
@@ -420,6 +504,7 @@ impl<W> BehaviorTree<W> {
             timing.reset();
         }
         self.last_status = None;
+        self.wake_hint = WakeHint::poll();
     }
 
     /// Abandons the whole tree using an external blackboard; semantics match
@@ -470,6 +555,7 @@ impl<W> BehaviorTree<W> {
             timing.reset();
         }
         self.last_status = None;
+        self.wake_hint = WakeHint::poll();
     }
 
     /// A structural description for debugging and visualization.
@@ -558,6 +644,7 @@ impl<W> BehaviorTree<W> {
 
         self.last_status = None;
         self.service_status.fill(None);
+        self.wake_hint = WakeHint::poll();
         Ok(())
     }
 
@@ -608,6 +695,7 @@ impl<W> BehaviorTree<W> {
         let result = crate::snapshot::apply_by_id(&mut self.root, &mut self.services, snapshot);
         self.last_status = None;
         self.service_status.fill(None);
+        self.wake_hint = WakeHint::poll();
         result
     }
 
@@ -629,6 +717,7 @@ impl<W> BehaviorTree<W> {
             crate::snapshot::apply_by_id_matching(&mut self.root, &mut self.services, snapshot);
         self.last_status = None;
         self.service_status.fill(None);
+        self.wake_hint = WakeHint::poll();
         result
     }
 
@@ -770,6 +859,10 @@ impl<W> Node<W> for BehaviorTree<W> {
         }
         self.service_status.fill(None);
         self.last_status = None;
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        BehaviorTree::reseed(self, seed);
     }
 
     fn name(&self) -> &str {

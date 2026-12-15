@@ -840,6 +840,13 @@ impl<W> Node<W> for Probability<W> {
         self.child.reset();
     }
 
+    fn reseed_self(&mut self, seed: u64) {
+        let seed = crate::random::normalize_seed(seed);
+        self.seed = seed;
+        self.rng = seed;
+        self.active = None;
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

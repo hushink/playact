@@ -121,6 +121,7 @@ pub mod leaf;
 pub mod node;
 #[cfg(feature = "std")]
 pub mod parallel;
+pub mod random;
 pub mod schedule;
 #[cfg(feature = "blackboard-serde")]
 pub mod persistence;
@@ -142,6 +143,8 @@ pub mod testing;
 pub mod time;
 pub mod trace;
 pub mod tree;
+#[cfg(feature = "std")]
+pub mod wake;
 
 #[cfg(feature = "tokio")]
 pub use async_action::TokioTask;
@@ -158,7 +161,7 @@ pub use composite::{
 };
 #[cfg(feature = "config")]
 pub use config::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
-pub use context::{Context, DEFAULT_STEP_BUDGET};
+pub use context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK,
@@ -177,6 +180,7 @@ pub use leaf::{
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 #[cfg(feature = "std")]
 pub use parallel::{ParallelRunner, tick_many};
+pub use random::derive_seed;
 pub use schedule::{TickSchedule, TickScheduler};
 #[cfg(feature = "blackboard-serde")]
 pub use persistence::{
@@ -213,6 +217,8 @@ pub use testing::TestDriver;
 pub use time::Time;
 pub use trace::{AbortReason, MultiTracer, TraceEvent, Tracer};
 pub use tree::{BehaviorTree, NodePath, TreeDescription};
+#[cfg(feature = "std")]
+pub use wake::WakeSignal;
 
 #[cfg(feature = "tracing")]
 pub use trace::TracingTracer;
@@ -241,8 +247,8 @@ pub mod prelude {
         SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
         Throttle, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot,
         TryAction, UntilFailure, UntilSuccess, UtilityChild, UtilitySelector, Wait,
-        WaitForBroadcastEvent, WaitForEvent, WaitUntil, WeightedChild, WeightedRandomSelector,
-        While,
+        WaitForBroadcastEvent, WaitForEvent, WaitUntil, WakeHint, WeightedChild,
+        WeightedRandomSelector, While,
     };
     #[cfg(feature = "std")]
     pub use crate::{

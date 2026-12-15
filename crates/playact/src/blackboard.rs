@@ -6,6 +6,7 @@
 //! by `Key<T>`.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId, type_name};
 use core::fmt;
@@ -144,6 +145,7 @@ pub struct Blackboard {
     revision: u64,
     slot_versions: Vec<(SlotKey, u64)>,
     clear_revision: u64,
+    wake_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Blackboard {
@@ -357,6 +359,21 @@ impl Blackboard {
         self.clear_revision = self.revision;
         self.slot_versions.clear();
         self.notify(&BlackboardChange::Cleared);
+    }
+
+    /// Installs (or removes) a callback invoked when an event is published.
+    ///
+    /// Event keys call [`Blackboard::notify_wake`] after pushing or publishing;
+    /// drivers can install a wake signal so event waits do not require polling.
+    pub fn set_wake_notifier(&mut self, notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wake_notifier = notifier;
+    }
+
+    /// Invokes the installed wake notifier, if any.
+    pub fn notify_wake(&self) {
+        if let Some(notifier) = &self.wake_notifier {
+            notifier();
+        }
     }
 
     /// Number of slots.

@@ -111,9 +111,11 @@ impl<T: Send + 'static> EventKey<T> {
 
     /// Appends an event to the queue, creating the queue on first use.
     pub fn push<W>(&self, ctx: &mut Context<'_, W>, event: T) {
-        ctx.blackboard()
+        let board = ctx.blackboard();
+        board
             .get_or_insert_with(&self.key, EventQueue::new)
             .push(event);
+        board.notify_wake();
     }
 
     /// Replaces the queue with a bounded one, dropping the oldest event when
@@ -226,9 +228,11 @@ impl<T: Clone + Send + 'static> BroadcastEventKey<T> {
 
     /// Publishes an event to every current and future subscriber.
     pub fn publish<W>(&self, ctx: &mut Context<'_, W>, event: T) {
-        ctx.blackboard()
+        let board = ctx.blackboard();
+        board
             .get_or_insert_with(&self.key, BroadcastChannel::default)
             .push(event);
+        board.notify_wake();
     }
 
     /// Sets a bounded capacity, dropping the oldest events when full.

@@ -161,6 +161,7 @@ pub struct SubtreeSlot<W, K: Send + 'static> {
     cache: Vec<(K, BoxedNode<W>)>,
     cache_capacity: usize,
     key_codec: Option<(KeyEncoder<K>, KeyDecoder<K>)>,
+    reseed_seed: Option<u64>,
 }
 
 impl<W, K> SubtreeSlot<W, K>
@@ -182,6 +183,7 @@ where
             cache: Vec::new(),
             cache_capacity: DEFAULT_SLOT_CACHE_CAPACITY,
             key_codec: None,
+            reseed_seed: None,
         }
     }
 
@@ -359,10 +361,13 @@ where
 
         if !matches {
             self.drop_active(ctx);
-            let child = match self.take_cached(&desired) {
+            let mut child = match self.take_cached(&desired) {
                 Some(child) => child,
                 None => (self.factory)(&desired),
             };
+            if let Some(seed) = self.reseed_seed {
+                child.reseed(crate::random::derive_seed(seed, 0));
+            }
             self.active = Some((desired, child));
             self.running = false;
         }
@@ -397,6 +402,17 @@ where
 
     fn kind(&self) -> Kind {
         Kind::SubtreeSlot
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        self.reseed_seed = Some(seed);
+        let derived = crate::random::derive_seed(seed, 0);
+        if let Some((_, child)) = &mut self.active {
+            child.reseed(derived);
+        }
+        for (_, child) in &mut self.cache {
+            child.reseed(derived);
+        }
     }
 
     fn children(&self) -> &[BoxedNode<W>] {

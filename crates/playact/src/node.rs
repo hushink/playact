@@ -359,6 +359,10 @@ impl<W> Node<W> for IdentifiedNode<W> {
         self.inner.reset();
     }
 
+    fn reseed(&mut self, seed: u64) {
+        self.inner.reseed(seed);
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -441,6 +445,26 @@ pub trait Node<W>: Send {
     /// Clear internal memory. Called on global reset or by the engine after
     /// abort.
     fn reset(&mut self) {}
+
+    /// Installs a deterministic base seed for this node and its children.
+    ///
+    /// Random built-in nodes override [`Node::reseed_self`]; the default
+    /// implementation calls `reseed_self` and then forwards a derived seed
+    /// ([`crate::random::derive_seed`]) to each child, so one call on the root
+    /// reseeds the whole tree with distinct per-node seeds.
+    fn reseed(&mut self, seed: u64) {
+        self.reseed_self(seed);
+        for (index, child) in self.children_mut().iter_mut().enumerate() {
+            child.reseed(crate::random::derive_seed(seed, index as u64));
+        }
+    }
+
+    /// Installs a deterministic seed on this node only.
+    ///
+    /// Random nodes override this to reset their RNG state from `seed`;
+    /// wrapper nodes that hide their inner node from `children_mut` should
+    /// override [`Node::reseed`] to forward into it.
+    fn reseed_self(&mut self, _seed: u64) {}
 
     /// Display name for debugging.
     fn name(&self) -> &str {

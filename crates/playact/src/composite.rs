@@ -774,6 +774,17 @@ impl<W> Node<W> for RandomSelector<W> {
         }
     }
 
+    fn reseed_self(&mut self, seed: u64) {
+        let seed = crate::random::normalize_seed(seed);
+        self.seed = seed;
+        self.rng = seed;
+        self.current = None;
+        self.position = 0;
+        for (index, slot) in self.order.iter_mut().enumerate() {
+            *slot = index;
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -1075,6 +1086,13 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
         for child in &mut self.children {
             child.reset();
         }
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        self.seed = crate::random::normalize_seed(seed);
+        self.rng = self.seed;
+        self.finish_activation();
+        self.order.clear();
     }
 
     fn name(&self) -> &str {
