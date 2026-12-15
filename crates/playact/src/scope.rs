@@ -7,9 +7,11 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::any::TypeId;
 
 use crate::blackboard::{Blackboard, Key};
 use crate::context::Context;
+use crate::error::BuildError;
 use crate::node::{BoxedNode, Kind, Node};
 use crate::status::Status;
 use crate::trace::AbortReason;
@@ -20,15 +22,26 @@ use crate::trace::AbortReason;
 pub trait ScopedKeySpec: Send + Sync {
     /// The key's static name.
     fn name(&self) -> &'static str;
+    /// The concrete value type carried by this key.
+    fn value_type_id(&self) -> TypeId;
     /// Copies the value from one blackboard to another, if present.
     fn copy(&self, from: &Blackboard, to: &mut Blackboard);
+    /// Copies the value from `from` into `to` under `target`'s key name.
+    ///
+    /// Implementations ignore a target whose value type differs; callers are
+    /// expected to check [`ScopedKeySpec::value_type_id`] first.
+    fn copy_to(&self, from: &Blackboard, to: &mut Blackboard, target: &dyn ScopedKeySpec);
     /// Removes the key from a blackboard.
     fn remove(&self, board: &mut Blackboard);
 }
 
-impl<T: Clone + Send + 'static> ScopedKeySpec for Key<T> {
+impl<T: Clone + Send + Sync + 'static> ScopedKeySpec for Key<T> {
     fn name(&self) -> &'static str {
         Key::name(*self)
+    }
+
+    fn value_type_id(&self) -> TypeId {
+        TypeId::of::<T>()
     }
 
     fn copy(&self, from: &Blackboard, to: &mut Blackboard) {
@@ -37,8 +50,45 @@ impl<T: Clone + Send + 'static> ScopedKeySpec for Key<T> {
         }
     }
 
+    fn copy_to(&self, from: &Blackboard, to: &mut Blackboard, target: &dyn ScopedKeySpec) {
+        if self.value_type_id() != target.value_type_id() {
+            return;
+        }
+        if let Some(value) = from.get(self) {
+            let target_key: Key<T> = Key::new(target.name());
+            to.set(&target_key, value.clone());
+        }
+    }
+
     fn remove(&self, board: &mut Blackboard) {
         board.clear_key(self);
+    }
+}
+
+struct ScopedMapping {
+    source: &'static dyn ScopedKeySpec,
+    target: &'static dyn ScopedKeySpec,
+}
+
+impl ScopedMapping {
+    fn same(key: &'static dyn ScopedKeySpec) -> Self {
+        Self {
+            source: key,
+            target: key,
+        }
+    }
+
+    fn checked(
+        source: &'static dyn ScopedKeySpec,
+        target: &'static dyn ScopedKeySpec,
+    ) -> Result<Self, BuildError> {
+        if source.value_type_id() != target.value_type_id() {
+            return Err(BuildError::KeyTypeMismatch {
+                source: source.name(),
+                target: target.name(),
+            });
+        }
+        Ok(Self { source, target })
     }
 }
 
@@ -48,6 +98,11 @@ impl<T: Clone + Send + 'static> ScopedKeySpec for Key<T> {
 /// scoped board, and declared outputs are removed from the parent. When the
 /// child reaches a terminal status, declared outputs are copied back. Aborting
 /// the node aborts the child on the scoped board and clears the parent outputs.
+///
+/// Inputs and outputs normally use the same key name on both sides. The
+/// `input_mapped` and `output_mapped` builders copy between keys with
+/// different names (with matching value types), which acts as a port mapping
+/// between the parent and the scoped subtree.
 ///
 /// Inputs are snapshotted at activation: later changes to the parent blackboard
 /// are not seen by the child until the next activation. Keys that the child
@@ -62,8 +117,8 @@ impl<T: Clone + Send + 'static> ScopedKeySpec for Key<T> {
 /// a restore.
 pub struct ScopedSubtree<W> {
     name: String,
-    inputs: Vec<&'static dyn ScopedKeySpec>,
-    outputs: Vec<&'static dyn ScopedKeySpec>,
+    inputs: Vec<ScopedMapping>,
+    outputs: Vec<ScopedMapping>,
     child: BoxedNode<W>,
     board: Blackboard,
     active: bool,
@@ -86,15 +141,44 @@ impl<W> ScopedSubtree<W> {
     /// Copies this key into the scoped board on activation.
     #[must_use]
     pub fn input(mut self, key: &'static dyn ScopedKeySpec) -> Self {
-        self.inputs.push(key);
+        self.inputs.push(ScopedMapping::same(key));
         self
+    }
+
+    /// Copies `parent_key` into the scoped board under `child_key`'s name.
+    ///
+    /// Returns [`BuildError::KeyTypeMismatch`] when the two keys carry
+    /// different value types.
+    pub fn input_mapped(
+        mut self,
+        parent_key: &'static dyn ScopedKeySpec,
+        child_key: &'static dyn ScopedKeySpec,
+    ) -> Result<Self, BuildError> {
+        self.inputs
+            .push(ScopedMapping::checked(parent_key, child_key)?);
+        Ok(self)
     }
 
     /// Copies this key back to the parent when the child terminates.
     #[must_use]
     pub fn output(mut self, key: &'static dyn ScopedKeySpec) -> Self {
-        self.outputs.push(key);
+        self.outputs.push(ScopedMapping::same(key));
         self
+    }
+
+    /// Copies `child_key` from the scoped board into `parent_key`'s name when
+    /// the child terminates.
+    ///
+    /// Returns [`BuildError::KeyTypeMismatch`] when the two keys carry
+    /// different value types.
+    pub fn output_mapped(
+        mut self,
+        child_key: &'static dyn ScopedKeySpec,
+        parent_key: &'static dyn ScopedKeySpec,
+    ) -> Result<Self, BuildError> {
+        self.outputs
+            .push(ScopedMapping::checked(child_key, parent_key)?);
+        Ok(self)
     }
 
     /// Overrides the display name.
@@ -106,24 +190,26 @@ impl<W> ScopedSubtree<W> {
 
     fn activate(&mut self, parent: &mut Blackboard) {
         self.board.clear();
-        for key in &self.inputs {
-            key.copy(parent, &mut self.board);
+        for mapping in &self.inputs {
+            mapping
+                .source
+                .copy_to(parent, &mut self.board, mapping.target);
         }
-        for key in &self.outputs {
-            key.remove(parent);
+        for mapping in &self.outputs {
+            mapping.target.remove(parent);
         }
         self.active = true;
     }
 
     fn copy_outputs(&self, parent: &mut Blackboard) {
-        for key in &self.outputs {
-            key.copy(&self.board, parent);
+        for mapping in &self.outputs {
+            mapping.source.copy_to(&self.board, parent, mapping.target);
         }
     }
 
-    fn clear_outputs(parent: &mut Blackboard, outputs: &[&'static dyn ScopedKeySpec]) {
-        for key in outputs {
-            key.remove(parent);
+    fn clear_outputs(parent: &mut Blackboard, outputs: &[ScopedMapping]) {
+        for mapping in outputs {
+            mapping.target.remove(parent);
         }
     }
 }
@@ -131,7 +217,7 @@ impl<W> ScopedSubtree<W> {
 impl<W> Node<W> for ScopedSubtree<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if !self.active {
-            self.activate(ctx.blackboard());
+            ctx.with_blackboard_mut(|board| self.activate(board));
         }
 
         let status = {
@@ -140,7 +226,7 @@ impl<W> Node<W> for ScopedSubtree<W> {
         };
 
         if !status.is_running() {
-            self.copy_outputs(ctx.blackboard());
+            ctx.with_blackboard_mut(|board| self.copy_outputs(board));
             self.active = false;
         }
         status
@@ -157,7 +243,7 @@ impl<W> Node<W> for ScopedSubtree<W> {
             // abandoned. A node that already reached a terminal status owns no
             // outputs of a live activation, so abort must not destroy values
             // that another node may have written meanwhile.
-            Self::clear_outputs(ctx.blackboard(), &self.outputs);
+            ctx.with_blackboard_mut(|board| Self::clear_outputs(board, &self.outputs));
         }
     }
 
@@ -173,6 +259,20 @@ impl<W> Node<W> for ScopedSubtree<W> {
 
     fn kind(&self) -> Kind {
         Kind::ScopedSubtree
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let names = |mappings: &[ScopedMapping]| {
+            mappings
+                .iter()
+                .map(|mapping| mapping.target.name())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        alloc::vec![
+            (String::from("inputs"), names(&self.inputs)),
+            (String::from("outputs"), names(&self.outputs)),
+        ]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {

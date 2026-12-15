@@ -2,7 +2,7 @@
 
 **面向游戏自动化的类型安全、可扩展行为树引擎。**
 
-[English](README.md) | 简体中文 · [指南](docs/guide.zh-CN.md) · [API 指南](docs/api.zh-CN.md) · [API guide](docs/api.md) · [配置参考](docs/config.zh-CN.md)
+[English](README.md) | 简体中文 · [指南](docs/guide.zh-CN.md) · [API 指南](docs/api.zh-CN.md) · [API guide](docs/api.md) · [配置参考](docs/config.zh-CN.md) · [迁移指南](docs/migration.zh-CN.md) · [工程说明](docs/engineering.zh-CN.md)
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
@@ -37,7 +37,7 @@
 
 ```toml
 [dependencies]
-playact = "0.3"
+playact = "0.4"
 ```
 
 最低 Rust 版本：**1.95**（edition 2024）。
@@ -133,8 +133,9 @@ assert_eq!(board.get(&TARGET), Some(&42));
 // board.get::<u64>(&TARGET); // compile error
 ```
 
-Key 携带值类型，黑市值要求 `Send + 'static`。不提供 `DynKey`、运行时字符串查表
-或迭代 API。
+Key 携带值类型，黑市值必须满足 `Send + Sync + 'static`，因为 `Blackboard` 可以在
+`SharedBlackboard` 背后共享。不提供 `DynKey` 或运行时字符串查表；typed `entries()`
+提供诊断快照。
 
 ### 决策/执行分离
 
@@ -157,6 +158,19 @@ let commands: Vec<_> = tree
 ```
 
 引擎本身不解释 `BattleCommand`。
+
+固定命令可以直接使用声明式 `EmitCommand` / `EmitCommandWith` 叶子，无需手写闭包：
+
+```rust
+let tree = BehaviorTreeBuilder::<World>::new("commands")
+    .sequence(|b| {
+        b.emit_command("attack", &COMMANDS, BattleCommand::Attack)
+            .emit_command_with("move", &COMMANDS, |ctx| {
+                BattleCommand::Move(ctx.world().target)
+            })
+    })
+    .build()?;
+```
 
 ## 构建器
 
@@ -193,10 +207,14 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 | `ReactiveSelector` | 每 tick 从头评估；高优先级 Success/Running 抢占低优先级分支 |
 | `RandomSelector` | 带记忆；每次激活只打乱一次，同一激活内不重试已失败分支 |
 | `WeightedRandomSelector` | 按权重无放回抽样；0 权重永不选择；Running 分支续跑 |
-| `UtilitySelector` | 每 tick 重新评分并选最高分；可用 hysteresis 控制切换 |
+| `RandomSequence` | 每次激活用确定性种子打乱子节点并保持记忆 |
+| `WeightedRandomSequence` | 加权随机顺序 sequence；0 权重跳过该子节点 |
+| `UtilitySelector` | 每 tick 重新评分并选最高分；支持曲线、权重与 hysteresis |
 | `Parallel` | 所有子节点 tick 后按成功/失败阈值汇总；失败优先；单 tick 汇总 |
 | `MemParallel` | 跨 tick 记住终态，直到阈值满足 |
 | `Race` | 所有子节点并行推进；第一个终态获胜，其余 Running 被 abort |
+| `After` | 子节点并行 tick，但必须按子节点顺序成功；靠后先成功则失败并 abort 其余节点 |
+| `SimpleParallel` | 主节点决定结果；可选后台子节点在主节点 Running 期间运行 |
 | `IfThenElse` | 条件为真执行 then，否则 else；条件翻转时 abort 旧的 Running 分支 |
 | `Switch` | 按 typed 黑板 key 选择子节点；可选 default 分支处理缺失或无匹配，未配置时返回 Failure |
 
@@ -209,7 +227,13 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 - `RandomSelector` 与 `WeightedRandomSelector` 在相同 seed、相同 tick 序列下可复现；
   `reset()` 恢复初始 RNG。
 - `UtilitySelector` 的评分闭包只读 `Context`；`NaN` 视为最低分，同分取靠前分支。
+  分支支持 `UtilityCurve`（linear、quadratic、cubic、inverse_quadratic、smooth_step）
+  与独立权重。
 - `Race` 同一 tick 多个终态时按子节点顺序取第一个。
+- `After` 从第一个尚未成功的子节点开始 tick；靠后的子节点先成功会使节点失败并 abort
+  仍在运行的子节点。
+- 空 `After` / `SimpleParallel` 行为与空 `Parallel` 一致；`SimpleParallel` 由主节点与
+  可选后台节点组成，主节点结束时 abort 后台节点。
 - `Switch` 用 typed 分支构造，并通过 `.raw(Box::new(...))` 挂载：
   ```rust
   let switch = Switch::new("phase", &PHASE, vec![
@@ -223,12 +247,26 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 
 ### 装饰节点
 
-`Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、
-`UntilFailure`、`While`、`Probability`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、
-`Guard`。
+`Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、
+`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`、`CooldownTrigger`、
+`Timeout`、`Limiter`、`Throttle`、`Guard`、`Delay`、`EntryAction`、`ExitAction`、
+`StatusMap`、`RunOnce`、`OnChange`、`OnConditionChange`、`OnEvent`、
+`OnBroadcastEvent`、`OnAnyBroadcastEvent`。
 
-- `Cooldown` 只在子节点成功后开始计时。
+- `Cooldown` 默认在子节点成功后开始计时；`CooldownTrigger::Failure` / `Any`
+  （builder `.cooldown_on_failure` / `.cooldown_on_any` 或配置 `trigger`）可选择
+  其他终态触发。
 - `Timeout` 只对 Running 计时；`duration = 0` 时首次 tick 直接失败，不 tick 子节点。
+- `Delay` 在子节点首次 tick 前等待虚拟时间；`RetryBackoff` 按指数虚拟时间退避重试；
+  `RunOnce` 缓存终态结果直到 reset。
+- `EntryAction` 每次激活首次 tick 子节点前运行钩子（`Running` 重试钩子，`Failure`
+  跳过子节点）；`ExitAction` 在子节点终态或 abort 时运行钩子（忽略其返回状态）。
+  由真实节点构建的钩子会以 `trace::ENTRY_HOOK_PATH_INDEX` /
+  `trace::EXIT_HOOK_PATH_INDEX` 产生追踪事件。
+- `StatusMap` 将 Success/Failure/Running 映射为指定状态；Running 映射到终态时会先
+  abort 并 reset 子节点。
+- `OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent` 与
+  `OnAnyBroadcastEvent` 在监听源变化时 abort 运行中的子节点。
 - `Retry`、`UntilSuccess`、`UntilFailure` 每 tick 最多尝试一次。
 - `Repeat` 单 tick 最多推进 `MAX_REPEAT_STEPS_PER_TICK` 次，同时消耗整棵树共享的
   tick step budget（`BehaviorTree::with_step_budget`）；嵌套 `Repeat` 共享同一上限，
@@ -245,10 +283,35 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 - `Probability` 每次激活用确定性种子掷一次概率；子节点 Running 期间保持同一决定，
   下次激活重新掷骰。
 
+```rust
+let mapped = BehaviorTreeBuilder::<World>::new("mapped")
+    .status_map(Status::Success, Status::Success, Status::Running, |b| {
+        b.entry_action(
+            |ctx| {
+                ctx.world().entered = true;
+                Status::Success
+            },
+            |b| {
+                b.exit_action(
+                    |ctx| {
+                        ctx.world().entered = false;
+                        Status::Success
+                    },
+                    |b| b.action("work", |_| Status::Success),
+                )
+            },
+        )
+    })
+    .build()?;
+```
+
 ### 叶子节点
 
-`Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`SetValue`、`TryAction`、
-`AsyncAction`。
+`Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、
+`WaitForBroadcastEvent`、`WaitForAnyBroadcastEvent`、`WaitForKeyChange`、
+`EmitEvent`、`EmitCommand`、`EmitCommandWith`、`PublishBroadcastEvent`、`SetValue`、
+`ExprSetValue`、`ExprScript`、`Compare`、`CompareKeys`、`Log`、`Succeed`、`Fail`、
+`AlwaysRunning`、`Noop`、`TryAction`、`AsyncAction`。
 
 ```rust
 let action = Action::new("hold_key", |_| Status::Running)
@@ -257,9 +320,60 @@ let action = Action::new("hold_key", |_| Status::Running)
 ```
 
 - `WaitUntil` 在谓词为真前返回 `Running`。
-- `WaitForEvent` 从 `EventKey` 对应的 `EventQueue` 消费 typed 事件。
+- `WaitForEvent` 从 `EventKey` 对应的 `EventQueue` 消费 typed 事件；
+  `WaitForAnyEvent` 在一组 `EventKey<T>` 中消费第一个非空队列。
+- 广播变体在一个或多个 `BroadcastEventKey<T>` 通道上等待事件，不会与其他订阅者
+  竞争消费。
+- `EmitEvent` / `PublishBroadcastEvent` 发送固定值；`EmitCommand` /
+  `EmitCommandWith` 向 typed `Key<CommandBuffer<C>>` 推入克隆或生成的命令。
+- `Log` 在启用 `tracing` 时输出日志；`Succeed` / `Fail` / `AlwaysRunning` / `Noop`
+  是常量状态叶子。
 - `TryAction` 返回 `Result<Status, E>`；失败时通过 Tracer 记录 `Error` 事件并返回
   `Failure`。
+
+```rust
+static EVENTS_A: EventKey<u32> = playact::event_key!("events_a");
+static EVENTS_B: EventKey<u32> = playact::event_key!("events_b");
+static BUS: BroadcastEventKey<u32> = BroadcastEventKey::new("react.bus");
+
+let mut tree = BehaviorTreeBuilder::<World>::new("react")
+    .sequence(|b| {
+        b.publish_broadcast_event("signal", BUS, 7_u32)
+            .wait_for_any_event(vec![EVENTS_A, EVENTS_B])
+            .on_any_broadcast_event(vec![BUS], |b| {
+                b.action("interruptible", |_| Status::Running)
+            })
+    })
+    .build()?;
+```
+
+表达式脚本在单个黑板事务中顺序执行赋值，支持内置函数（`abs`、`min`、`max`、
+`clamp`、`floor`、`ceil`、`round`）、`if`/`else` 与 `while`，并受整树 step budget
+约束：
+
+```rust
+use std::sync::Arc;
+use playact::expr::{ExprKeySpec, compile_script};
+
+static HP: Key<i32> = Key::new("combat.hp");
+static LOW: Key<bool> = Key::new("combat.low");
+
+let keys: Vec<Arc<dyn ExprKeySpec>> = vec![Arc::new(HP), Arc::new(LOW)];
+let script = compile_script(
+    r#"
+    if (combat.hp < 30) {
+        combat.hp = clamp(combat.hp + 20, 0, 100);
+        combat.low = true;
+    } else {
+        combat.low = false;
+    }
+    "#,
+    &keys,
+)?;
+let mut tree = BehaviorTreeBuilder::<World>::new("heal_script")
+    .expr_script("heal", script)
+    .build()?;
+```
 
 ```rust
 static DAMAGE: EventKey<u32> = playact::event_key!("damage");
@@ -403,23 +517,56 @@ reset；嵌套树同样运行自己的服务。
 
 ## 共享黑板
 
-`SharedBlackboard` 基于 `Arc<Mutex<Blackboard>>`，用于多树/多线程共享：
+> [!WARNING]
+> **破坏性变更。** `SharedBlackboard` 不再整 tick 持有黑板锁，且
+> `ctx.blackboard()` / `ctx.blackboard_ref()` 在共享模式下会 panic。可能运行在共享
+> 黑板上的节点必须使用 `ctx.with_blackboard` / `ctx.with_blackboard_mut`：
+>
+> ```rust
+> // 改造前（仅适用于本地黑板）：
+> let hp = ctx.blackboard_ref().get(&HP).copied().unwrap_or(0);
+> ctx.blackboard().set(&HP, hp - 10);
+>
+> // 改造后（本地与共享黑板都适用）：
+> let hp = ctx.with_blackboard(|board| board.get(&HP).copied().unwrap_or(0));
+> ctx.with_blackboard_mut(|board| {
+>     board.set(&HP, (hp - 10).max(0));
+> });
+> ```
+>
+> 黑板闭包应保持简短，不要在闭包内 tick 子节点或重入同一共享黑板（重入会 panic），
+> 并确保黑板值与监听器捕获都满足 `Send + Sync`。完整改造清单与 guard 示例见
+> [迁移指南](docs/migration.zh-CN.md)。
+
+`SharedBlackboard` 基于 `Arc<RwLock<Blackboard>>`，用于多树/多线程共享。tick 只在
+节点执行黑板闭包期间加锁，而不是持有整个 tick，因此多棵树可以并行执行非黑板逻辑
+与只读闭包：
 
 ```rust
 let shared = SharedBlackboard::new();
-shared.tick(&mut tree_a, &mut world, time);
-shared.tick(&mut tree_b, &mut world, time);
+let writer = BehaviorTree::new(Box::new(Action::<()>::new("write", |ctx| {
+    ctx.with_blackboard_mut(|board| {
+        board.set(&TARGET, 7);
+    });
+    Status::Success
+})));
+shared.tick(&mut writer, &mut world, time);
 
 shared.with(|board| board.get(&TARGET).copied());
 shared.with_mut(|board| board.set(&TARGET, 7));
 ```
 
-> [!WARNING]
-> `tick` 在整棵树 tick 期间持有锁。节点内部请使用 `ctx.blackboard()` /
-> `ctx.blackboard_ref()`，不要再 lock 同一个 `SharedBlackboard`，否则会死锁。
+> [!IMPORTANT]
+> 运行在共享黑板上的节点必须使用 `ctx.with_blackboard(|board| ...)` 与
+> `ctx.with_blackboard_mut(|board| ...)`；裸 `ctx.blackboard()` /
+> `ctx.blackboard_ref()` 仅用于本地黑板，在共享模式下会 panic。黑板闭包应保持
+> 简短，不要在闭包内 tick 子节点，也不要在已进入的闭包/guard 中再次访问同一
+> 共享黑板（重入会 panic）。所有黑板值必须满足 `Send + Sync`。
 
-提供 `lock()`、`try_lock()`、`with()`、`with_mut()` 与 `into_inner()`；锁中毒会
-自动取回内部数据。
+`with()` 获取共享读锁（允许多个并发读者）；`with_mut()` 获取独占写锁，使一次闭包
+内的多 key 修改构成原子事务。`lock()` / `read_lock()` 及其 `try_*` 版本返回
+`SharedWriteGuard` / `SharedReadGuard`；唯一持有时 `into_inner()` 可取回黑板。
+锁中毒会自动取回内部数据。
 
 ## 可观测性
 
@@ -529,7 +676,7 @@ HTTP 侧对应 `/diffs.json?since=rev`。`oldest_revision()` 给出保留下限�
 `last_timestamp()`。
 
 `AbortReason` 取值为 `Preempted`、`Timeout`、`ParallelDone`、`RaceDone`、
-`TreeAbort`；它只出现在 trace 事件中，不进入 `Node::abort` 签名。
+`TreeAbort`、`Changed`、`Mapped`；它只出现在 trace 事件中，不进入 `Node::abort` 签名。
 
 ## 快照
 
@@ -577,9 +724,23 @@ ID 快照不会遍历 `SubtreeSlot` 的动态子节点或嵌套树的 services�
 树可用 `BehaviorTree::duplicate_node_id()` 或 `duplicate_node_id_path()` 检查，
 后者返回类似 `root.children[1]` 的 `NodePath`。
 
-> 节点快照不包含 world、黑板值、闭包捕获状态、`AsyncAction` 任务、`SubtreeSlot`
-> 动态子树或 Tracer 状态，这些需要单独持久化。时间型节点保存的是绝对 `Time.now`，
+> 节点快照不包含 world、黑板值、闭包捕获状态、`SubtreeSlot` 动态子树或 Tracer
+> 状态，这些需要单独持久化。任务实现 `AsyncTask::save_state` / `load_state` 时，
+> `AsyncAction` 与异步组合会保留运行中任务进度。时间型节点保存的是绝对 `Time.now`，
 > 应在同一时间轴上恢复，或 reset 后重新建立。
+
+不应用快照也可以比较两个快照：
+
+```rust
+let diff = old_tree.snapshot().diff(&new_tree.snapshot());
+if !diff.is_empty() {
+    println!("root changed: {}", diff.root_changed);
+    println!("services changed: {:?}", diff.services_changed);
+}
+let id_diff = old_tree.snapshot_by_id()?.diff(&new_tree.snapshot_by_id()?);
+println!("added/removed/changed IDs: {:?}/{:?}/{:?}",
+    id_diff.added, id_diff.removed, id_diff.changed);
+```
 
 可选 `blackboard-serde` feature 提供 `BlackboardCodec`，只序列化显式注册的 typed
 key：
@@ -691,7 +852,7 @@ let mut tree = spec.build(&registry)?;
   `registry.switch_key` / `set_value_key` / `event_key` 注册的 typed key；配置值在
   构建期反序列化为 key 的 value 或 event 类型。
 - `contract` 与 `scoped` 配置引用 `registry.contract_key` /
-  `registry.scoped_key` 注册的 key。Contract key 要求 `Send + 'static`；scoped key
+  `registry.scoped_key` 注册的 key。Contract key 要求 `Send + Sync + 'static`；scoped key
   还要求值类型实现 `Clone`。配置中的 key 名称在构建期解析，未知名称会报告路径。
 - `utility_selector` 的分支引用 `registry.score` 注册的评分函数；评分函数接收
   类型化参数，并在每个 tick 重新计算。
@@ -913,6 +1074,9 @@ let mut loader =
 pub trait AsyncTask: Send {
     fn poll(&mut self) -> Status;
     fn cancel(&mut self);
+
+    // 可选：任务完成时会通知 wake notifier 时返回 true。
+    fn is_event_driven(&self) -> bool { false }
 }
 ```
 
@@ -947,6 +1111,70 @@ let action = AsyncAction::<World>::new("fetch", |_| {
 - cancel/drop 在 await 点 abort 任务。
 - 业务错误由 future/闭包自行映射为 `Status`。
 
+使用 `AsyncTaskStarter` 与异步组合节点组合任务：
+
+```rust
+use std::time::Duration;
+use playact::prelude::*;
+
+struct ReadyTask;
+impl AsyncTask for ReadyTask {
+    fn poll(&mut self) -> Status {
+        Status::Success
+    }
+    fn cancel(&mut self) {}
+}
+
+fn ready() -> AsyncTaskStarter<()> {
+    AsyncTaskStarter::new(|_: &mut Context<'_, ()>| -> Box<dyn AsyncTask> {
+        Box::new(ReadyTask)
+    })
+}
+
+let parallel = BehaviorTreeBuilder::<()>::new("parallel")
+    .async_parallel_with_thresholds(
+        Threshold::Any,
+        Threshold::Any,
+        vec![ready(), ready()],
+    )
+    .build()?;
+let race = BehaviorTreeBuilder::<()>::new("race")
+    .async_race(vec![ready(), ready()])
+    .build()?;
+let timeout = BehaviorTreeBuilder::<()>::new("timeout")
+    .async_timeout(Duration::from_millis(500), ready())
+    .build()?;
+```
+
+`AsyncSequence`、`AsyncFallback`、`AsyncParallel`（默认全成功/任一失败，或自定义
+阈值）、`AsyncRace` 与 `AsyncTimeout` 在任务实现 `save_state` / `load_state` 时都会
+参与快照。
+
+事件驱动唤醒可以让 `WakeDriver` 在任务运行期间休眠：
+
+```rust
+let mut tree = BehaviorTreeBuilder::<()>::new("wake")
+    .async_action("work", |ctx| {
+        let wake = ctx.wake_notifier();
+        Box::new(ThreadTask::spawn_with_wake(
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    Status::Failure
+                } else {
+                    Status::Success
+                }
+            },
+            wake,
+        ))
+    })
+    .build()?;
+let driver = WakeDriver::new();
+driver.install(tree.blackboard_mut());
+let generation = driver.generation();
+tree.tick(&mut world, Time::ZERO);
+let outcome = driver.wait(tree.wake_hint(), Duration::ZERO, generation);
+```
+
 ## Proc-macro DSL
 
 启用 `macros` 后可用 `bt!` 编写类型安全的行为树：
@@ -963,10 +1191,36 @@ let tree = playact::bt!(World, "player", reactive_selector {
 })?;
 ```
 
-DSL 支持 sequence、selector、随机选择、parallel、race、装饰器（含 guard 与
-throttle）、`action`、`condition`、`wait`、`set_value` 与 `raw(expression)`。
-加权/效用选择使用 `raw(...)`，因为权重与评分是代码表达式。宏展开仍走 typestate
+DSL 支持 sequence、selector、随机/加权/效用选择、`parallel`、`mem_parallel`、`race`、
+`after`、`simple_parallel`、`if_then_else`、`switch`、装饰器（含观察者、过滤、冷却、
+延迟、钩子、状态映射与 guard）、`action`、`condition`、`try_action`、`async_*` 节点、
+表达式节点、事件、命令、`wait*`、`set_value`、`subtree` 与 `raw(expression)`。
+未知节点名会提示最接近的关键字；子节点数量错误会报告实际数量。宏展开仍走 typestate
 构建器，子节点数量错误依旧是编译错误。
+
+### 派生黑板状态
+
+`#[derive(BlackboardState)]` 为命名字段结构体生成类型化 key 与读写辅助方法：
+
+```rust
+#[derive(Clone, Debug, PartialEq, playact::BlackboardState)]
+#[blackboard(prefix = "combat")]
+struct CombatState {
+    hp: i32,
+    #[blackboard(rename = "max_hp")]
+    max_hp: i32,
+}
+
+let mut board = Blackboard::new();
+CombatState { hp: 80, max_hp: 100 }.write_to(&mut board);
+assert_eq!(board.get(&CombatState::HP), Some(&80));
+let restored = CombatState::read_from(&board);
+```
+
+每个字段生成 `SCREAMING_SNAKE_CASE` 关联常量 `Key<T>`（`HP`、`MAX_HP`）。
+`#[blackboard(prefix = "...")]` 设置 key 前缀；未设置时默认使用
+`module_path!()::StructName` 命名空间。`write_to` / `read_from` 要求字段类型实现
+`Clone`。
 
 ### 派生自定义节点
 
@@ -1004,7 +1258,7 @@ impl Scan {
 
 ```toml
 [dependencies]
-playact = { version = "0.3", default-features = false }
+playact = { version = "0.4", default-features = false }
 ```
 
 核心可用：节点、`BehaviorTree`（含 services 与快照）、builder、`Blackboard`
@@ -1044,15 +1298,17 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 | `hot-reload` | `TreeWatcher` + `notify` 文件监听 |
 | `remote-config` | `RemoteTreeLoader` + `reqwest::blocking` |
 | `tokio` | `TokioTask` 适配器 |
-| `macros` | `playact-macros` 的 `bt!` DSL 与 `BtNode` derive |
+| `macros` | `playact-macros` 的 `bt!` DSL 与 `BtNode` / `BlackboardState` derive |
 | `full` | 以上全部 |
 
 ## 线程模型
 
 - `Node<W>: Send`、`BehaviorTree<W>: Send`；不要求 `Sync`。
 - `W` 不必 `Send`/`Sync`；树只在 tick 期间借用 `&mut W`。
-- 黑板值要求 `Send + 'static`。
-- `SharedBlackboard` 用互斥锁串行化多树 tick。
+- 黑板值要求 `Send + Sync + 'static`，保证 `Blackboard` 可安全共享；本地黑板保持
+  无锁快路径。
+- `SharedBlackboard` 只围绕每次 `with_blackboard` / `with_blackboard_mut` 闭包
+  加读写锁，不持有整个 tick。
 - 热重载回调只在后台线程发送事件；重建与 tick 在调用线程执行。
 - 远程配置请求在调用线程同步执行。
 - 异步任务在 tick 线程 poll；线程/远程取消是协作式的（Tokio 任务会被 abort）。

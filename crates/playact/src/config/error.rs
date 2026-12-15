@@ -144,9 +144,29 @@ pub enum ConfigBuildErrorKind {
         /// Set-value key name.
         key: String,
     },
+    /// Unregistered compare key name.
+    UnknownCompareKey {
+        /// Compare key name.
+        key: String,
+    },
     /// Unregistered event key name.
     UnknownEventKey {
         /// Event key name.
+        key: String,
+    },
+    /// Unregistered command buffer key name.
+    UnknownCommandKey {
+        /// Command buffer key name.
+        key: String,
+    },
+    /// Unregistered broadcast event key name.
+    UnknownBroadcastEventKey {
+        /// Broadcast event key name.
+        key: String,
+    },
+    /// Unregistered watch key name.
+    UnknownWatchKey {
+        /// Watch key name.
         key: String,
     },
     /// Unregistered subtree-contract key name.
@@ -172,6 +192,11 @@ pub enum ConfigBuildErrorKind {
     /// Unregistered async action name.
     UnknownAsyncAction {
         /// Action name.
+        name: String,
+    },
+    /// Unregistered async task starter name.
+    UnknownAsyncTask {
+        /// Task name.
         name: String,
     },
     /// The same stable `NodeId` appears more than once in the built tree.
@@ -200,6 +225,18 @@ pub enum ConfigBuildErrorKind {
     InvalidParams {
         /// Error message.
         message: String,
+    },
+    /// Inline expression compilation or type checking failed.
+    InvalidExpression {
+        /// Error message.
+        message: String,
+    },
+    /// A scoped-subtree mapping pairs keys with different value types.
+    KeyTypeMismatch {
+        /// Parent key name.
+        parent: String,
+        /// Child key name.
+        child: String,
     },
     /// Invalid `Parallel` threshold.
     InvalidThreshold(BuildError),
@@ -241,12 +278,19 @@ impl fmt::Display for ConfigBuildErrorKind {
             Self::UnknownPredicate { name } => write!(f, "unknown predicate `{name}`"),
             Self::UnknownSwitchKey { key } => write!(f, "unknown switch key `{key}`"),
             Self::UnknownSetValueKey { key } => write!(f, "unknown set-value key `{key}`"),
+            Self::UnknownCompareKey { key } => write!(f, "unknown compare key `{key}`"),
             Self::UnknownEventKey { key } => write!(f, "unknown event key `{key}`"),
+            Self::UnknownCommandKey { key } => write!(f, "unknown command key `{key}`"),
+            Self::UnknownBroadcastEventKey { key } => {
+                write!(f, "unknown broadcast event key `{key}`")
+            }
+            Self::UnknownWatchKey { key } => write!(f, "unknown watch key `{key}`"),
             Self::UnknownContractKey { key } => write!(f, "unknown contract key `{key}`"),
             Self::UnknownScopedKey { key } => write!(f, "unknown scoped key `{key}`"),
             Self::UnknownScore { name } => write!(f, "unknown utility score `{name}`"),
             Self::UnknownTryAction { name } => write!(f, "unknown fallible action `{name}`"),
             Self::UnknownAsyncAction { name } => write!(f, "unknown async action `{name}`"),
+            Self::UnknownAsyncTask { name } => write!(f, "unknown async task `{name}`"),
             Self::DuplicateNodeId { id, path } => {
                 write!(f, "duplicate node id `{id}` at {path}")
             }
@@ -258,6 +302,11 @@ impl fmt::Display for ConfigBuildErrorKind {
                 write!(f, "unknown subtree template `{template}`")
             }
             Self::InvalidParams { message } => write!(f, "invalid params: {message}"),
+            Self::InvalidExpression { message } => write!(f, "invalid expression: {message}"),
+            Self::KeyTypeMismatch { parent, child } => write!(
+                f,
+                "scoped key mapping `{parent}` and `{child}` have different value types"
+            ),
             Self::InvalidThreshold(error) => error.fmt(f),
             Self::InvalidTree { message } => f.write_str(message),
             Self::Custom { message } => f.write_str(message),

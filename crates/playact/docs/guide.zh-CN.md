@@ -2,6 +2,7 @@
 
 本文是[API 指南](api.zh-CN.md)与[配置参考](config.zh-CN.md)的叙事版，按实际接入
 顺序说明 tick 模型、状态、抢占清理、可观测性、配置、持久化与迁移。
+破坏性升级的改造步骤见[迁移指南](migration.zh-CN.md)。
 
 文中的完整程序都在 [`examples/`](../examples) 下；用
 `cargo run -p playact --example <name>` 加上对应 feature 即可运行。
@@ -10,21 +11,21 @@
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.4"
 ```
 
 按需启用集成：
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 ```
 
 默认构建使用 `std`，零第三方依赖。需要 `no_std + alloc` 核心时关闭默认 feature：
 
 ```toml
 [dependencies]
-playact = { version = "0.2", default-features = false }
+playact = { version = "0.4", default-features = false }
 ```
 
 最低 Rust 版本为 **1.95**（edition 2024）。完整 feature 列表及其控制的模块见
@@ -191,15 +192,65 @@ fn push_command(ctx: &mut Context<'_, World>, command: Command) {
 }
 ```
 
-`Key` 是 `Copy + Send + 'static`，运行时不用字符串查找。同名同类型的 key 共享
-槽位；用 `key!` 宏按模块路径加命名空间：
+`Key` 是 `Copy + Send + Sync + 'static`，黑板值必须满足 `Send + Sync`，运行时
+不用字符串查找。同名同类型的 key 共享槽位；用 `key!` 宏按模块路径加命名空间：
 
 ```rust
 static TARGET: Key<u32> = playact::key!("target");
 ```
 
-多棵树或跨线程共享状态时，使用 `SharedBlackboard` 配合 `tick_with_blackboard`；
-每棵树仍保留自己的节点状态。
+多棵树或跨线程共享状态时，使用 `SharedBlackboard`；每棵树仍保留自己的节点状态。
+在共享黑板上 tick 的树应通过 `ctx.with_blackboard` / `ctx.with_blackboard_mut`
+访问黑板：
+
+```rust
+use playact::prelude::*;
+
+static HP: Key<i32> = Key::new("combat.hp");
+
+let mut tree = BehaviorTreeBuilder::<()>::new("spend_hp")
+    .action("spend", |ctx| {
+        // 本地与共享黑板都可运行。
+        let hp = ctx.with_blackboard(|board| board.get(&HP).copied().unwrap_or(0));
+        ctx.with_blackboard_mut(|board| {
+            board.set(&HP, (hp - 10).max(0));
+        });
+        Status::Success
+    })
+    .build()?;
+
+let shared = SharedBlackboard::new();
+shared.with_mut(|board| {
+    board.set(&HP, 100);
+});
+shared.tick(&mut tree, &mut (), Time::ZERO);
+
+assert_eq!(shared.with(|board| board.get(&HP).copied()), Some(90));
+```
+
+> [!WARNING]
+> 裸调用 `ctx.blackboard()` / `ctx.blackboard_ref()` 仅适用于本地黑板，在
+> `SharedBlackboard` 上会 **panic**。黑板闭包应保持简短，不要在闭包内 tick 子节点
+> 或重入同一黑板，并确保黑板值与监听器捕获都满足 `Send + Sync`。改造前后对照与
+> guard API 见[迁移指南](migration.zh-CN.md)。
+
+命名字段可以使用 `#[derive(BlackboardState)]` 自动生成类型化 key 与
+`write_to` / `read_from` 辅助方法：
+
+```rust
+#[derive(Clone, Debug, PartialEq, playact::BlackboardState)]
+#[blackboard(prefix = "combat")]
+struct CombatState {
+    hp: i32,
+    #[blackboard(rename = "max_hp")]
+    max_hp: i32,
+}
+
+let mut board = Blackboard::new();
+CombatState { hp: 80, max_hp: 100 }.write_to(&mut board);
+assert_eq!(board.get(&CombatState::HP), Some(&80));
+assert_eq!(CombatState::read_from(&board).map(|s| s.hp), Some(80));
+```
 
 ## 6. 时间与有状态节点
 
@@ -212,15 +263,113 @@ tree.tick(&mut world, Time::from_millis(1_000, 16));
 
 常用有状态装饰器：
 
-- `Cooldown`：子节点成功后，在持续时间内阻止再次执行。
+- `Cooldown`：默认子节点成功后阻止再次执行；可用 `CooldownTrigger::Failure` / `Any`
+  （builder `cooldown_on_failure` / `cooldown_on_any`）在其他终态触发。
 - `Throttle`：按时间窗口限制终态次数。
 - `Limiter`：每次激活限制终态次数。
 - `Repeat`：要求子节点成功固定次数。
 - `Timeout`：Running 超时后失败并 abort 子节点。
+- `Delay`、`RetryBackoff`、`RunOnce`、`EntryAction`、`ExitAction`、`StatusMap`：
+  延迟启动、指数退避、只执行一次缓存、进入/退出钩子与状态映射。
 
 `Cooldown`、`Throttle`、`Limiter` 的状态按激活计算；抢占时的 `abort → reset`
 会清除它。若必须在分支切换后保留，请把时间戳或配额存到黑板槽位。这些节点都
 实现了 `Node::save_state`，进度会进入快照。
+
+### 新节点用法示例
+
+```rust
+use playact::prelude::*;
+
+// 状态映射 + entry/exit 钩子。
+let mut tree = BehaviorTreeBuilder::<()>::new("mapped")
+    .status_map(Status::Success, Status::Success, Status::Running, |b| {
+        b.entry_action(
+            |_| Status::Success,
+            |b| {
+                b.exit_action(
+                    |_| Status::Success,
+                    |b| b.action("work", |_| Status::Success),
+                )
+            },
+        )
+    })
+    .build()?;
+```
+
+```rust
+// 声明式事件与动态命令。
+let tree = BehaviorTreeBuilder::<World>::new("events")
+    .sequence(|b| {
+        b.publish_broadcast_event("signal", SIGNAL, 7_u32)
+            .wait_for_any_event(vec![EVENT_A, EVENT_B])
+            .on_any_broadcast_event(vec![SIGNAL, OTHER_SIGNAL], |b| {
+                b.action("interruptible", |_| Status::Running)
+            })
+            .emit_command_with("attack", &COMMANDS, |ctx| {
+                Command::Attack(ctx.world().target)
+            })
+    })
+    .build()?;
+```
+
+```rust
+// 带内置函数与控制流的表达式脚本。
+use playact::expr::{ExprKeySpec, compile_script};
+use std::sync::Arc;
+
+static HP: Key<i32> = Key::new("combat.hp");
+static LOW: Key<bool> = Key::new("combat.low");
+
+let keys: Vec<Arc<dyn ExprKeySpec>> = vec![Arc::new(HP), Arc::new(LOW)];
+let script = compile_script(
+    r#"
+    if (combat.hp < 30) {
+        combat.hp = clamp(combat.hp + 20, 0, 100);
+        combat.low = true;
+    } else {
+        combat.low = false;
+    }
+    "#,
+    &keys,
+)?;
+```
+
+```rust
+// 异步组合：阈值、竞速与超时。
+use playact::prelude::*;
+use std::time::Duration;
+
+struct ReadyTask;
+impl AsyncTask for ReadyTask {
+    fn poll(&mut self) -> Status {
+        Status::Success
+    }
+    fn cancel(&mut self) {}
+}
+
+fn ready_step() -> AsyncTaskStarter<()> {
+    AsyncTaskStarter::new(|_: &mut Context<'_, ()>| -> Box<dyn AsyncTask> {
+        Box::new(ReadyTask)
+    })
+}
+
+let parallel = BehaviorTreeBuilder::<()>::new("parallel")
+    .async_parallel_with_thresholds(
+        Threshold::Any,
+        Threshold::Any,
+        vec![ready_step(), ready_step()],
+    )
+    .build()?;
+let race = BehaviorTreeBuilder::<()>::new("race")
+    .async_race(vec![ready_step(), ready_step()])
+    .build()?;
+let timeout = BehaviorTreeBuilder::<()>::new("timeout")
+    .async_timeout(Duration::from_millis(500), ready_step())
+    .build()?;
+```
+
+更多签名、配置字段与完整示例见 [API 指南 §16](api.zh-CN.md#16-运行时扩展)。
 
 ## 7. 调试与可观测性
 
@@ -463,11 +612,31 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 `NODE_ID_SNAPSHOT_VERSION`），恢复会在触碰树之前拒绝不支持的版本。若修改节点的
 状态编码，请提升版本或在 `Node::load_state` 中拒绝旧字节，不要静默重新解释。
 
+不应用快照也能比较两个快照：
+
+```rust
+let diff = old_snapshot.diff(&new_snapshot);
+if !diff.is_empty() {
+    println!("root changed: {}", diff.root_changed);
+    println!("services added/removed/changed: {:?}/{:?}/{:?}",
+        diff.services_added, diff.services_removed, diff.services_changed);
+}
+let id_diff = old_id_snapshot.diff(&new_id_snapshot);
+println!("added ids: {:?}", id_diff.added);
+```
+
+`TreeSnapshot::diff` 返回 `TreeSnapshotDiff`；`NodeIdSnapshot::diff` 返回
+`NodeIdSnapshotDiff`，其中 `added` / `removed` / `changed` ID 按排序给出。
+
 ### 10.3 升级 playact
 
-- 升级 major/minor 前先读 [CHANGELOG](../CHANGELOG.md)，其中记录了
+- 升级 major/minor 前先读 [CHANGELOG](../CHANGELOG.md) 与[迁移指南](migration.zh-CN.md)，
+  其中记录了 `SharedBlackboard` 按访问加锁、黑板值与监听器的 `Send + Sync` 约束、
   `RandomSelector` 激活语义、`Switch` 默认分支、tick step budget、Inspector
   Host 处理等行为变化。
+- `SharedBlackboard` 迁移：把共享黑板节点里的 `ctx.blackboard()` /
+  `ctx.blackboard_ref()` 替换为 `ctx.with_blackboard` / `ctx.with_blackboard_mut`；
+  不要在黑板闭包内 tick 子节点或重入同一黑板；同步修改非 `Send + Sync` 的值类型。
 - Cargo feature 是加法式的；删除 feature flag 会在编译期移除对应类型与方法，
   不会留下运行时分支。
 - MSRV 在 `Cargo.toml` 中声明并由 CI 验证；固定工具链的项目升级前请先确认。

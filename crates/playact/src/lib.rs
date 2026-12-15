@@ -41,7 +41,7 @@
 //! With the default `std` feature disabled, the core engine builds on `alloc`:
 //!
 //! ```toml
-//! playact = { version = "0.2", default-features = false }
+//! playact = { version = "0.4", default-features = false }
 //! ```
 //!
 //! Trees, builders, blackboards, composites/decorators/leaves, command buffers,
@@ -95,6 +95,47 @@ extern crate alloc;
 #[doc(hidden)]
 pub mod __private {
     pub use alloc::vec::Vec;
+
+    /// Helper trait that makes missing inherent `BtNode` methods a compile
+    /// error instead of an infinite recursion.
+    ///
+    /// Generated `Node` delegations import this trait anonymously; an inherent
+    /// method always wins over trait methods, while a missing inherent method
+    /// becomes ambiguous with the trait method and fails to compile.
+    pub trait RequireInherentNodeMethods<W> {
+        /// Placeholder tick.
+        fn tick(&mut self, _ctx: &mut crate::Context<'_, W>) -> crate::Status {
+            crate::Status::Failure
+        }
+
+        /// Placeholder abort.
+        fn abort(&mut self, _ctx: &mut crate::Context<'_, W>) {}
+
+        /// Placeholder reset.
+        fn reset(&mut self) {}
+
+        /// Placeholder own-state save.
+        fn save_own_state(&self) -> Option<Vec<u8>> {
+            None
+        }
+
+        /// Placeholder own-state load.
+        fn load_own_state(&mut self, _state: &[u8]) -> bool {
+            false
+        }
+
+        /// Placeholder state save.
+        fn save_state(&self) -> Option<Vec<u8>> {
+            None
+        }
+
+        /// Placeholder state load.
+        fn load_state(&mut self, _state: &[u8]) -> bool {
+            false
+        }
+    }
+
+    impl<W, T: ?Sized> RequireInherentNodeMethods<W> for T {}
 }
 
 #[cfg(feature = "std")]
@@ -102,6 +143,7 @@ pub mod async_action;
 pub mod blackboard;
 pub mod builder;
 pub mod command;
+pub mod compare;
 pub mod composite;
 #[cfg(feature = "config")]
 pub mod config;
@@ -111,19 +153,24 @@ pub mod decorator;
 pub mod diff;
 pub mod error;
 pub mod event;
+pub mod expr;
 #[cfg(feature = "hot-reload")]
 pub mod hot_reload;
 #[cfg(feature = "inspector")]
 pub mod inspector;
 pub mod leaf;
 pub mod node;
+#[cfg(feature = "std")]
+pub mod parallel;
 #[cfg(feature = "blackboard-serde")]
 pub mod persistence;
+pub mod random;
 pub mod reload;
 #[cfg(feature = "remote-config")]
 pub mod remote_config;
 #[cfg(feature = "trace-record")]
 pub mod replay;
+pub mod schedule;
 pub mod scope;
 #[cfg(feature = "std")]
 pub mod shared;
@@ -137,38 +184,60 @@ pub mod testing;
 pub mod time;
 pub mod trace;
 pub mod tree;
+#[cfg(feature = "std")]
+pub mod wake;
 
 #[cfg(feature = "tokio")]
 pub use async_action::TokioTask;
 #[cfg(feature = "std")]
-pub use async_action::{AsyncAction, AsyncTask, CancellationToken, ThreadTask};
+pub use async_action::{
+    AsyncAction, AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncTask,
+    AsyncTaskStarter, AsyncTimeout, CancellationToken, ThreadTask,
+};
 pub use blackboard::{Blackboard, Key};
 pub use builder::{BehaviorTreeBuilder, BranchBuilder};
 pub use command::CommandBuffer;
+pub use compare::{Compare, CompareKeys, CompareOp};
 pub use composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector,
+    After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
+    ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold,
+    UtilityChild, UtilityCurve, UtilitySelector, WeightedChild, WeightedRandomSelector,
+    WeightedRandomSequence,
 };
 #[cfg(feature = "config")]
 pub use config::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
-pub use context::{Context, DEFAULT_STEP_BUDGET};
+pub use context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 pub use contract::{KeySpec, SubtreeContract};
 pub use decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK,
-    Probability, Repeat, Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, CooldownTrigger, Delay, EntryAction, ExitAction, Guard,
+    Inverter, Limiter, MAX_REPEAT_STEPS_PER_TICK, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange,
+    OnConditionChange, OnEvent, Probability, Repeat, Retry, RetryBackoff, RunOnce, StatusMap,
+    Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
 pub use diff::{DiffEntry, DiffHistory, DiffNode, MovedNode, RenamedNode, TreeDiff};
 pub use error::BuildError;
-pub use event::{EventKey, EventQueue};
+pub use event::{BroadcastEventKey, EventKey, EventQueue, EventSubscription};
+pub use expr::{
+    CompiledExpr, CompiledScript, ExprConvert, ExprError, ExprKeySpec, ExprScript, ExprSetValue,
+    ExprType, ExprValue, compile, compile_script,
+};
 #[cfg(feature = "hot-reload")]
 pub use hot_reload::{HotReloadError, TreeWatcher};
 #[cfg(feature = "inspector")]
 pub use inspector::{Inspector, InspectorServer};
-pub use leaf::{Action, Condition, SetValue, TryAction, Wait, WaitForEvent, WaitUntil};
+pub use leaf::{
+    Action, AlwaysRunning, Condition, EmitCommand, EmitCommandWith, EmitEvent, Fail, Log, LogLevel,
+    Noop, PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyBroadcastEvent,
+    WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+};
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
+#[cfg(feature = "std")]
+pub use parallel::{ParallelRunner, tick_many};
 #[cfg(feature = "blackboard-serde")]
-pub use persistence::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError};
+pub use persistence::{
+    BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint, CheckpointError,
+};
+pub use random::derive_seed;
 pub use reload::ReloadReport;
 #[cfg(feature = "remote-config")]
 pub use remote_config::{
@@ -176,35 +245,52 @@ pub use remote_config::{
     ResponseVerifier,
 };
 #[cfg(feature = "trace-record")]
-pub use replay::{TraceDiff, TraceRecord, TraceRecorder};
+pub use replay::{ReplayMismatch, Scenario, ScenarioFrame, TraceDiff, TraceRecord, TraceRecorder};
+pub use schedule::{TickSchedule, TickScheduler};
 /// Re-exported for deriving parameter schemas with
 /// [`config::NodeRegistry::describe_params`].
 #[cfg(feature = "schema")]
 pub use schemars;
 pub use scope::{ScopedKeySpec, ScopedSubtree};
 #[cfg(feature = "std")]
-pub use shared::SharedBlackboard;
+pub use shared::{SharedBlackboard, SharedReadGuard, SharedWriteGuard};
 pub use snapshot::{
-    NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotError, RestoreError, SNAPSHOT_VERSION,
-    TreeSnapshot,
+    NODE_ID_SNAPSHOT_VERSION, NodeIdSnapshot, NodeIdSnapshotDiff, NodeIdSnapshotError,
+    RestoreError, SNAPSHOT_VERSION, TreeSnapshot, TreeSnapshotDiff,
 };
 #[cfg(feature = "snapshot-serde")]
 pub use snapshot::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
 #[cfg(feature = "std")]
-pub use stats::{NodeStats, StatsTracer};
+pub use stats::{AsyncStatsHandle, AsyncStatsTracer, NodeStats, StatsTracer};
 pub use status::Status;
 pub use subtree::{SubtreeFactory, SubtreeSlot};
 #[cfg(feature = "test-util")]
 pub use testing::TestDriver;
 pub use time::Time;
-pub use trace::{AbortReason, MultiTracer, TraceEvent, Tracer};
+pub use trace::{AbortReason, MultiTracer, SampledTracer, TraceEvent, Tracer};
 pub use tree::{BehaviorTree, NodePath, TreeDescription};
+#[cfg(feature = "std")]
+pub use wake::{WakeDriver, WakeOutcome, WakeSignal};
 
 #[cfg(feature = "tracing")]
 pub use trace::TracingTracer;
 
 #[cfg(feature = "macros")]
-pub use playact_macros::{BtNode, bt};
+pub use playact_macros::{BlackboardState, BtNode, bt};
+
+/// Compile-fail regression test: a `#[derive(BtNode)]` struct without an
+/// inherent `tick` method must fail to compile rather than recurse at runtime.
+///
+/// ```compile_fail
+/// use playact::BtNode;
+///
+/// #[derive(BtNode)]
+/// #[bt(world = ())]
+/// struct MissingTick;
+/// ```
+#[cfg(feature = "macros")]
+#[doc(hidden)]
+pub struct _DeriveCompileFailTest;
 
 /// Centralized imports of common types and macros.
 pub mod prelude {
@@ -215,28 +301,42 @@ pub mod prelude {
     pub use crate::event_key;
     pub use crate::key;
     pub use crate::{
-        AbortReason, Action, AlwaysFail, AlwaysSucceed, BehaviorTree, BehaviorTreeBuilder,
-        Blackboard, BoxedNode, BranchBuilder, BuildError, CommandBuffer, Condition, Context,
-        Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
-        Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
-        MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,
-        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, Parallel, Probability, Race,
-        RandomSelector, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
-        RestoreError, Retry, SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
-        SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
-        Throttle, Time, Timeout, TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot,
-        TryAction, UntilFailure, UntilSuccess, UtilityChild, UtilitySelector, Wait, WaitForEvent,
-        WaitUntil, WeightedChild, WeightedRandomSelector, While,
+        AbortReason, Action, After, AlwaysFail, AlwaysRunning, AlwaysSucceed, BehaviorTree,
+        BehaviorTreeBuilder, Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError,
+        CommandBuffer, Compare, CompareKeys, CompareOp, CompiledExpr, CompiledScript, Condition,
+        Context, Cooldown, CooldownTrigger, DEFAULT_STEP_BUDGET, Delay, DiffEntry, DiffHistory,
+        DiffNode, EmitCommand, EmitCommandWith, EmitEvent, EntryAction, EventKey, EventQueue,
+        EventSubscription, ExitAction, ExprConvert, ExprError, ExprKeySpec, ExprScript,
+        ExprSetValue, ExprType, ExprValue, Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key,
+        KeySpec, Kind, Limiter, Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode,
+        MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotDiff,
+        NodeIdSnapshotError, NodePath, Noop, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange,
+        OnConditionChange, OnEvent, Parallel, Probability, PublishBroadcastEvent, Race,
+        RandomSelector, RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport,
+        RenamedNode, Repeat, RestoreError, Retry, RetryBackoff, RunOnce, SNAPSHOT_VERSION,
+        SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence, SetValue, SimpleParallel,
+        Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed, Switch,
+        Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer,
+        TreeDescription, TreeDiff, TreeSnapshot, TreeSnapshotDiff, TryAction, UntilFailure,
+        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent,
+        WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+        WakeHint, WeightedChild, WeightedRandomSelector, WeightedRandomSequence, While, compile,
+        compile_script,
     };
     #[cfg(feature = "std")]
     pub use crate::{
-        AsyncAction, AsyncTask, CancellationToken, NodeStats, SharedBlackboard, StatsTracer,
-        ThreadTask,
+        AsyncAction, AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncStatsHandle,
+        AsyncStatsTracer, AsyncTask, AsyncTaskStarter, AsyncTimeout, CancellationToken, NodeStats,
+        ParallelRunner, SharedBlackboard, SharedReadGuard, SharedWriteGuard, StatsTracer,
+        ThreadTask, WakeDriver, WakeOutcome, WakeSignal, tick_many,
     };
     #[cfg(feature = "blackboard-serde")]
-    pub use crate::{BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError};
+    pub use crate::{
+        BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint,
+        CheckpointError,
+    };
     #[cfg(feature = "macros")]
-    pub use crate::{BtNode, bt};
+    pub use crate::{BlackboardState, BtNode, bt};
     #[cfg(feature = "config")]
     pub use crate::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
     #[cfg(feature = "remote-config")]
@@ -246,8 +346,10 @@ pub mod prelude {
     };
     #[cfg(feature = "hot-reload")]
     pub use crate::{HotReloadError, TreeWatcher};
+    #[cfg(feature = "trace-record")]
+    pub use crate::{
+        ReplayMismatch, Scenario, ScenarioFrame, TraceDiff, TraceRecord, TraceRecorder,
+    };
     #[cfg(feature = "snapshot-serde")]
     pub use crate::{SIGNED_SNAPSHOT_VERSION, SignedSnapshot, SignedSnapshotError, SnapshotSigner};
-    #[cfg(feature = "trace-record")]
-    pub use crate::{TraceDiff, TraceRecord, TraceRecorder};
 }

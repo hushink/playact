@@ -15,6 +15,194 @@ use crate::node::{Kind, NodeId};
 use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, TraceEvent, Tracer};
+use crate::tree::BehaviorTree;
+
+/// One recorded tick input: the virtual time and the user-supplied input
+/// applied to the world before ticking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "trace-serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScenarioFrame<I> {
+    /// Time passed to the tree tick.
+    pub time: Time,
+    /// Input applied to the world before the tick.
+    pub input: I,
+}
+
+/// A deterministic input script for a behavior tree.
+///
+/// `Scenario` records per-tick inputs (and, when using
+/// [`Scenario::record`], the resulting top-level statuses) without knowing
+/// anything about the world type. Replaying applies the same inputs and times
+/// to a fresh tree and world; use [`Scenario::replay_checked`] to verify the
+/// recorded status sequence or [`Scenario::replay_with_trace`] to compare full
+/// trace output.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "trace-serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Scenario<I> {
+    frames: Vec<ScenarioFrame<I>>,
+    statuses: Vec<Status>,
+}
+
+impl<I> Default for Scenario<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<I> Scenario<I> {
+    /// Creates an empty scenario.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            statuses: Vec::new(),
+        }
+    }
+
+    /// The recorded frames in order.
+    #[must_use]
+    pub fn frames(&self) -> &[ScenarioFrame<I>] {
+        &self.frames
+    }
+
+    /// Number of recorded frames.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Whether no frames are recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Removes all frames and recorded statuses.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.statuses.clear();
+    }
+
+    /// Appends one frame without recording a status.
+    pub fn push(&mut self, time: Time, input: I) {
+        self.frames.push(ScenarioFrame { time, input });
+    }
+
+    /// Applies `input`, ticks the tree, and records the frame and status.
+    pub fn record<W>(
+        &mut self,
+        tree: &mut BehaviorTree<W>,
+        world: &mut W,
+        time: Time,
+        input: I,
+        apply: impl FnOnce(&mut W, &I),
+    ) -> Status {
+        apply(world, &input);
+        let status = tree.tick(world, time);
+        self.frames.push(ScenarioFrame { time, input });
+        self.statuses.push(status);
+        status
+    }
+
+    /// Replays every recorded frame against `tree` and `world`.
+    pub fn replay<W>(
+        &self,
+        tree: &mut BehaviorTree<W>,
+        world: &mut W,
+        mut apply: impl FnMut(&mut W, &I),
+    ) -> Vec<Status> {
+        let mut statuses = Vec::with_capacity(self.frames.len());
+        for frame in &self.frames {
+            apply(world, &frame.input);
+            statuses.push(tree.tick(world, frame.time));
+        }
+        statuses
+    }
+
+    /// Replays the scenario and checks the top-level status sequence against
+    /// the one captured by [`Scenario::record`].
+    ///
+    /// Returns the first divergence as a [`ReplayMismatch`]. Scenarios built
+    /// only with [`Scenario::push`] have no recorded statuses and are not
+    /// compared.
+    pub fn replay_checked<W>(
+        &self,
+        tree: &mut BehaviorTree<W>,
+        world: &mut W,
+        apply: impl FnMut(&mut W, &I),
+    ) -> Result<Vec<Status>, ReplayMismatch> {
+        let actual = self.replay(tree, world, apply);
+        if self.statuses.len() == actual.len() {
+            for (index, (expected, actual)) in self.statuses.iter().zip(actual.iter()).enumerate() {
+                if expected != actual {
+                    return Err(ReplayMismatch {
+                        index,
+                        expected: *expected,
+                        actual: *actual,
+                    });
+                }
+            }
+        }
+        Ok(actual)
+    }
+
+    /// Replays the scenario while capturing a fresh trace.
+    ///
+    /// Installs a [`TraceRecorder`] on `tree`, replacing and then removing any
+    /// existing tracer, and returns both the statuses and the captured records.
+    pub fn replay_with_trace<W>(
+        &self,
+        tree: &mut BehaviorTree<W>,
+        world: &mut W,
+        apply: impl FnMut(&mut W, &I),
+    ) -> (Vec<Status>, Vec<TraceRecord>) {
+        let recorder = TraceRecorder::new();
+        tree.set_tracer(Some(Box::new(recorder.clone())));
+        let statuses = self.replay(tree, world, apply);
+        tree.set_tracer(None);
+        (statuses, recorder.records())
+    }
+}
+
+#[cfg(feature = "trace-serde")]
+impl<I: serde::Serialize> Scenario<I> {
+    /// Serializes the scenario as JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("Scenario serialization cannot fail")
+    }
+}
+
+#[cfg(feature = "trace-serde")]
+impl<I: serde::de::DeserializeOwned> Scenario<I> {
+    /// Parses a scenario from JSON produced by [`Scenario::to_json`].
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+}
+
+/// The first status divergence found during [`Scenario::replay_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayMismatch {
+    /// Zero-based frame index.
+    pub index: usize,
+    /// Status recorded by the original run.
+    pub expected: Status,
+    /// Status produced by the replay.
+    pub actual: Status,
+}
+
+impl fmt::Display for ReplayMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "replay diverged at frame {}: expected {}, got {}",
+            self.index, self.expected, self.actual
+        )
+    }
+}
+
+impl core::error::Error for ReplayMismatch {}
 
 /// An owned trace event.
 #[derive(Debug, Clone, PartialEq, Eq)]

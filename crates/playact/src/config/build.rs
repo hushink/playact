@@ -6,17 +6,21 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::async_action::{
+    AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncTaskStarter, AsyncTimeout,
+};
 use crate::composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector,
+    After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
+    ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Threshold,
+    UtilityChild, UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::contract::SubtreeContract;
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, Probability, Repeat, Retry,
-    Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, Delay, EntryAction, ExitAction, Guard, Inverter, Limiter,
+    OnAnyBroadcastEvent, OnBroadcastEvent, OnConditionChange, OnEvent, Probability, Repeat, Retry,
+    RetryBackoff, RunOnce, StatusMap, Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
-use crate::leaf::{Wait, WaitUntil};
+use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
 use crate::scope::ScopedSubtree;
 use crate::tree::{BehaviorTree, Named};
@@ -102,6 +106,17 @@ impl TreeSpec {
             .at(path)
         })?;
 
+        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
+            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+                message: format!(
+                    "service_timings length {} does not match services length {}",
+                    self.service_timings.len(),
+                    self.services.len()
+                ),
+            })
+            .at("service_timings"));
+        }
+
         let ctx = BuildCtx {
             registry,
             resolver,
@@ -120,7 +135,24 @@ impl TreeSpec {
 
         for (index, service) in self.services.iter().enumerate() {
             let node = build_node(service, &ctx, &format!("services[{index}]"))?;
-            tree.add_service(node);
+            match self
+                .service_timings
+                .get(index)
+                .and_then(|timing| timing.interval_ms)
+            {
+                Some(interval_ms) => {
+                    let delay_ms = self
+                        .service_timings
+                        .get(index)
+                        .map_or(0, |timing| timing.initial_delay_ms);
+                    tree.add_service_scheduled(
+                        node,
+                        Duration::from_millis(interval_ms),
+                        Duration::from_millis(delay_ms),
+                    );
+                }
+                None => tree.add_service(node),
+            }
         }
 
         if let Some((id, node_path)) = tree.duplicate_node_id_path() {
@@ -229,6 +261,41 @@ fn build_node<W: 'static>(
             let node = RandomSelector::new(build_children(children, ctx, path)?, *seed);
             Ok(Box::new(with_name(node, name)))
         }
+        SpecNode::RandomSequence {
+            name,
+            seed,
+            children,
+        } => {
+            let node = RandomSequence::new(build_children(children, ctx, path)?, *seed);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::WeightedRandomSequence {
+            name,
+            seed,
+            weights,
+            children,
+        } => {
+            let children = build_children(children, ctx, path)?;
+            if !weights.is_empty() && weights.len() != children.len() {
+                return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+                    message: format!(
+                        "weighted_random_sequence weights length {} does not match children length {}",
+                        weights.len(),
+                        children.len()
+                    ),
+                })
+                .at(path));
+            }
+            let weighted = children
+                .into_iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    WeightedChild::new(weights.get(index).copied().unwrap_or(1), child)
+                })
+                .collect();
+            let node = WeightedRandomSequence::new(weighted, *seed);
+            Ok(Box::new(with_name(node, name)))
+        }
         SpecNode::WeightedRandomSelector {
             name,
             seed,
@@ -256,6 +323,21 @@ fn build_node<W: 'static>(
             let node = WeightedRandomSelector::new(weighted, *seed);
             Ok(Box::new(with_name(node, name)))
         }
+        SpecNode::SimpleParallel {
+            name,
+            main,
+            background,
+        } => {
+            let main = build_node(main, ctx, &format!("{path}.main"))?;
+            let background = match background {
+                Some(background) => {
+                    Some(build_node(background, ctx, &format!("{path}.background"))?)
+                }
+                None => None,
+            };
+            let node = SimpleParallel::new(main, background);
+            Ok(Box::new(with_name(node, name)))
+        }
         SpecNode::Parallel {
             name,
             success,
@@ -272,6 +354,10 @@ fn build_node<W: 'static>(
         }
         SpecNode::Race { name, children } => {
             let node = Race::new(build_children(children, ctx, path)?);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::After { name, children } => {
+            let node = After::new(build_children(children, ctx, path)?);
             Ok(Box::new(with_name(node, name)))
         }
         SpecNode::MemParallel {
@@ -320,7 +406,14 @@ fn build_node<W: 'static>(
                     ctx,
                     &format!("{path}.branches[{index}].child"),
                 )?;
-                children.push(UtilityChild::new(score, child));
+                let mut utility = UtilityChild::new(score, child);
+                if let Some(curve) = branch.curve {
+                    utility = utility.with_curve(curve);
+                }
+                if branch.weight != 1.0 {
+                    utility = utility.with_weight(branch.weight);
+                }
+                children.push(utility);
             }
             let node = UtilitySelector::new(children).with_hysteresis(*hysteresis);
             Ok(Box::new(with_name(node, name)))
@@ -422,13 +515,13 @@ fn build_node<W: 'static>(
         SpecNode::Cooldown {
             name,
             duration_ms,
+            trigger,
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
-            Ok(Box::new(with_name(
-                Cooldown::new(Duration::from_millis(*duration_ms), child),
-                name,
-            )))
+            let node =
+                Cooldown::new(Duration::from_millis(*duration_ms), child).with_trigger(*trigger);
+            Ok(Box::new(with_name(node, name)))
         }
         SpecNode::Timeout {
             name,
@@ -477,10 +570,285 @@ fn build_node<W: 'static>(
             .registry
             .build_event(event, name.as_deref())
             .map_err(|error| error.at(path)),
+        SpecNode::WaitForAnyEvent { name, events } => ctx
+            .registry
+            .build_wait_for_any_event(events, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::WaitForBroadcastEvent { name, event } => ctx
+            .registry
+            .build_broadcast_event(event, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::WaitForAnyBroadcastEvent { name, events } => ctx
+            .registry
+            .build_wait_for_any_broadcast_event(events, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::WaitForKeyChange { name, key } => ctx
+            .registry
+            .build_wait_for_change(key, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::EmitEvent { name, event, value } => ctx
+            .registry
+            .build_emit_event(event, name.as_deref(), value)
+            .map_err(|error| error.at(path)),
+        SpecNode::EmitCommand { name, key, value } => ctx
+            .registry
+            .build_emit_command(key, name.as_deref(), value)
+            .map_err(|error| error.at(path)),
+        SpecNode::PublishBroadcastEvent { name, event, value } => ctx
+            .registry
+            .build_publish_broadcast_event(event, name.as_deref(), value)
+            .map_err(|error| error.at(path)),
+        SpecNode::Log {
+            name,
+            level,
+            message,
+        } => {
+            let node = Log::<W>::new("Log", message.clone()).with_level(*level);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::Succeed { name } => Ok(Box::new(with_name(Succeed::<W>::new(), name))),
+        SpecNode::Fail { name } => Ok(Box::new(with_name(Fail::<W>::new(), name))),
+        SpecNode::AlwaysRunning { name } => {
+            Ok(Box::new(with_name(AlwaysRunning::<W>::new(), name)))
+        }
+        SpecNode::Noop { name } => Ok(Box::new(with_name(Noop::<W>::new(), name))),
+        SpecNode::OnChange { name, key, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_watch(key, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
+        SpecNode::OnConditionChange {
+            name,
+            condition,
+            params,
+            child,
+        } => {
+            let predicate = ctx
+                .registry
+                .build_predicate(condition, params)
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = OnConditionChange::new(predicate, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::OnEvent { name, event, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_on_event(event, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
+        SpecNode::OnBroadcastEvent { name, event, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_on_broadcast_event(event, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
+        SpecNode::OnAnyBroadcastEvent {
+            name,
+            events,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            ctx.registry
+                .build_on_any_broadcast_event(events, name.as_deref(), child)
+                .map_err(|error| error.at(path))
+        }
+        SpecNode::Delay {
+            name,
+            duration_ms,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = Delay::new(Duration::from_millis(*duration_ms), child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::RetryBackoff {
+            name,
+            max_attempts,
+            initial_delay_ms,
+            max_delay_ms,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let initial = Duration::from_millis(*initial_delay_ms);
+            let max = max_delay_ms.map_or(initial, Duration::from_millis);
+            let node = RetryBackoff::new(*max_attempts, initial, max, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::RunOnce { name, child } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = RunOnce::new(child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::EntryAction {
+            name,
+            action,
+            params,
+            child,
+        } => {
+            let action_node = ctx
+                .registry
+                .build_action(action, params, Vec::new())
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = EntryAction::from_node("EntryAction", action_node, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::ExitAction {
+            name,
+            action,
+            params,
+            child,
+        } => {
+            let action_node = ctx
+                .registry
+                .build_action(action, params, Vec::new())
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            let node = ExitAction::from_node("ExitAction", action_node, child);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::StatusMap {
+            name,
+            success,
+            failure,
+            running,
+            child,
+        } => {
+            let child = build_node(child, ctx, &child_path(path))?;
+            let mut node = StatusMap::new(child);
+            if let Some(status) = success {
+                node = node.map_success((*status).into());
+            }
+            if let Some(status) = failure {
+                node = node.map_failure((*status).into());
+            }
+            if let Some(status) = running {
+                node = node.map_running((*status).into());
+            }
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::AsyncSequence { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncSequence::new(steps), name)))
+        }
+        SpecNode::AsyncFallback { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncFallback::new(steps), name)))
+        }
+        SpecNode::AsyncParallel {
+            name,
+            success,
+            failure,
+            tasks,
+        } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            let node = AsyncParallel::try_new(steps, (*success).into(), (*failure).into())
+                .map_err(|error| {
+                    ConfigBuildError::new(ConfigBuildErrorKind::InvalidThreshold(error)).at(path)
+                })?;
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::AsyncRace { name, tasks } => {
+            let steps = build_async_tasks(tasks, ctx, path)?;
+            Ok(Box::new(with_name(AsyncRace::new(steps), name)))
+        }
+        SpecNode::AsyncTimeout {
+            name,
+            duration_ms,
+            task,
+        } => {
+            let step = ctx
+                .registry
+                .build_async_task(&task.task, &task.params)
+                .map_err(|error| error.at(format!("{path}.task")))?;
+            let node = AsyncTimeout::new(Duration::from_millis(*duration_ms), step);
+            Ok(Box::new(with_name(node, name)))
+        }
         SpecNode::SetValue { name, key, value } => ctx
             .registry
             .build_set_value(key, name.as_deref(), value)
             .map_err(|error| error.at(path)),
+        SpecNode::Compare {
+            name,
+            key,
+            op,
+            value,
+        } => ctx
+            .registry
+            .build_compare(key, name.as_deref(), *op, value)
+            .map_err(|error| error.at(path)),
+        SpecNode::CompareKeys {
+            name,
+            left,
+            right,
+            op,
+        } => ctx
+            .registry
+            .build_compare_keys(left, right, *op, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::ExprSetValue { name, key, expr } => ctx
+            .registry
+            .build_expr_set_value(key, name.as_deref(), expr)
+            .map_err(|error| error.at(path)),
+        SpecNode::ExprScript { name, script } => ctx
+            .registry
+            .build_expr_script(script, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::ExprCondition { name, expr } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let node = Condition::new(
+                name.clone()
+                    .unwrap_or_else(|| String::from("ExprCondition")),
+                predicate,
+            );
+            Ok(Box::new(node))
+        }
+        SpecNode::ExprGuard { name, expr, child } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            Ok(Box::new(with_name(Guard::new(predicate, child), name)))
+        }
+        SpecNode::ExprWhile { name, expr, child } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let child = build_node(child, ctx, &child_path(path))?;
+            Ok(Box::new(with_name(While::new(predicate, child), name)))
+        }
+        SpecNode::ExprWaitUntil { name, expr } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let node = WaitUntil::new("ExprWaitUntil", predicate);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::ExprIfThenElse {
+            name,
+            expr,
+            then_branch,
+            else_branch,
+        } => {
+            let predicate = ctx
+                .registry
+                .build_expr_predicate(expr)
+                .map_err(|error| error.at(path))?;
+            let then_branch = build_node(then_branch, ctx, &format!("{path}.then"))?;
+            let else_branch = build_node(else_branch, ctx, &format!("{path}.else"))?;
+            Ok(Box::new(with_name(
+                IfThenElse::new(predicate, then_branch, else_branch),
+                name,
+            )))
+        }
         SpecNode::Action { name, params } => ctx
             .registry
             .build_action(name, params, Vec::new())
@@ -501,14 +869,37 @@ fn build_node<W: 'static>(
             name,
             template,
             params,
+            inputs,
+            outputs,
+            input_mappings,
+            output_mappings,
         } => {
             let node = ctx
                 .registry
                 .build_subtree(template, params)
                 .map_err(|error| error.at(path))?;
-            match name {
-                Some(name) => Ok(Box::new(Named::new(name.clone(), node))),
-                None => Ok(node),
+            let has_ports = !inputs.is_empty()
+                || !outputs.is_empty()
+                || !input_mappings.is_empty()
+                || !output_mappings.is_empty();
+            if has_ports {
+                let scoped = build_scoped_with_ports(
+                    ctx.registry,
+                    path,
+                    name.clone(),
+                    "Subtree",
+                    inputs,
+                    outputs,
+                    input_mappings,
+                    output_mappings,
+                    node,
+                )?;
+                Ok(Box::new(scoped))
+            } else {
+                match name {
+                    Some(name) => Ok(Box::new(Named::new(name.clone(), node))),
+                    None => Ok(node),
+                }
             }
         }
         SpecNode::Custom {
@@ -531,27 +922,22 @@ fn build_node<W: 'static>(
             name,
             inputs,
             outputs,
+            input_mappings,
+            output_mappings,
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
-            let mut node = ScopedSubtree::new(
-                name.clone().unwrap_or_else(|| String::from("Scoped")),
+            let node = build_scoped_with_ports(
+                ctx.registry,
+                path,
+                name.clone(),
+                "Scoped",
+                inputs,
+                outputs,
+                input_mappings,
+                output_mappings,
                 child,
-            );
-            for (index, key) in inputs.iter().enumerate() {
-                let key = ctx
-                    .registry
-                    .resolve_scoped_key(key)
-                    .map_err(|error| error.at(format!("{path}.inputs[{index}]")))?;
-                node = node.input(key);
-            }
-            for (index, key) in outputs.iter().enumerate() {
-                let key = ctx
-                    .registry
-                    .resolve_scoped_key(key)
-                    .map_err(|error| error.at(format!("{path}.outputs[{index}]")))?;
-                node = node.output(key);
-            }
+            )?;
             Ok(Box::new(node))
         }
         SpecNode::Contract {
@@ -702,6 +1088,88 @@ fn child_path(path: &str) -> String {
     format!("{path}.child")
 }
 
+fn build_async_tasks<W: 'static>(
+    tasks: &[super::AsyncTaskStepSpec],
+    ctx: &BuildCtx<'_, W>,
+    path: &str,
+) -> Result<Vec<AsyncTaskStarter<W>>, ConfigBuildError> {
+    tasks
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            ctx.registry
+                .build_async_task(&step.task, &step.params)
+                .map_err(|error| error.at(format!("{path}.tasks[{index}]")))
+        })
+        .collect()
+}
+
+fn scoped_mapping_error(error: crate::error::BuildError) -> ConfigBuildError {
+    match error {
+        crate::error::BuildError::KeyTypeMismatch { source, target } => {
+            ConfigBuildError::new(ConfigBuildErrorKind::KeyTypeMismatch {
+                parent: String::from(source),
+                child: String::from(target),
+            })
+        }
+        other => ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+            message: other.to_string(),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scoped_with_ports<W: 'static>(
+    registry: &NodeRegistry<W>,
+    path: &str,
+    name: Option<String>,
+    default_name: &str,
+    inputs: &[String],
+    outputs: &[String],
+    input_mappings: &[super::KeyMappingSpec],
+    output_mappings: &[super::KeyMappingSpec],
+    child: BoxedNode<W>,
+) -> Result<ScopedSubtree<W>, ConfigBuildError> {
+    let mut node = ScopedSubtree::new(name.unwrap_or_else(|| String::from(default_name)), child);
+    for (index, key) in inputs.iter().enumerate() {
+        let key = registry
+            .resolve_scoped_key(key)
+            .map_err(|error| error.at(format!("{path}.inputs[{index}]")))?;
+        node = node.input(key);
+    }
+    for (index, mapping) in input_mappings.iter().enumerate() {
+        let mapping_path = format!("{path}.input_mappings[{index}]");
+        let from = registry
+            .resolve_scoped_key(&mapping.from)
+            .map_err(|error| error.at(format!("{mapping_path}.from")))?;
+        let to = registry
+            .resolve_scoped_key(&mapping.to)
+            .map_err(|error| error.at(format!("{mapping_path}.to")))?;
+        node = node
+            .input_mapped(from, to)
+            .map_err(|error| scoped_mapping_error(error).at(mapping_path.clone()))?;
+    }
+    for (index, key) in outputs.iter().enumerate() {
+        let key = registry
+            .resolve_scoped_key(key)
+            .map_err(|error| error.at(format!("{path}.outputs[{index}]")))?;
+        node = node.output(key);
+    }
+    for (index, mapping) in output_mappings.iter().enumerate() {
+        let mapping_path = format!("{path}.output_mappings[{index}]");
+        let from = registry
+            .resolve_scoped_key(&mapping.from)
+            .map_err(|error| error.at(format!("{mapping_path}.from")))?;
+        let to = registry
+            .resolve_scoped_key(&mapping.to)
+            .map_err(|error| error.at(format!("{mapping_path}.to")))?;
+        node = node
+            .output_mapped(from, to)
+            .map_err(|error| scoped_mapping_error(error).at(mapping_path.clone()))?;
+    }
+    Ok(node)
+}
+
 fn with_name<N>(node: N, name: &Option<String>) -> N
 where
     N: NamedNode,
@@ -735,14 +1203,30 @@ impl_named_node!(
     ReactiveSelector,
     RandomSelector,
     WeightedRandomSelector,
+    RandomSequence,
+    WeightedRandomSequence,
     Parallel,
     Race,
+    After,
     MemParallel,
     UtilitySelector,
+    SimpleParallel,
+    AsyncSequence,
+    AsyncFallback,
+    AsyncParallel,
+    AsyncRace,
+    AsyncTimeout,
     IfThenElse,
     Inverter,
     AlwaysSucceed,
     AlwaysFail,
+    OnConditionChange,
+    Delay,
+    RetryBackoff,
+    RunOnce,
+    EntryAction,
+    ExitAction,
+    StatusMap,
     Repeat,
     Retry,
     UntilSuccess,
@@ -756,4 +1240,27 @@ impl_named_node!(
     Throttle,
     Wait,
     WaitUntil,
+    Log,
+    Succeed,
+    Fail,
+    AlwaysRunning,
+    Noop,
 );
+
+impl<W, T: Send + Sync + 'static> NamedNode for OnEvent<W, T> {
+    fn rename(self, name: String) -> Self {
+        self.with_name(name)
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> NamedNode for OnBroadcastEvent<W, T> {
+    fn rename(self, name: String) -> Self {
+        self.with_name(name)
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> NamedNode for OnAnyBroadcastEvent<W, T> {
+    fn rename(self, name: String) -> Self {
+        self.with_name(name)
+    }
+}

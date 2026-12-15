@@ -2,7 +2,7 @@
 
 **A type-safe, extensible behavior-tree engine for game automation.**
 
-English | [简体中文](README.zh-CN.md) · [Guide](docs/guide.md) · [API guide](docs/api.md) · [API 指南](docs/api.zh-CN.md) · [Config reference](docs/config.md)
+English | [简体中文](README.zh-CN.md) · [Guide](docs/guide.md) · [API guide](docs/api.md) · [API 指南](docs/api.zh-CN.md) · [Config reference](docs/config.md) · [Migration guide](docs/migration.md) · [Engineering notes](docs/engineering.md)
 
 [![Crates.io](https://img.shields.io/crates/v/playact.svg)](https://crates.io/crates/playact)
 [![Docs.rs](https://img.shields.io/docsrs/playact)](https://docs.rs/playact)
@@ -41,7 +41,7 @@ commands, and configuration parameter types stay on your side of the boundary.
 
 ```toml
 [dependencies]
-playact = "0.3"
+playact = "0.4"
 ```
 
 MSRV: **Rust 1.95** (edition 2024).
@@ -137,8 +137,10 @@ assert_eq!(board.get(&TARGET), Some(&42));
 // board.get::<u64>(&TARGET); // compile error
 ```
 
-Keys carry their value type. A blackboard value must be `Send + 'static`. There is
-no `DynKey`, no runtime string lookup, and no iteration API.
+Keys carry their value type. A blackboard value must be `Send + Sync + 'static`
+because a `Blackboard` can be shared behind a `SharedBlackboard`. There is no
+`DynKey` or runtime string lookup; typed `entries()` returns diagnostic snapshots
+for tooling.
 
 ### Decision/execution separation
 
@@ -162,6 +164,20 @@ let commands: Vec<_> = tree
 ```
 
 The engine never interprets `BattleCommand`.
+
+For fixed commands, the declarative `EmitCommand` / `EmitCommandWith` leaves
+push directly without writing a custom closure:
+
+```rust
+let tree = BehaviorTreeBuilder::<World>::new("commands")
+    .sequence(|b| {
+        b.emit_command("attack", &COMMANDS, BattleCommand::Attack)
+            .emit_command_with("move", &COMMANDS, |ctx| {
+                BattleCommand::Move(ctx.world().target)
+            })
+    })
+    .build()?;
+```
 
 ## Builder
 
@@ -199,10 +215,14 @@ let tree = BehaviorTreeBuilder::<World>::new("player")
 | `ReactiveSelector` | Re-evaluates from the first child every tick; higher-priority Success/Running preempts lower branches |
 | `RandomSelector` | Memory-based; shuffles once per activation and never retries a failed branch in that activation |
 | `WeightedRandomSelector` | Weighted sampling without replacement; zero weight is never selected; Running branches stay sticky |
-| `UtilitySelector` | Scores children every tick and picks the highest; optional hysteresis controls switching |
+| `RandomSequence` | Shuffles children once per activation with a deterministic seed and memory |
+| `WeightedRandomSequence` | Weighted shuffled sequence; zero weight skips the child |
+| `UtilitySelector` | Scores children every tick and picks the highest; optional curves, weights, and hysteresis |
 | `Parallel` | Ticks all children, then applies success/failure thresholds; failure priority; single-tick summary |
 | `MemParallel` | Remembers terminal children across ticks until a threshold is met |
 | `Race` | All children run in parallel; the first terminal result wins and the rest are aborted |
+| `After` | Children tick in parallel but must succeed in child order; out-of-order success fails and aborts the rest |
+| `SimpleParallel` | Main child drives status; an optional background child runs while the main child is Running |
 | `IfThenElse` | Runs `then` or `else`; aborts the old branch if it was Running when the condition flips |
 | `Switch` | Selects a child by a typed blackboard key; an optional default branch handles missing/unmatched keys, otherwise Failure |
 
@@ -215,8 +235,13 @@ Key details:
 - `RandomSelector` and `WeightedRandomSelector` are reproducible for the same seed and
   tick sequence; `reset()` restores the initial RNG.
 - `UtilitySelector` evaluates read-only score closures; `NaN` is treated as the lowest
-  score and ties go to the earliest child.
+  score and ties go to the earliest child. Branches support `UtilityCurve` (linear,
+  quadratic, cubic, inverse quadratic, smoothstep) and per-branch weights.
 - `Race` picks the first terminal child in child order if several finish in the same tick.
+- `After` ticks children from the first not-yet-succeeded index; a later child succeeding
+  before an earlier one fails the node and aborts running children.
+- Empty `After`/`SimpleParallel` behave like empty `Parallel`; `SimpleParallel` accepts a
+  main child plus an optional background child aborted when main finishes.
 - `Switch` is constructed from typed branches and attached with `.raw(Box::new(...))`:
   ```rust
   let switch = Switch::new("phase", &PHASE, vec![
@@ -231,13 +256,27 @@ Key details:
 
 ### Decorators
 
-`Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `UntilSuccess`,
-`UntilFailure`, `While`, `Probability`, `Cooldown`, `Timeout`, `Limiter`, `Throttle`,
-`Guard`.
+`Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`,
+`UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown`, `CooldownTrigger`,
+`Timeout`, `Limiter`, `Throttle`, `Guard`, `Delay`, `EntryAction`, `ExitAction`,
+`StatusMap`, `RunOnce`, `OnChange`, `OnConditionChange`, `OnEvent`,
+`OnBroadcastEvent`, `OnAnyBroadcastEvent`.
 
-- `Cooldown` starts only after the child succeeds.
+- `Cooldown` starts after the child succeeds by default; `CooldownTrigger::Failure` /
+  `Any` (builder `.cooldown_on_failure` / `.cooldown_on_any` or config `trigger`)
+  selects other terminal triggers.
 - `Timeout` times only Running children; `duration = 0` fails on the first tick without
   ticking the child.
+- `Delay` waits virtual time before the child's first tick; `RetryBackoff` retries with
+  exponential virtual-time backoff; `RunOnce` caches the terminal result until reset.
+- `EntryAction` runs a hook before the child's first tick per activation (`Running`
+  retries the hook, `Failure` skips the child); `ExitAction` runs its hook when the child
+  terminates or is aborted (its status is ignored). Hooks built from real nodes are traced
+  with `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`.
+- `StatusMap` remaps Success/Failure/Running to configured statuses; mapping a Running
+  child to a terminal status aborts and resets the child first.
+- `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, and
+  `OnAnyBroadcastEvent` abort a Running child when their watched source changes.
 - `Retry`, `UntilSuccess`, and `UntilFailure` make at most one attempt per tick.
 - `Repeat` advances at most `MAX_REPEAT_STEPS_PER_TICK` times per tick and also
   consumes the tree-wide tick step budget (`BehaviorTree::with_step_budget`);
@@ -255,10 +294,35 @@ Key details:
 - `Probability` rolls once per activation with a deterministic seed; a `Running` child
   keeps the same decision, and the next activation rolls again.
 
+```rust
+let mapped = BehaviorTreeBuilder::<World>::new("mapped")
+    .status_map(Status::Success, Status::Success, Status::Running, |b| {
+        b.entry_action(
+            |ctx| {
+                ctx.world().entered = true;
+                Status::Success
+            },
+            |b| {
+                b.exit_action(
+                    |ctx| {
+                        ctx.world().entered = false;
+                        Status::Success
+                    },
+                    |b| b.action("work", |_| Status::Success),
+                )
+            },
+        )
+    })
+    .build()?;
+```
+
 ### Leaves
 
-`Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `SetValue`, `TryAction`,
-`AsyncAction`.
+`Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`,
+`WaitForBroadcastEvent`, `WaitForAnyBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`,
+`EmitCommand`, `EmitCommandWith`, `PublishBroadcastEvent`, `SetValue`, `ExprSetValue`,
+`ExprScript`, `Compare`, `CompareKeys`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`,
+`Noop`, `TryAction`, `AsyncAction`.
 
 ```rust
 let action = Action::new("hold_key", |_| Status::Running)
@@ -267,9 +331,61 @@ let action = Action::new("hold_key", |_| Status::Running)
 ```
 
 - `WaitUntil` returns `Running` until a predicate becomes true.
-- `WaitForEvent` consumes typed events from an `EventQueue`, created with an `EventKey`.
+- `WaitForEvent` consumes typed events from an `EventQueue`, created with an `EventKey`;
+  `WaitForAnyEvent` consumes the first non-empty queue from a list of `EventKey<T>`.
+- Broadcast variants wait for events on one or several `BroadcastEventKey<T>` channels
+  without competing with other subscribers.
+- `EmitEvent` / `PublishBroadcastEvent` emit fixed values; `EmitCommand` /
+  `EmitCommandWith` push clones or generated commands into a typed
+  `Key<CommandBuffer<C>>`.
+- `Log` emits through `tracing` when enabled; `Succeed` / `Fail` / `AlwaysRunning` /
+  `Noop` are constant status leaves.
 - `TryAction` returns `Result<Status, E>`; on error it reports an `Error` trace event and
   returns `Failure`.
+
+```rust
+static EVENTS_A: EventKey<u32> = playact::event_key!("events_a");
+static EVENTS_B: EventKey<u32> = playact::event_key!("events_b");
+static BUS: BroadcastEventKey<u32> = BroadcastEventKey::new("react.bus");
+
+let mut tree = BehaviorTreeBuilder::<World>::new("react")
+    .sequence(|b| {
+        b.publish_broadcast_event("signal", BUS, 7_u32)
+            .wait_for_any_event(vec![EVENTS_A, EVENTS_B])
+            .on_any_broadcast_event(vec![BUS], |b| {
+                b.action("interruptible", |_| Status::Running)
+            })
+    })
+    .build()?;
+```
+
+Expression scripts execute ordered assignments with builtins (`abs`, `min`, `max`,
+`clamp`, `floor`, `ceil`, `round`), `if`/`else`, and `while` in one blackboard
+transaction, bounded by the tree step budget:
+
+```rust
+use std::sync::Arc;
+use playact::expr::{ExprKeySpec, compile_script};
+
+static HP: Key<i32> = Key::new("combat.hp");
+static LOW: Key<bool> = Key::new("combat.low");
+
+let keys: Vec<Arc<dyn ExprKeySpec>> = vec![Arc::new(HP), Arc::new(LOW)];
+let script = compile_script(
+    r#"
+    if (combat.hp < 30) {
+        combat.hp = clamp(combat.hp + 20, 0, 100);
+        combat.low = true;
+    } else {
+        combat.low = false;
+    }
+    "#,
+    &keys,
+)?;
+let mut tree = BehaviorTreeBuilder::<World>::new("heal_script")
+    .expr_script("heal", script)
+    .build()?;
+```
 
 ```rust
 static DAMAGE: EventKey<u32> = playact::event_key!("damage");
@@ -417,24 +533,61 @@ services; nested trees run their own services.
 
 ## Shared blackboard
 
-`SharedBlackboard` is `Arc<Mutex<Blackboard>>` for multiple trees or threads:
+> [!WARNING]
+> **Breaking change.** `SharedBlackboard` no longer holds a board lock for the
+> whole tick, and `ctx.blackboard()` / `ctx.blackboard_ref()` now panic in shared
+> mode. Use `ctx.with_blackboard` / `ctx.with_blackboard_mut` in nodes that may
+> run on a shared board:
+>
+> ```rust
+> // Before (local boards only):
+> let hp = ctx.blackboard_ref().get(&HP).copied().unwrap_or(0);
+> ctx.blackboard().set(&HP, hp - 10);
+>
+> // After (works on both local and shared boards):
+> let hp = ctx.with_blackboard(|board| board.get(&HP).copied().unwrap_or(0));
+> ctx.with_blackboard_mut(|board| {
+>     board.set(&HP, (hp - 10).max(0));
+> });
+> ```
+>
+> Keep board closures short, never tick children or re-enter the same shared
+> board inside a closure (reentry panics), and make blackboard values/listener
+> captures `Send + Sync`. See the [migration guide](docs/migration.md) for the
+> complete checklist and guard examples.
+
+`SharedBlackboard` is `Arc<RwLock<Blackboard>>` for multiple trees or threads.
+Ticks acquire the lock only around each node's board closure, not for the whole
+tick, so multiple trees can execute non-board work and read closures
+concurrently:
 
 ```rust
 let shared = SharedBlackboard::new();
-shared.tick(&mut tree_a, &mut world, time);
-shared.tick(&mut tree_b, &mut world, time);
+let writer = BehaviorTree::new(Box::new(Action::<()>::new("write", |ctx| {
+    ctx.with_blackboard_mut(|board| {
+        board.set(&TARGET, 7);
+    });
+    Status::Success
+})));
+shared.tick(&mut writer, &mut world, time);
 
 shared.with(|board| board.get(&TARGET).copied());
 shared.with_mut(|board| board.set(&TARGET, 7));
 ```
 
-> [!WARNING]
-> `tick` holds the lock for the whole tree tick. Inside nodes, use
-> `ctx.blackboard()` / `ctx.blackboard_ref()` — never lock the same
-> `SharedBlackboard` again, or the tick will deadlock.
+> [!IMPORTANT]
+> Nodes running on a shared board must use `ctx.with_blackboard(|board| ...)`
+> and `ctx.with_blackboard_mut(|board| ...)`; raw `ctx.blackboard()` /
+> `ctx.blackboard_ref()` are local-board-only and panic in shared mode. Keep
+> board closures short, do not tick children inside them, and never re-enter the
+> same shared board from an active closure or guard (reentrant access panics).
+> All blackboard values must be `Send + Sync`.
 
-`lock()`, `try_lock()`, `with()`, `with_mut()`, and `into_inner()` are available.
-Poisoned locks are recovered.
+`with()` takes a shared read lock (concurrent readers are allowed); `with_mut()`
+takes the exclusive write lock and makes all mutations in one closure an atomic
+transaction. `lock()` / `read_lock()` and their `try_*` variants return
+`SharedWriteGuard` / `SharedReadGuard`; `into_inner()` recovers the board when
+it is uniquely owned. Poisoned locks are recovered.
 
 ## Observability
 
@@ -551,8 +704,8 @@ with `InspectorServer::poll_with_history` to serve `/diffs.json`. For incrementa
 the retention floor: if a client's cursor is below it, the limit already evicted entries
 it has not seen. Watchers also expose `last_revision()` and `last_timestamp()` directly.
 
-`AbortReason` values are `Preempted`, `Timeout`, `ParallelDone`, `RaceDone`, and
-`TreeAbort`; they live in trace events, not in `Node::abort`.
+`AbortReason` values are `Preempted`, `Timeout`, `ParallelDone`, `RaceDone`,
+`TreeAbort`, `Changed`, and `Mapped`; they live in trace events, not in `Node::abort`.
 
 ## Snapshots
 
@@ -605,9 +758,23 @@ trees via `BehaviorTree::new` can be checked with `BehaviorTree::duplicate_node_
 or `duplicate_node_id_path()`, which returns a `NodePath` such as `root.children[1]`.
 
 > Node snapshots do not include the world, blackboard values, closure captures,
-> `AsyncAction` tasks, `SubtreeSlot` dynamic subtrees, or Tracer state. Persist those
-> separately. Time-based nodes store absolute `Time.now` values, so restore on the same
-> time axis or reset and rebuild.
+> `SubtreeSlot` dynamic subtrees, or Tracer state. `AsyncAction` and async
+> composites preserve in-flight task progress when the task implements
+> `AsyncTask::save_state` / `load_state`. Time-based nodes store absolute
+> `Time.now` values, so restore on the same time axis or reset and rebuild.
+
+Compare snapshots without applying them:
+
+```rust
+let diff = old_tree.snapshot().diff(&new_tree.snapshot());
+if !diff.is_empty() {
+    println!("root changed: {}", diff.root_changed);
+    println!("services changed: {:?}", diff.services_changed);
+}
+let id_diff = old_tree.snapshot_by_id()?.diff(&new_tree.snapshot_by_id()?);
+println!("added/removed/changed IDs: {:?}/{:?}/{:?}",
+    id_diff.added, id_diff.removed, id_diff.changed);
+```
 
 The optional `blackboard-serde` feature adds `BlackboardCodec`, which serializes only
 explicitly registered typed keys:
@@ -725,7 +892,7 @@ let mut tree = spec.build(&registry)?;
   values deserialize into the key's value or event type at build time.
 - `contract` and `scoped` configurations reference keys registered with
   `registry.contract_key` / `registry.scoped_key`. Contract keys require
-  `Send + 'static`; scoped keys also require the value to be `Clone`. Key names in
+  `Send + Sync + 'static`; scoped keys also require the value to be `Clone`. Key names in
   the config are resolved at build time, and unknown names report a path.
 - `utility_selector` branches reference score functions registered with
   `registry.score`; scores receive typed parameters and are re-evaluated every tick.
@@ -972,6 +1139,9 @@ redirects and the response status, or `verify_not_modified` to validate a 304 re
 pub trait AsyncTask: Send {
     fn poll(&mut self) -> Status;
     fn cancel(&mut self);
+
+    // Optional: true when this task notifies the wake notifier on completion.
+    fn is_event_driven(&self) -> bool { false }
 }
 ```
 
@@ -1006,6 +1176,70 @@ let action = AsyncAction::<World>::new("fetch", |_| {
 - Cancel/drop aborts the Tokio task at an await point.
 - Business errors are mapped to `Status` by the future/closure.
 
+Compose tasks with `AsyncTaskStarter` and async composites:
+
+```rust
+use std::time::Duration;
+use playact::prelude::*;
+
+struct ReadyTask;
+impl AsyncTask for ReadyTask {
+    fn poll(&mut self) -> Status {
+        Status::Success
+    }
+    fn cancel(&mut self) {}
+}
+
+fn ready() -> AsyncTaskStarter<()> {
+    AsyncTaskStarter::new(|_: &mut Context<'_, ()>| -> Box<dyn AsyncTask> {
+        Box::new(ReadyTask)
+    })
+}
+
+let parallel = BehaviorTreeBuilder::<()>::new("parallel")
+    .async_parallel_with_thresholds(
+        Threshold::Any,
+        Threshold::Any,
+        vec![ready(), ready()],
+    )
+    .build()?;
+let race = BehaviorTreeBuilder::<()>::new("race")
+    .async_race(vec![ready(), ready()])
+    .build()?;
+let timeout = BehaviorTreeBuilder::<()>::new("timeout")
+    .async_timeout(Duration::from_millis(500), ready())
+    .build()?;
+```
+
+`AsyncSequence`, `AsyncFallback`, `AsyncParallel` (default all-success/any-failure
+or custom thresholds), `AsyncRace`, and `AsyncTimeout` all participate in
+snapshots when tasks implement `save_state` / `load_state`.
+
+Event-driven wakeups let a `WakeDriver` sleep while tasks run:
+
+```rust
+let mut tree = BehaviorTreeBuilder::<()>::new("wake")
+    .async_action("work", |ctx| {
+        let wake = ctx.wake_notifier();
+        Box::new(ThreadTask::spawn_with_wake(
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    Status::Failure
+                } else {
+                    Status::Success
+                }
+            },
+            wake,
+        ))
+    })
+    .build()?;
+let driver = WakeDriver::new();
+driver.install(tree.blackboard_mut());
+let generation = driver.generation();
+tree.tick(&mut world, Time::ZERO);
+let outcome = driver.wait(tree.wake_hint(), Duration::ZERO, generation);
+```
+
 ## Proc-macro DSL
 
 Enable `macros` to write type-safe trees with `bt!`:
@@ -1022,11 +1256,39 @@ let tree = playact::bt!(World, "player", reactive_selector {
 })?;
 ```
 
-The DSL covers sequences, selectors, random selection, parallel, race, decorators
-(including guard and throttle), `action`, `condition`, `wait`, `set_value`, and
-`raw(expression)`. Weighted and utility selectors use `raw(...)` because their
-weights/scores are code expressions. The macro still goes through the typestate
-builder, so child-count mistakes are compile errors.
+The DSL covers sequences, selectors, random/weighted/utility selection, `parallel`,
+`mem_parallel`, `race`, `after`, `simple_parallel`, `if_then_else`, `switch`,
+decorators (including observers, filters, cooldowns, delays, hooks, status maps, and
+guards), `action`, `condition`, `try_action`, `async_*` nodes, expression nodes,
+events, commands, `wait*`, `set_value`, `subtree`, and `raw(expression)`. Unknown
+node names report the nearest known keyword; wrong child counts report the actual
+count. The macro still goes through the typestate builder, so child-count mistakes
+are compile errors.
+
+### Deriving blackboard state
+
+`#[derive(BlackboardState)]` generates typed keys and read/write helpers for a
+named-field struct:
+
+```rust
+#[derive(Clone, Debug, PartialEq, playact::BlackboardState)]
+#[blackboard(prefix = "combat")]
+struct CombatState {
+    hp: i32,
+    #[blackboard(rename = "max_hp")]
+    max_hp: i32,
+}
+
+let mut board = Blackboard::new();
+CombatState { hp: 80, max_hp: 100 }.write_to(&mut board);
+assert_eq!(board.get(&CombatState::HP), Some(&80));
+let restored = CombatState::read_from(&board);
+```
+
+Fields generate `SCREAMING_SNAKE_CASE` associated `Key<T>` constants (`HP`,
+`MAX_HP`). Use `#[blackboard(prefix = "...")]` for a key prefix; without it keys are
+namespaced by `module_path!()::StructName`. `write_to` / `read_from` require the
+field types to be `Clone`.
 
 ### Deriving custom nodes
 
@@ -1064,7 +1326,7 @@ Disable default features to build the core with `alloc`:
 
 ```toml
 [dependencies]
-playact = { version = "0.3", default-features = false }
+playact = { version = "0.4", default-features = false }
 ```
 
 Available in the core: nodes, `BehaviorTree` (including services and snapshots),
@@ -1106,15 +1368,17 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 | `hot-reload` | `TreeWatcher` with `notify` file watching |
 | `remote-config` | `RemoteTreeLoader` with `reqwest::blocking` |
 | `tokio` | `TokioTask` adapter |
-| `macros` | `playact-macros` `bt!` proc-macro DSL and `BtNode` derive |
+| `macros` | `playact-macros` `bt!` proc-macro DSL and `BtNode` / `BlackboardState` derives |
 | `full` | All of the above |
 
 ## Threading model
 
 - `Node<W>: Send` and `BehaviorTree<W>: Send`; `Sync` is not required.
 - `W` does not need to be `Send`/`Sync`; the tree borrows `&mut W` only for a tick.
-- Blackboard values must be `Send + 'static`.
-- `SharedBlackboard` serializes multi-tree ticks with a mutex.
+- Blackboard values must be `Send + Sync + 'static` so `Blackboard` can be
+  shared safely; local boards stay lock-free.
+- `SharedBlackboard` locks only around each `with_blackboard` /
+  `with_blackboard_mut` closure (read/write lock), not for the whole tick.
 - Hot-reload callbacks only send events from a background thread; rebuild and tick run
   on the caller's thread.
 - Remote configuration requests run synchronously on the calling thread.

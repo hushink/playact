@@ -36,6 +36,14 @@ impl Threshold {
     }
 }
 
+fn threshold_label(threshold: Threshold) -> String {
+    match threshold {
+        Threshold::All => String::from("all"),
+        Threshold::Any => String::from("any"),
+        Threshold::AtLeast(n) => alloc::format!("at_least:{}", n.get()),
+    }
+}
+
 // ==================== Memory-based sequence ====================
 
 /// Memory-based sequence node.
@@ -774,12 +782,27 @@ impl<W> Node<W> for RandomSelector<W> {
         }
     }
 
+    fn reseed_self(&mut self, seed: u64) {
+        let seed = crate::random::normalize_seed(seed);
+        self.seed = seed;
+        self.rng = seed;
+        self.current = None;
+        self.position = 0;
+        for (index, slot) in self.order.iter_mut().enumerate() {
+            *slot = index;
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     fn kind(&self) -> Kind {
         Kind::RandomSelector
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("seed"), alloc::format!("{}", self.seed))]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1077,12 +1100,32 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
         }
     }
 
+    fn reseed_self(&mut self, seed: u64) {
+        self.seed = crate::random::normalize_seed(seed);
+        self.rng = self.seed;
+        self.finish_activation();
+        self.order.clear();
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
 
     fn kind(&self) -> Kind {
         Kind::WeightedRandomSelector
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let weights = self
+            .weights
+            .iter()
+            .map(|weight| alloc::format!("{weight}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        alloc::vec![
+            (String::from("seed"), alloc::format!("{}", self.seed)),
+            (String::from("weights"), weights),
+        ]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1172,16 +1215,756 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
     }
 }
 
+// ==================== Random sequence ====================
+
+/// Memory-based random sequence node.
+///
+/// When a new activation starts, a deterministic PRNG shuffles the child order.
+/// The sequence then runs children in that order: a `Running` child pauses the
+/// sequence until the next tick, and a `Failure` ends the activation with
+/// `Failure`. The same `seed` and tick sequence produce the same order;
+/// `reset()` restores the initial seed.
+pub struct RandomSequence<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    seed: u64,
+    rng: u64,
+    order: Vec<usize>,
+    position: usize,
+    current: Option<usize>,
+}
+
+impl<W> RandomSequence<W> {
+    /// Creates the node from its children and a deterministic seed. `seed = 0`
+    /// is replaced with a fixed non-zero value.
+    #[must_use]
+    pub fn new(children: Vec<BoxedNode<W>>, seed: u64) -> Self {
+        let seed = crate::random::normalize_seed(seed);
+        Self {
+            name: String::from("RandomSequence"),
+            children,
+            seed,
+            rng: seed,
+            order: Vec::new(),
+            position: 0,
+            current: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.rng;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        self.rng = value;
+        value.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn shuffle(&mut self) {
+        self.order.clear();
+        self.order.extend(0..self.children.len());
+        for index in (1..self.order.len()).rev() {
+            let swap_with = (self.next_u64() % (index as u64 + 1)) as usize;
+            self.order.swap(index, swap_with);
+        }
+        self.position = 0;
+    }
+
+    fn finish_activation(&mut self) {
+        self.order.clear();
+        self.position = 0;
+        self.current = None;
+    }
+
+    fn abort_index(&mut self, ctx: &mut Context<'_, W>, index: usize) {
+        if index < self.children.len() {
+            ctx.abort_child(index, &mut self.children[index], AbortReason::Preempted);
+        }
+    }
+}
+
+impl<W> Node<W> for RandomSequence<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.children.is_empty() {
+            return Status::Success;
+        }
+
+        if let Some(index) = self.current.take() {
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+                Status::Success => {}
+            }
+        }
+
+        if self.order.is_empty() {
+            self.shuffle();
+        }
+
+        while self.position < self.order.len() {
+            let index = self.order[self.position];
+            self.position += 1;
+
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Success => continue,
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+            }
+        }
+
+        self.finish_activation();
+        Status::Success
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if let Some(index) = self.current.take() {
+            self.abort_index(ctx, index);
+        }
+        self.finish_activation();
+    }
+
+    fn reset(&mut self) {
+        self.finish_activation();
+        self.rng = self.seed;
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        self.seed = crate::random::normalize_seed(seed);
+        self.rng = self.seed;
+        self.finish_activation();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::RandomSequence
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("seed"), alloc::format!("{}", self.seed))]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current, children)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        if !load_children(&mut self.children, &children) {
+            return false;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+}
+
+/// Weighted random sequence with a deterministic seed.
+///
+/// Weighted sampling without replacement produces the order for one activation;
+/// children run in that order until all succeed (`Success`), one fails
+/// (`Failure`), or one stays `Running`. Children with weight zero are skipped.
+/// If all weights are zero (and there are children) the result is `Failure`.
+pub struct WeightedRandomSequence<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    weights: Vec<u32>,
+    seed: u64,
+    rng: u64,
+    order: Vec<usize>,
+    position: usize,
+    current: Option<usize>,
+}
+
+impl<W> WeightedRandomSequence<W> {
+    /// Creates the node from weighted children and a deterministic seed.
+    /// `seed = 0` is replaced with a fixed non-zero value.
+    #[must_use]
+    pub fn new(children: Vec<WeightedChild<W>>, seed: u64) -> Self {
+        let seed = crate::random::normalize_seed(seed);
+        let mut nodes = Vec::with_capacity(children.len());
+        let mut weights = Vec::with_capacity(children.len());
+        for weighted in children {
+            nodes.push(weighted.child);
+            weights.push(weighted.weight);
+        }
+        Self {
+            name: String::from("WeightedRandomSequence"),
+            children: nodes,
+            weights,
+            seed,
+            rng: seed,
+            order: Vec::new(),
+            position: 0,
+            current: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.rng;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        self.rng = value;
+        value.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn build_order(&mut self) {
+        self.order.clear();
+        self.position = 0;
+        self.order.extend(
+            self.weights
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &weight)| (weight > 0).then_some(index)),
+        );
+
+        let mut remaining = self.order.len();
+        let mut total: u64 = self.order[..remaining]
+            .iter()
+            .map(|&index| u64::from(self.weights[index]))
+            .sum();
+        while remaining > 0 {
+            let mut draw = self.next_u64() % total;
+            let mut picked = 0;
+            for (position, &index) in self.order[..remaining].iter().enumerate() {
+                let weight = u64::from(self.weights[index]);
+                if draw < weight {
+                    picked = position;
+                    break;
+                }
+                draw -= weight;
+            }
+            self.order.swap(picked, remaining - 1);
+            total -= u64::from(self.weights[self.order[remaining - 1]]);
+            remaining -= 1;
+        }
+        self.order.reverse();
+    }
+
+    fn finish_activation(&mut self) {
+        self.order.clear();
+        self.position = 0;
+        self.current = None;
+    }
+
+    fn abort_index(&mut self, ctx: &mut Context<'_, W>, index: usize) {
+        if index < self.children.len() {
+            ctx.abort_child(index, &mut self.children[index], AbortReason::Preempted);
+        }
+    }
+}
+
+impl<W> Node<W> for WeightedRandomSequence<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.children.is_empty() {
+            return Status::Success;
+        }
+
+        if let Some(index) = self.current.take() {
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+                Status::Success => {}
+            }
+        }
+
+        if self.order.is_empty() {
+            self.build_order();
+            if self.order.is_empty() {
+                self.finish_activation();
+                return Status::Failure;
+            }
+        }
+
+        while self.position < self.order.len() {
+            let index = self.order[self.position];
+            self.position += 1;
+
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Success => continue,
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+            }
+        }
+
+        self.finish_activation();
+        Status::Success
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if let Some(index) = self.current.take() {
+            self.abort_index(ctx, index);
+        }
+        self.finish_activation();
+    }
+
+    fn reset(&mut self) {
+        self.finish_activation();
+        self.rng = self.seed;
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        self.seed = crate::random::normalize_seed(seed);
+        self.rng = self.seed;
+        self.finish_activation();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::WeightedRandomSequence
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let weights = self
+            .weights
+            .iter()
+            .map(|weight| alloc::format!("{weight}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        alloc::vec![
+            (String::from("seed"), alloc::format!("{}", self.seed)),
+            (String::from("weights"), weights),
+        ]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current, children)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        if !load_children(&mut self.children, &children) {
+            return false;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+}
+
+// ==================== Simple parallel ====================
+
+/// Runs a main child and an optional background child in parallel.
+///
+/// The main child determines the result. While it is `Running`, the background
+/// child is ticked until it reaches a terminal state; once the main child
+/// finishes, a still-running background child is `abort → reset` and the main
+/// child's status is returned.
+pub struct SimpleParallel<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    active: bool,
+    background_running: bool,
+    background_done: bool,
+}
+
+impl<W> SimpleParallel<W> {
+    /// Creates the composite from a main child and an optional background child.
+    #[must_use]
+    pub fn new(main: BoxedNode<W>, background: Option<BoxedNode<W>>) -> Self {
+        let mut children = Vec::with_capacity(2);
+        children.push(main);
+        if let Some(background) = background {
+            children.push(background);
+        }
+        Self {
+            name: String::from("SimpleParallel"),
+            children,
+            active: false,
+            background_running: false,
+            background_done: false,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Whether a background child is present.
+    #[must_use]
+    pub fn has_background(&self) -> bool {
+        self.children.len() > 1
+    }
+}
+
+impl<W> Node<W> for SimpleParallel<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if !self.active {
+            self.active = true;
+            self.background_running = false;
+            self.background_done = false;
+        }
+
+        let main_status = ctx.tick_child(0, &mut self.children[0]);
+        if main_status.is_running() {
+            if self.children.len() > 1 && !self.background_done {
+                let background_status = ctx.tick_child(1, &mut self.children[1]);
+                self.background_running = background_status.is_running();
+                if !background_status.is_running() {
+                    self.background_done = true;
+                }
+            }
+            return Status::Running;
+        }
+
+        if self.children.len() > 1 && self.background_running {
+            ctx.abort_child(1, &mut self.children[1], AbortReason::ParallelDone);
+            self.background_running = false;
+        }
+        self.active = false;
+        self.background_done = false;
+        main_status
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if self.active || self.background_running {
+            ctx.abort_child(0, &mut self.children[0], AbortReason::Preempted);
+        }
+        if self.children.len() > 1 && self.background_running {
+            ctx.abort_child(1, &mut self.children[1], AbortReason::Preempted);
+        }
+        self.active = false;
+        self.background_running = false;
+        self.background_done = false;
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.background_running = false;
+        self.background_done = false;
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::SimpleParallel
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("background"),
+            String::from(if self.children.len() > 1 {
+                "true"
+            } else {
+                "false"
+            })
+        )]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.background_running,
+            self.background_done,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, background_running, background_done)) =
+            state::decode::<(bool, bool, bool)>(bytes)
+        else {
+            return false;
+        };
+        if self.children.len() == 1 && (background_running || background_done) {
+            return false;
+        }
+        self.active = active;
+        self.background_running = background_running;
+        self.background_done = background_done;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.active,
+            self.background_running,
+            self.background_done,
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((active, background_running, background_done, children)) =
+            state::decode::<(bool, bool, bool, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if children.len() != self.children.len()
+            || (self.children.len() == 1 && (background_running || background_done))
+            || !load_children(&mut self.children, &children)
+        {
+            return false;
+        }
+        self.active = active;
+        self.background_running = background_running;
+        self.background_done = background_done;
+        true
+    }
+}
+
 // ==================== Utility selector ====================
 
 type ScoreFn<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> f32 + Send>;
 
-/// Utility child with a dynamic score.
+/// Normalization curve applied to a utility score before weighting.
+///
+/// Inputs are clamped to `[0, 1]`; `NaN` maps to `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "config",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "snake_case")
+)]
+pub enum UtilityCurve {
+    /// Identity: `x`.
+    #[default]
+    Linear,
+    /// `x^2`.
+    Quadratic,
+    /// `x^3`.
+    Cubic,
+    /// `1 - (1 - x)^2`.
+    InverseQuadratic,
+    /// Smoothstep `x^2 * (3 - 2x)`.
+    SmoothStep,
+}
+
+impl UtilityCurve {
+    /// Evaluates the curve for an input clamped to `[0, 1]`.
+    #[must_use]
+    pub fn evaluate(self, value: f32) -> f32 {
+        let x = if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        };
+        match self {
+            Self::Linear => x,
+            Self::Quadratic => x * x,
+            Self::Cubic => x * x * x,
+            Self::InverseQuadratic => 1.0 - (1.0 - x) * (1.0 - x),
+            Self::SmoothStep => x * x * (3.0 - 2.0 * x),
+        }
+    }
+}
+
+/// Utility child with a dynamic score and optional curve/weight.
 ///
 /// The scoring closure only reads [`Context`] and is re-evaluated every tick;
-/// `NaN` is treated as the lowest score.
+/// `NaN` is treated as the lowest score. When a curve is configured it is
+/// applied to the score clamped to `[0, 1]`; the result is multiplied by the
+/// weight (non-positive or non-finite weights evaluate to zero).
 pub struct UtilityChild<W> {
     score: ScoreFn<W>,
+    curve: Option<UtilityCurve>,
+    weight: f32,
     child: BoxedNode<W>,
 }
 
@@ -1194,14 +1977,45 @@ impl<W> UtilityChild<W> {
     {
         Self {
             score: Box::new(score),
+            curve: None,
+            weight: 1.0,
             child,
         }
+    }
+
+    /// Applies a normalization curve to the raw score.
+    #[must_use]
+    pub fn with_curve(mut self, curve: UtilityCurve) -> Self {
+        self.curve = Some(curve);
+        self
+    }
+
+    /// Multiplies the score (after the optional curve) by a weight.
+    #[must_use]
+    pub fn with_weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// The configured curve, if any.
+    #[must_use]
+    pub fn curve(&self) -> Option<UtilityCurve> {
+        self.curve
+    }
+
+    /// The configured weight.
+    #[must_use]
+    pub fn weight(&self) -> f32 {
+        self.weight
     }
 }
 
 impl<W> core::fmt::Debug for UtilityChild<W> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("UtilityChild").finish_non_exhaustive()
+        f.debug_struct("UtilityChild")
+            .field("curve", &self.curve)
+            .field("weight", &self.weight)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1221,6 +2035,8 @@ pub struct UtilitySelector<W> {
     name: String,
     children: Vec<BoxedNode<W>>,
     scores: Vec<ScoreFn<W>>,
+    curves: Vec<Option<UtilityCurve>>,
+    weights: Vec<f32>,
     current: Option<usize>,
     hysteresis: f32,
 }
@@ -1231,14 +2047,30 @@ impl<W> UtilitySelector<W> {
     pub fn new(children: Vec<UtilityChild<W>>) -> Self {
         let mut nodes = Vec::with_capacity(children.len());
         let mut scores = Vec::with_capacity(children.len());
+        let mut curves = Vec::with_capacity(children.len());
+        let mut weights = Vec::with_capacity(children.len());
         for child in children {
-            nodes.push(child.child);
-            scores.push(child.score);
+            let UtilityChild {
+                score,
+                curve,
+                weight,
+                child,
+            } = child;
+            nodes.push(child);
+            scores.push(score);
+            curves.push(curve);
+            weights.push(if weight.is_finite() && weight > 0.0 {
+                weight
+            } else {
+                0.0
+            });
         }
         Self {
             name: String::from("UtilitySelector"),
             children: nodes,
             scores,
+            curves,
+            weights,
             current: None,
             hysteresis: 0.0,
         }
@@ -1258,20 +2090,32 @@ impl<W> UtilitySelector<W> {
         self
     }
 
+    fn evaluate_score(&self, index: usize, ctx: &Context<'_, W>) -> f32 {
+        let raw = (self.scores[index])(ctx);
+        if raw.is_nan() {
+            return f32::NEG_INFINITY;
+        }
+        let base = match self.curves[index] {
+            Some(curve) => curve.evaluate(raw),
+            None => raw,
+        };
+        let value = base * self.weights[index];
+        if value.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            value
+        }
+    }
+
     fn best_score(&self, ctx: &Context<'_, W>, exclude: Option<usize>) -> Option<(usize, f32)> {
         let mut best: Option<(usize, f32)> = None;
 
-        for (index, score_fn) in self.scores.iter().enumerate() {
+        for index in 0..self.scores.len() {
             if Some(index) == exclude {
                 continue;
             }
 
-            let score = score_fn(ctx);
-            let score = if score.is_nan() {
-                f32::NEG_INFINITY
-            } else {
-                score
-            };
+            let score = self.evaluate_score(index, ctx);
 
             match best {
                 Some((_, best_score)) if best_score >= score => {}
@@ -1296,12 +2140,7 @@ impl<W> Node<W> for UtilitySelector<W> {
         }
 
         let chosen = if let Some(current) = self.current {
-            let current_score = (self.scores[current])(ctx);
-            let current_score = if current_score.is_nan() {
-                f32::NEG_INFINITY
-            } else {
-                current_score
-            };
+            let current_score = self.evaluate_score(current, ctx);
 
             match self.best_score(ctx, Some(current)) {
                 Some((index, score)) if score > current_score + self.hysteresis => {
@@ -1343,6 +2182,13 @@ impl<W> Node<W> for UtilitySelector<W> {
 
     fn kind(&self) -> Kind {
         Kind::UtilitySelector
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("hysteresis"),
+            alloc::format!("{}", self.hysteresis)
+        )]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1538,7 +2384,7 @@ impl<W> Node<W> for IfThenElse<W> {
 /// The default branch is stored as an extra child after the keyed branches, so
 /// it shows up in `children()`, descriptions and snapshots like any other
 /// child.
-pub struct Switch<W, K: Clone + PartialEq + Send + 'static> {
+pub struct Switch<W, K: Clone + PartialEq + Send + Sync + 'static> {
     name: String,
     key: Key<K>,
     keys: Vec<K>,
@@ -1548,7 +2394,7 @@ pub struct Switch<W, K: Clone + PartialEq + Send + 'static> {
 
 impl<W, K> Switch<W, K>
 where
-    K: Clone + PartialEq + Send + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
 {
     /// Creates a switch from typed branch keys and child nodes.
     ///
@@ -1632,14 +2478,15 @@ where
 
 impl<W, K> Node<W> for Switch<W, K>
 where
-    K: Clone + PartialEq + Send + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
 {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        let selected = ctx
-            .blackboard_ref()
-            .get(&self.key)
-            .and_then(|value| self.keys.iter().position(|key| key == value))
-            .or_else(|| self.default_index());
+        let selected = ctx.with_blackboard(|board| {
+            board
+                .get(&self.key)
+                .and_then(|value| self.keys.iter().position(|key| key == value))
+                .or_else(|| self.default_index())
+        });
 
         if selected != self.active {
             if let Some(index) = self.active.take() {
@@ -1676,6 +2523,10 @@ where
 
     fn kind(&self) -> Kind {
         Kind::Switch
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1723,7 +2574,7 @@ where
 
 // ==================== Parallel ====================
 
-fn validate_parallel_thresholds(
+pub(crate) fn validate_parallel_thresholds(
     success: Threshold,
     failure: Threshold,
     children: usize,
@@ -1866,6 +2717,13 @@ impl<W> Node<W> for Parallel<W> {
 
     fn kind(&self) -> Kind {
         Kind::Parallel
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("success"), threshold_label(self.success)),
+            (String::from("failure"), threshold_label(self.failure)),
+        ]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -2096,6 +2954,13 @@ impl<W> Node<W> for MemParallel<W> {
         Kind::MemParallel
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("success"), threshold_label(self.success)),
+            (String::from("failure"), threshold_label(self.failure)),
+        ]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         &self.children
     }
@@ -2151,6 +3016,170 @@ impl<W> Node<W> for MemParallel<W> {
 }
 
 // ==================== Race ====================
+
+/// Parallel node whose children must succeed in child order.
+///
+/// Every child from the first not-yet-succeeded index onward is ticked each
+/// activation. A child may return `Running`; children after it are still ticked
+/// in parallel, but if a later child succeeds before an earlier one has
+/// succeeded, the node aborts the remaining running children and returns
+/// `Failure`. When all children succeed in order the node returns `Success` and
+/// starts fresh on the next tick. An empty `After` returns `Success`.
+pub struct After<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    next_success_index: usize,
+    running: Vec<bool>,
+}
+
+impl<W> After<W> {
+    /// Creates the node from its children.
+    #[must_use]
+    pub fn new(children: Vec<BoxedNode<W>>) -> Self {
+        let running = alloc::vec![false; children.len()];
+        Self {
+            name: String::from("After"),
+            children,
+            next_success_index: 0,
+            running,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn abort_running(&mut self, ctx: &mut Context<'_, W>, reason: AbortReason) {
+        for index in 0..self.children.len() {
+            if self.running[index] {
+                ctx.abort_child(index, &mut self.children[index], reason);
+            }
+            self.running[index] = false;
+        }
+    }
+}
+
+impl<W> Node<W> for After<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.children.is_empty() {
+            return Status::Success;
+        }
+
+        let start = self.next_success_index;
+        for index in start..self.children.len() {
+            let status = ctx.tick_child(index, &mut self.children[index]);
+            self.running[index] = status.is_running();
+            match status {
+                Status::Running => {}
+                Status::Failure => {
+                    self.running[index] = false;
+                    self.abort_running(ctx, AbortReason::ParallelDone);
+                    self.next_success_index = 0;
+                    return Status::Failure;
+                }
+                Status::Success => {
+                    self.running[index] = false;
+                    if index != self.next_success_index {
+                        self.abort_running(ctx, AbortReason::ParallelDone);
+                        self.next_success_index = 0;
+                        return Status::Failure;
+                    }
+                    self.next_success_index += 1;
+                }
+            }
+        }
+
+        if self.next_success_index == self.children.len() {
+            self.next_success_index = 0;
+            Status::Success
+        } else {
+            Status::Running
+        }
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        self.abort_running(ctx, AbortReason::Preempted);
+        self.next_success_index = 0;
+    }
+
+    fn reset(&mut self) {
+        self.next_success_index = 0;
+        self.running.fill(false);
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::After
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("next_success_index"),
+            alloc::format!("{}", self.next_success_index)
+        )]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.next_success_index,
+            self.running.clone(),
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((next_success_index, running)) = state::decode::<(usize, Vec<bool>)>(bytes) else {
+            return false;
+        };
+        if next_success_index > self.children.len() || running.len() != self.children.len() {
+            return false;
+        }
+        self.next_success_index = next_success_index;
+        self.running = running;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.next_success_index,
+            self.running.clone(),
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((next_success_index, running, children)) =
+            state::decode::<(usize, Vec<bool>, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if next_success_index > self.children.len()
+            || running.len() != self.children.len()
+            || !load_children(&mut self.children, &children)
+        {
+            return false;
+        }
+        self.next_success_index = next_success_index;
+        self.running = running;
+        true
+    }
+}
 
 /// Race node: all children advance in parallel, and the first child to return a
 /// terminal status wins.

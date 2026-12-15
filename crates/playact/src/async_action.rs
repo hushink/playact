@@ -87,9 +87,17 @@ fn global_pool() -> &'static ThreadPool {
     })
 }
 
+use crate::composite::{Threshold, validate_parallel_thresholds};
 use crate::context::Context;
+use crate::error::BuildError;
+use crate::leaf::StateHooks;
 use crate::node::{Kind, Node};
+use crate::snapshot::state;
 use crate::status::Status;
+use crate::time::Time;
+
+const ASYNC_STATE_MAGIC: &[u8; 4] = b"PAAS";
+const ASYNC_STATE_VERSION: u8 = 1;
 
 /// A runtime-agnostic async task handle.
 ///
@@ -103,6 +111,34 @@ pub trait AsyncTask: Send {
     /// Requests cancellation. The engine drops the task afterwards;
     /// implementations should be idempotent.
     fn cancel(&mut self);
+
+    /// Exports in-flight task state for snapshots.
+    ///
+    /// The default returns `None`, meaning the task's progress cannot be
+    /// serialized (snapshot restore starts a fresh task from the start
+    /// closure). Implementations that return `Some` must also implement
+    /// [`AsyncTask::load_state`].
+    fn save_state(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Restores state produced by [`AsyncTask::save_state`].
+    ///
+    /// Returns whether the state was accepted. Called when a restored
+    /// [`AsyncAction`] recreates its task on the next tick.
+    fn load_state(&mut self, _state: &[u8]) -> bool {
+        false
+    }
+
+    /// Whether this task notifies the blackboard wake notifier when it
+    /// completes while a tick is waiting.
+    ///
+    /// Returning `true` lets [`AsyncAction`] and async composites register an
+    /// event wake hint instead of forcing immediate polling. Tasks that return
+    /// `false` (the default) keep polling behavior.
+    fn is_event_driven(&self) -> bool {
+        false
+    }
 }
 
 /// A cooperative cancellation signal.
@@ -202,6 +238,7 @@ impl CancellationToken {
 pub struct ThreadTask {
     result: Receiver<Status>,
     cancel: CancellationToken,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ThreadTask {
@@ -213,7 +250,22 @@ impl ThreadTask {
     where
         F: FnOnce(CancellationToken) -> Status + Send + 'static,
     {
-        Self::spawn_in(global_pool(), work)
+        Self::spawn_in_with_wake(global_pool(), work, None)
+    }
+
+    /// Submits `work` to the process-wide default [`ThreadPool`] and notifies
+    /// `wake` when the worker finishes.
+    ///
+    /// Capture `wake` from [`Context::wake_notifier`] inside an async action
+    /// start closure so the driver can sleep until the task completes. When
+    /// `wake` is `Some`, the task reports
+    /// [`AsyncTask::is_event_driven`] as `true`.
+    #[must_use]
+    pub fn spawn_with_wake<F>(work: F, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Status + Send + 'static,
+    {
+        Self::spawn_in_with_wake(global_pool(), work, wake)
     }
 
     /// Submits `work` to `pool`.
@@ -225,21 +277,39 @@ impl ThreadTask {
     where
         F: FnOnce(CancellationToken) -> Status + Send + 'static,
     {
+        Self::spawn_in_with_wake(pool, work, None)
+    }
+
+    /// Submits `work` to `pool` and notifies `wake` when the worker finishes.
+    #[must_use]
+    pub fn spawn_in_with_wake<F>(
+        pool: &ThreadPool,
+        work: F,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Status + Send + 'static,
+    {
         let (sender, receiver) = mpsc::channel();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        let job_wake = wake.clone();
         let job: Job = Box::new(move || {
-            if token.is_cancelled() {
-                let _ = sender.send(Status::Failure);
-                return;
-            }
-            let status = work(token);
+            let status = if token.is_cancelled() {
+                Status::Failure
+            } else {
+                work(token)
+            };
             let _ = sender.send(status);
+            if let Some(wake) = &job_wake {
+                wake();
+            }
         });
         let _ = pool.sender.try_send(job);
         Self {
             result: receiver,
             cancel,
+            wake,
         }
     }
 }
@@ -255,6 +325,10 @@ impl AsyncTask for ThreadTask {
 
     fn cancel(&mut self) {
         self.cancel.cancel();
+    }
+
+    fn is_event_driven(&self) -> bool {
+        self.wake.is_some()
     }
 }
 
@@ -277,6 +351,7 @@ impl Drop for ThreadTask {
 pub struct TokioTask {
     result: tokio::sync::oneshot::Receiver<Status>,
     handle: Option<tokio::task::JoinHandle<()>>,
+    event_driven: bool,
 }
 
 #[cfg(feature = "tokio")]
@@ -293,21 +368,51 @@ impl TokioTask {
         }
     }
 
+    /// Spawns on the current Tokio runtime and notifies `wake` on completion.
+    #[must_use]
+    pub fn spawn_with_wake<F>(future: F, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self
+    where
+        F: core::future::Future<Output = Status> + Send + 'static,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Self::spawn_on_with_wake(&handle, future, wake),
+            Err(_) => Self::failed(),
+        }
+    }
+
     /// Spawns on the given runtime handle; the runtime must still be alive.
     #[must_use]
     pub fn spawn_on<F>(handle: &tokio::runtime::Handle, future: F) -> Self
     where
         F: core::future::Future<Output = Status> + Send + 'static,
     {
+        Self::spawn_on_with_wake(handle, future, None)
+    }
+
+    /// Spawns on the given runtime handle and notifies `wake` on completion.
+    #[must_use]
+    pub fn spawn_on_with_wake<F>(
+        handle: &tokio::runtime::Handle,
+        future: F,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self
+    where
+        F: core::future::Future<Output = Status> + Send + 'static,
+    {
+        let event_driven = wake.is_some();
         let (sender, result) = tokio::sync::oneshot::channel();
         let join = handle.spawn(async move {
             let status = future.await;
             let _ = sender.send(status);
+            if let Some(wake) = wake {
+                wake();
+            }
         });
 
         Self {
             result,
             handle: Some(join),
+            event_driven,
         }
     }
 
@@ -317,6 +422,7 @@ impl TokioTask {
         Self {
             result,
             handle: None,
+            event_driven: false,
         }
     }
 }
@@ -335,6 +441,10 @@ impl AsyncTask for TokioTask {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+
+    fn is_event_driven(&self) -> bool {
+        self.event_driven
     }
 }
 
@@ -358,6 +468,8 @@ pub struct AsyncAction<W> {
     name: String,
     start: StartFn<W>,
     task: Option<Box<dyn AsyncTask>>,
+    state: Option<StateHooks>,
+    pending_task_state: Option<Vec<u8>>,
 }
 
 impl<W> AsyncAction<W> {
@@ -370,6 +482,8 @@ impl<W> AsyncAction<W> {
             name: name.into(),
             start: Box::new(start),
             task: None,
+            state: None,
+            pending_task_state: None,
         }
     }
 
@@ -379,12 +493,84 @@ impl<W> AsyncAction<W> {
         self.name = name.into();
         self
     }
+
+    /// Registers callbacks that export and restore closure/surrounding state
+    /// for snapshots; see [`crate::Action::with_state`].
+    ///
+    /// If the active [`AsyncTask`] implements [`AsyncTask::save_state`], its
+    /// in-flight state is saved alongside the user state and restored when the
+    /// next tick recreates the task. A task that does not implement task
+    /// snapshots starts fresh after a restore.
+    #[must_use]
+    pub fn with_state<S, L>(mut self, save: S, load: L) -> Self
+    where
+        S: Fn() -> Vec<u8> + Send + 'static,
+        L: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.state = Some(StateHooks::new(save, load));
+        self
+    }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        if self.task.is_none() && self.pending_task_state.is_none() {
+            return self.state.as_ref().map(StateHooks::save);
+        }
+        let user = self.state.as_ref().map(StateHooks::save);
+        let task = self
+            .task
+            .as_ref()
+            .and_then(|task| task.save_state())
+            .or_else(|| self.pending_task_state.clone());
+        let payload = state::encode(&(ASYNC_STATE_VERSION, user, task));
+        let mut bytes = Vec::with_capacity(ASYNC_STATE_MAGIC.len() + payload.len());
+        bytes.extend_from_slice(ASYNC_STATE_MAGIC);
+        bytes.extend_from_slice(&payload);
+        Some(bytes)
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.starts_with(ASYNC_STATE_MAGIC) {
+            let Some((version, user, task)) = state::decode::<(u8, Option<Vec<u8>>, Option<Vec<u8>>)>(
+                &bytes[ASYNC_STATE_MAGIC.len()..],
+            ) else {
+                return false;
+            };
+            if version != ASYNC_STATE_VERSION {
+                return false;
+            }
+            if let Some(user) = user {
+                let Some(hooks) = &mut self.state else {
+                    return false;
+                };
+                if !hooks.load(&user) {
+                    return false;
+                }
+            }
+            if let Some(mut active) = self.task.take() {
+                active.cancel();
+            }
+            self.pending_task_state = task;
+            true
+        } else {
+            match &mut self.state {
+                Some(hooks) => hooks.load(bytes),
+                None => false,
+            }
+        }
+    }
 }
 
 impl<W> Node<W> for AsyncAction<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if self.task.is_none() {
-            self.task = Some((self.start)(ctx));
+            let mut task = (self.start)(ctx);
+            if let Some(pending) = self.pending_task_state.take()
+                && !task.load_state(&pending)
+            {
+                task.cancel();
+                return Status::Failure;
+            }
+            self.task = Some(task);
         }
 
         let status = match &mut self.task {
@@ -392,6 +578,14 @@ impl<W> Node<W> for AsyncAction<W> {
             None => Status::Failure,
         };
 
+        if status.is_running()
+            && self
+                .task
+                .as_ref()
+                .is_some_and(|task| task.is_event_driven())
+        {
+            ctx.wake_on_event();
+        }
         if status.is_terminal() {
             self.task = None;
         }
@@ -400,12 +594,14 @@ impl<W> Node<W> for AsyncAction<W> {
     }
 
     fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
         }
     }
 
     fn reset(&mut self) {
+        self.pending_task_state = None;
         if let Some(mut task) = self.task.take() {
             task.cancel();
         }
@@ -417,6 +613,933 @@ impl<W> Node<W> for AsyncAction<W> {
 
     fn kind(&self) -> Kind {
         Kind::AsyncAction
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+}
+
+const ASYNC_COMPOSITE_STATE_VERSION: u8 = 1;
+const ASYNC_PARALLEL_STATE_VERSION: u8 = 2;
+const ASYNC_RACE_STATE_VERSION: u8 = 1;
+const ASYNC_TIMEOUT_STATE_VERSION: u8 = 1;
+
+fn status_to_state_byte(status: Status) -> u8 {
+    match status {
+        Status::Success => 0,
+        Status::Failure => 1,
+        Status::Running => 2,
+    }
+}
+
+fn status_from_state_byte(value: u8) -> Option<Status> {
+    match value {
+        0 => Some(Status::Success),
+        1 => Some(Status::Failure),
+        2 => Some(Status::Running),
+        _ => None,
+    }
+}
+
+/// A reusable factory for one async task step used by async composites.
+///
+/// The starter is called once per activation to create an independent
+/// [`AsyncTask`], mirroring the start closure of [`AsyncAction`].
+pub struct AsyncTaskStarter<W> {
+    start: StartFn<W>,
+}
+
+impl<W> AsyncTaskStarter<W> {
+    /// Creates a starter from a task factory.
+    pub fn new<F>(start: F) -> Self
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Box<dyn AsyncTask> + Send + 'static,
+    {
+        Self {
+            start: Box::new(start),
+        }
+    }
+
+    fn start(&mut self, ctx: &mut Context<'_, W>) -> Box<dyn AsyncTask> {
+        (self.start)(ctx)
+    }
+}
+
+/// Async sequence: runs task starters in order until one fails.
+///
+/// Each step's task is started on demand; when it returns `Success` the next
+/// step starts in the same tick. A `Failure` stops the sequence and returns
+/// `Failure`; all steps succeeding returns `Success`. The next activation starts
+/// from the first step again. An empty sequence returns `Success`.
+pub struct AsyncSequence<W> {
+    name: String,
+    steps: Vec<AsyncTaskStarter<W>>,
+    current: usize,
+    task: Option<Box<dyn AsyncTask>>,
+    pending_task_state: Option<Vec<u8>>,
+}
+
+impl<W> AsyncSequence<W> {
+    /// Creates the composite from its task starters.
+    #[must_use]
+    pub fn new(steps: Vec<AsyncTaskStarter<W>>) -> Self {
+        Self {
+            name: String::from("AsyncSequence"),
+            steps,
+            current: 0,
+            task: None,
+            pending_task_state: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        let task_state = self
+            .task
+            .as_ref()
+            .and_then(|task| task.save_state())
+            .or_else(|| self.pending_task_state.clone());
+        Some(state::encode(&(
+            ASYNC_COMPOSITE_STATE_VERSION,
+            self.current,
+            task_state,
+        )))
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((version, current, task_state)) =
+            state::decode::<(u8, usize, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if version != ASYNC_COMPOSITE_STATE_VERSION {
+            return false;
+        }
+        if (!self.steps.is_empty() && current >= self.steps.len())
+            || (self.steps.is_empty() && current != 0)
+        {
+            return false;
+        }
+        if let Some(mut task) = self.task.take() {
+            task.cancel();
+        }
+        self.current = current;
+        self.pending_task_state = task_state;
+        true
+    }
+}
+
+impl<W> Node<W> for AsyncSequence<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.steps.is_empty() {
+            return Status::Success;
+        }
+        loop {
+            if self.task.is_none() {
+                if self.current >= self.steps.len() {
+                    self.current = 0;
+                    return Status::Failure;
+                }
+                let mut task = self.steps[self.current].start(ctx);
+                if let Some(pending) = self.pending_task_state.take()
+                    && !task.load_state(&pending)
+                {
+                    task.cancel();
+                    self.current = 0;
+                    return Status::Failure;
+                }
+                self.task = Some(task);
+            }
+
+            let status = match &mut self.task {
+                Some(task) => task.poll(),
+                None => return Status::Failure,
+            };
+            match status {
+                Status::Running => {
+                    if self
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.is_event_driven())
+                    {
+                        ctx.wake_on_event();
+                    }
+                    return Status::Running;
+                }
+                Status::Success => {
+                    self.task = None;
+                    self.current += 1;
+                    if self.current >= self.steps.len() {
+                        self.current = 0;
+                        return Status::Success;
+                    }
+                }
+                Status::Failure => {
+                    self.task = None;
+                    self.current = 0;
+                    self.pending_task_state = None;
+                    return Status::Failure;
+                }
+            }
+        }
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.current = 0;
+        self.pending_task_state = None;
+        if let Some(mut task) = self.task.take() {
+            task.cancel();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.abort_state();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::AsyncSequence
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+}
+
+impl<W> AsyncSequence<W> {
+    fn abort_state(&mut self) {
+        self.current = 0;
+        self.pending_task_state = None;
+        if let Some(mut task) = self.task.take() {
+            task.cancel();
+        }
+    }
+}
+
+/// Async fallback: tries task starters in order until one succeeds.
+///
+/// A failed step advances to the next starter in the same tick; a successful
+/// step returns `Success`; if every step fails the composite returns `Failure`.
+/// The next activation starts from the first step again. An empty fallback
+/// returns `Failure`.
+pub struct AsyncFallback<W> {
+    name: String,
+    steps: Vec<AsyncTaskStarter<W>>,
+    current: usize,
+    task: Option<Box<dyn AsyncTask>>,
+    pending_task_state: Option<Vec<u8>>,
+}
+
+impl<W> AsyncFallback<W> {
+    /// Creates the composite from its task starters.
+    #[must_use]
+    pub fn new(steps: Vec<AsyncTaskStarter<W>>) -> Self {
+        Self {
+            name: String::from("AsyncFallback"),
+            steps,
+            current: 0,
+            task: None,
+            pending_task_state: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        let task_state = self
+            .task
+            .as_ref()
+            .and_then(|task| task.save_state())
+            .or_else(|| self.pending_task_state.clone());
+        Some(state::encode(&(
+            ASYNC_COMPOSITE_STATE_VERSION,
+            self.current,
+            task_state,
+        )))
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((version, current, task_state)) =
+            state::decode::<(u8, usize, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if version != ASYNC_COMPOSITE_STATE_VERSION {
+            return false;
+        }
+        if (!self.steps.is_empty() && current >= self.steps.len())
+            || (self.steps.is_empty() && current != 0)
+        {
+            return false;
+        }
+        self.clear_runtime();
+        self.current = current;
+        self.pending_task_state = task_state;
+        true
+    }
+
+    fn clear_runtime(&mut self) {
+        self.current = 0;
+        self.pending_task_state = None;
+        if let Some(mut task) = self.task.take() {
+            task.cancel();
+        }
+    }
+}
+
+impl<W> Node<W> for AsyncFallback<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.steps.is_empty() {
+            return Status::Failure;
+        }
+        loop {
+            if self.task.is_none() {
+                if self.current >= self.steps.len() {
+                    self.current = 0;
+                    return Status::Failure;
+                }
+                let mut task = self.steps[self.current].start(ctx);
+                if let Some(pending) = self.pending_task_state.take()
+                    && !task.load_state(&pending)
+                {
+                    task.cancel();
+                    self.current = 0;
+                    return Status::Failure;
+                }
+                self.task = Some(task);
+            }
+
+            let status = match &mut self.task {
+                Some(task) => task.poll(),
+                None => return Status::Failure,
+            };
+            match status {
+                Status::Running => {
+                    if self
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.is_event_driven())
+                    {
+                        ctx.wake_on_event();
+                    }
+                    return Status::Running;
+                }
+                Status::Success => {
+                    self.task = None;
+                    self.current = 0;
+                    self.pending_task_state = None;
+                    return Status::Success;
+                }
+                Status::Failure => {
+                    self.task = None;
+                    self.current += 1;
+                    if self.current >= self.steps.len() {
+                        self.current = 0;
+                        return Status::Failure;
+                    }
+                }
+            }
+        }
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.clear_runtime();
+    }
+
+    fn reset(&mut self) {
+        self.clear_runtime();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::AsyncFallback
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+}
+
+/// Async parallel: starts all task starters and resolves by thresholds.
+///
+/// By default every task must succeed and any failure fails the composite.
+/// [`AsyncParallel::try_new`] accepts custom success/failure thresholds that
+/// accumulate terminal task results across ticks; reaching either threshold
+/// cancels remaining running tasks and restarts on the next activation. An empty
+/// parallel returns `Success`.
+pub struct AsyncParallel<W> {
+    name: String,
+    steps: Vec<AsyncTaskStarter<W>>,
+    success: Threshold,
+    failure: Threshold,
+    tasks: Vec<Option<Box<dyn AsyncTask>>>,
+    outcomes: Vec<Option<Status>>,
+    pending: Vec<Option<Vec<u8>>>,
+}
+
+impl<W> AsyncParallel<W> {
+    /// Creates the composite from its task starters with default thresholds
+    /// (`success = All`, `failure = Any`).
+    #[must_use]
+    pub fn new(steps: Vec<AsyncTaskStarter<W>>) -> Self {
+        Self::new_with_thresholds(steps, Threshold::All, Threshold::Any)
+    }
+
+    /// Creates the composite and validates that any `AtLeast(n)` threshold does
+    /// not exceed the task count.
+    pub fn try_new(
+        steps: Vec<AsyncTaskStarter<W>>,
+        success: Threshold,
+        failure: Threshold,
+    ) -> Result<Self, BuildError> {
+        validate_parallel_thresholds(success, failure, steps.len())?;
+        Ok(Self::new_with_thresholds(steps, success, failure))
+    }
+
+    fn new_with_thresholds(
+        steps: Vec<AsyncTaskStarter<W>>,
+        success: Threshold,
+        failure: Threshold,
+    ) -> Self {
+        let len = steps.len();
+        Self {
+            name: String::from("AsyncParallel"),
+            steps,
+            success,
+            failure,
+            tasks: (0..len).map(|_| None).collect(),
+            outcomes: (0..len).map(|_| None).collect(),
+            pending: (0..len).map(|_| None).collect(),
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn clear_runtime(&mut self) {
+        for task in &mut self.tasks {
+            if let Some(mut task) = task.take() {
+                task.cancel();
+            }
+        }
+        self.outcomes.fill(None);
+        self.pending.fill(None);
+    }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        let entries: Vec<(Option<u8>, Option<Vec<u8>>)> = (0..self.steps.len())
+            .map(|index| {
+                if let Some(status) = self.outcomes[index] {
+                    return (Some(status_to_state_byte(status)), None);
+                }
+                let task_state = self.tasks[index]
+                    .as_ref()
+                    .and_then(|task| task.save_state())
+                    .or_else(|| self.pending[index].clone());
+                (None, task_state)
+            })
+            .collect();
+        Some(state::encode(&(ASYNC_PARALLEL_STATE_VERSION, entries)))
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((version, entries)) =
+            state::decode::<(u8, Vec<(Option<u8>, Option<Vec<u8>>)>)>(bytes)
+        else {
+            return false;
+        };
+        if version != ASYNC_PARALLEL_STATE_VERSION || entries.len() != self.steps.len() {
+            return false;
+        }
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for (outcome, task_state) in &entries {
+            if outcome.is_some() && task_state.is_some() {
+                return false;
+            }
+            let status = match outcome {
+                Some(value) => match status_from_state_byte(*value) {
+                    Some(status) if status.is_terminal() => Some(status),
+                    _ => return false,
+                },
+                None => None,
+            };
+            outcomes.push(status);
+        }
+        self.clear_runtime();
+        for (index, (outcome, task_state)) in entries.into_iter().enumerate() {
+            self.outcomes[index] = outcomes[index];
+            if outcome.is_none() {
+                self.pending[index] = task_state;
+            }
+        }
+        true
+    }
+}
+
+impl<W> Node<W> for AsyncParallel<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.steps.is_empty() {
+            return Status::Success;
+        }
+        for index in 0..self.steps.len() {
+            if self.outcomes[index].is_some() {
+                continue;
+            }
+            if self.tasks[index].is_none() {
+                let mut task = self.steps[index].start(ctx);
+                if let Some(pending) = self.pending[index].take()
+                    && !task.load_state(&pending)
+                {
+                    task.cancel();
+                    self.clear_runtime();
+                    return Status::Failure;
+                }
+                self.tasks[index] = Some(task);
+            }
+            let status = match &mut self.tasks[index] {
+                Some(task) => task.poll(),
+                None => Status::Failure,
+            };
+            if status.is_terminal() {
+                self.tasks[index] = None;
+                self.outcomes[index] = Some(status);
+            }
+        }
+        let total = self.steps.len();
+        let successes = self
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Some(Status::Success)))
+            .count();
+        let failures = self
+            .outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Some(Status::Failure)))
+            .count();
+        if self.failure.is_satisfied(failures, total) {
+            self.clear_runtime();
+            return Status::Failure;
+        }
+        if self.success.is_satisfied(successes, total) {
+            self.clear_runtime();
+            return Status::Success;
+        }
+        if self.outcomes.iter().all(Option::is_some) {
+            self.clear_runtime();
+            return Status::Failure;
+        }
+        if self
+            .tasks
+            .iter()
+            .flatten()
+            .all(|task| task.is_event_driven())
+        {
+            ctx.wake_on_event();
+        }
+        Status::Running
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.clear_runtime();
+    }
+
+    fn reset(&mut self) {
+        self.clear_runtime();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::AsyncParallel
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+}
+
+/// Async race: starts all task starters and returns the first terminal result.
+///
+/// Tasks are polled in starter order each tick; the first terminal task wins
+/// and the remaining running tasks are cancelled. An empty race returns
+/// `Failure`. The next activation starts all tasks again.
+pub struct AsyncRace<W> {
+    name: String,
+    steps: Vec<AsyncTaskStarter<W>>,
+    tasks: Vec<Option<Box<dyn AsyncTask>>>,
+    pending: Vec<Option<Vec<u8>>>,
+}
+
+impl<W> AsyncRace<W> {
+    /// Creates the composite from its task starters.
+    #[must_use]
+    pub fn new(steps: Vec<AsyncTaskStarter<W>>) -> Self {
+        let len = steps.len();
+        Self {
+            name: String::from("AsyncRace"),
+            steps,
+            tasks: (0..len).map(|_| None).collect(),
+            pending: (0..len).map(|_| None).collect(),
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn clear_runtime(&mut self) {
+        for task in &mut self.tasks {
+            if let Some(mut task) = task.take() {
+                task.cancel();
+            }
+        }
+        self.pending.fill(None);
+    }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        let states: Vec<Option<Vec<u8>>> = (0..self.steps.len())
+            .map(|index| {
+                self.tasks[index]
+                    .as_ref()
+                    .and_then(|task| task.save_state())
+                    .or_else(|| self.pending[index].clone())
+            })
+            .collect();
+        Some(state::encode(&(ASYNC_RACE_STATE_VERSION, states)))
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((version, states)) = state::decode::<(u8, Vec<Option<Vec<u8>>>)>(bytes) else {
+            return false;
+        };
+        if version != ASYNC_RACE_STATE_VERSION || states.len() != self.steps.len() {
+            return false;
+        }
+        self.clear_runtime();
+        for (index, task_state) in states.into_iter().enumerate() {
+            self.pending[index] = task_state;
+        }
+        true
+    }
+}
+
+impl<W> Node<W> for AsyncRace<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.steps.is_empty() {
+            return Status::Failure;
+        }
+        for index in 0..self.steps.len() {
+            if self.tasks[index].is_none() {
+                let mut task = self.steps[index].start(ctx);
+                if let Some(pending) = self.pending[index].take()
+                    && !task.load_state(&pending)
+                {
+                    task.cancel();
+                    self.clear_runtime();
+                    return Status::Failure;
+                }
+                self.tasks[index] = Some(task);
+            }
+            let status = match &mut self.tasks[index] {
+                Some(task) => task.poll(),
+                None => Status::Failure,
+            };
+            if status.is_terminal() {
+                self.tasks[index] = None;
+                self.clear_runtime();
+                return status;
+            }
+        }
+        if self
+            .tasks
+            .iter()
+            .flatten()
+            .all(|task| task.is_event_driven())
+        {
+            ctx.wake_on_event();
+        }
+        Status::Running
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.clear_runtime();
+    }
+
+    fn reset(&mut self) {
+        self.clear_runtime();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::AsyncRace
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+}
+
+/// Runs one async task starter with a virtual-time timeout.
+///
+/// The first tick starts the timer and task. If the task reaches a terminal
+/// status before the timeout, its status is returned. Once
+/// `now - start >= duration` the task is cancelled and `Failure` is returned;
+/// with `duration == 0` the first tick fails without starting the task.
+/// Event-driven tasks register both an event wake hint and the timeout deadline.
+pub struct AsyncTimeout<W> {
+    name: String,
+    step: AsyncTaskStarter<W>,
+    duration: Duration,
+    started: Option<Duration>,
+    task: Option<Box<dyn AsyncTask>>,
+    pending_task_state: Option<Vec<u8>>,
+}
+
+impl<W> AsyncTimeout<W> {
+    /// Creates the composite for a duration and task starter.
+    #[must_use]
+    pub fn new(duration: Duration, step: AsyncTaskStarter<W>) -> Self {
+        Self {
+            name: String::from("AsyncTimeout"),
+            step,
+            duration,
+            started: None,
+            task: None,
+            pending_task_state: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The configured timeout duration.
+    #[must_use]
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    fn clear_runtime(&mut self) {
+        self.started = None;
+        self.pending_task_state = None;
+        if let Some(mut task) = self.task.take() {
+            task.cancel();
+        }
+    }
+
+    fn encode_state(&self) -> Option<Vec<u8>> {
+        let task_state = self
+            .task
+            .as_ref()
+            .and_then(|task| task.save_state())
+            .or_else(|| self.pending_task_state.clone());
+        Some(state::encode(&(
+            ASYNC_TIMEOUT_STATE_VERSION,
+            self.started,
+            task_state,
+        )))
+    }
+
+    fn decode_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((version, started, task_state)) =
+            state::decode::<(u8, Option<Duration>, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if version != ASYNC_TIMEOUT_STATE_VERSION {
+            return false;
+        }
+        if started.is_none() && task_state.is_some() {
+            return false;
+        }
+        self.clear_runtime();
+        self.started = started;
+        self.pending_task_state = task_state;
+        true
+    }
+}
+
+impl<W> Node<W> for AsyncTimeout<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let now = ctx.time().now;
+        let start = *self.started.get_or_insert(now);
+        if now.saturating_sub(start) >= self.duration {
+            self.clear_runtime();
+            return Status::Failure;
+        }
+        let deadline = start.saturating_add(self.duration);
+        if self.task.is_none() {
+            let mut task = self.step.start(ctx);
+            if let Some(pending) = self.pending_task_state.take()
+                && !task.load_state(&pending)
+            {
+                task.cancel();
+                self.clear_runtime();
+                return Status::Failure;
+            }
+            self.task = Some(task);
+        }
+        let status = match &mut self.task {
+            Some(task) => task.poll(),
+            None => Status::Failure,
+        };
+        match status {
+            Status::Running => {
+                if self
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.is_event_driven())
+                {
+                    ctx.wake_on_event();
+                    ctx.wake_at(deadline);
+                }
+                Status::Running
+            }
+            terminal => {
+                self.task = None;
+                self.started = None;
+                self.pending_task_state = None;
+                terminal
+            }
+        }
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.clear_runtime();
+    }
+
+    fn reset(&mut self) {
+        self.clear_runtime();
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if self.started.is_some_and(|started| started > now.now) {
+            self.started = Some(now.now);
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::AsyncTimeout
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("duration_ms"),
+            alloc::format!("{}", self.duration.as_millis())
+        )]
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_own_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        self.encode_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        self.decode_state(state)
     }
 }
 

@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-playact = "0.3"
+playact = "0.4"
 ```
 
 构建一棵树、tick 一次并打印结果：
@@ -60,11 +60,17 @@ Success
 
 ```toml
 [dependencies]
-playact = { version = "0.3", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 ```
 
 使用 `no_std + alloc` 核心时关闭默认 feature。最低 Rust 版本：**1.95**
 （edition 2024）。完整矩阵见 [Feature 矩阵](#feature-矩阵)。
+
+更多文档：[入门指南](crates/playact/docs/guide.zh-CN.md) ·
+[API 指南](crates/playact/docs/api.zh-CN.md) ·
+[配置参考](crates/playact/docs/config.zh-CN.md) ·
+[迁移指南](crates/playact/docs/migration.zh-CN.md)（破坏性变更与共享黑板改造）·
+[工程说明](crates/playact/docs/engineering.zh-CN.md)。
 
 ## 核心特性
 
@@ -86,24 +92,26 @@ playact = { version = "0.3", features = ["config", "hot-reload", "macros"] }
 | 领域 | 内容 |
 |---|---|
 | 核心 | `Status`、`Node`、`NodeId`、`Context`、类型安全 `Blackboard`、`Time`、`Kind` |
-| 组合节点 | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`UtilitySelector`、`Parallel`、`MemParallel`、`Race`、`IfThenElse`、`Switch` |
-| 装饰节点 | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`、`Timeout`、`Limiter`、`Throttle`、`Guard` |
-| 叶子节点 | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`SetValue`、`TryAction`、`AsyncAction` |
-| 组合复用 | typestate 构建器、`SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree`、嵌套 `BehaviorTree`、服务 |
-| 可观测性 | `Tracer`、`MultiTracer`、`StatsTracer`、Prometheus 文本导出、带状态树、错误事件、`last_status`、ASCII/DOT/Mermaid `describe`、结构化 `TreeDiff`、HTML inspector |
-| 持久化 | 带版本的结构快照与按 `NodeId` 的快照，以及可选 typed 黑板序列化 |
-| 共享状态 | 跨树/线程 `SharedBlackboard` |
-| 配置 | `TreeSpec` + `NodeRegistry`、JSON/TOML/YAML/RON、typed 参数、include、应用提供与声明式版本迁移、注册表感知 JSON Schema（含描述、参数与 key 值）、Markdown 节点目录、校验、热重载、远程加载 |
-| 异步 | 运行时无关 `AsyncTask`、`ThreadTask`、可选 `TokioTask` |
+| 组合节点 | `Sequence`、`ReactiveSequence`、`Selector`、`ReactiveSelector`、`RandomSelector`、`WeightedRandomSelector`、`RandomSequence`、`WeightedRandomSequence`、`UtilitySelector`（曲线/权重）、`Parallel`、`MemParallel`、`Race`、`After`、`SimpleParallel`、`IfThenElse`、`Switch`、`Compare`、`CompareKeys` |
+| 装饰节点 | `Inverter`、`AlwaysSucceed`、`AlwaysFail`、`Repeat`、`Retry`、`RetryBackoff`、`UntilSuccess`、`UntilFailure`、`While`、`Probability`、`Cooldown`（`Success`/`Failure`/`Any` 触发）、`EntryAction`、`ExitAction`、`StatusMap`、`Timeout`、`Limiter`、`Throttle`、`Guard`、`OnChange`、`OnConditionChange`、`OnEvent`、`OnBroadcastEvent`、`OnAnyBroadcastEvent`、`Delay`、`RunOnce` |
+| 叶子节点 | `Action`、`Condition`、`Wait`、`WaitUntil`、`WaitForEvent`、`WaitForAnyEvent`、`WaitForBroadcastEvent`、`WaitForAnyBroadcastEvent`、`WaitForKeyChange`、`EmitEvent`、`EmitCommand`、`EmitCommandWith`、`PublishBroadcastEvent`、`SetValue`、`ExprSetValue`、`ExprScript`、`TryAction`、`AsyncAction`、`Log`、`Succeed`、`Fail`、`AlwaysRunning`、`Noop` |
+| 组合复用 | typestate 构建器、`SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、带端口重映射的 `ScopedSubtree`、嵌套 `BehaviorTree`、可调度服务 |
+| 事件与状态 | 黑板变更监听（支持按 key/谓词过滤）与版本、广播事件通道、类型化事件/命令叶子、`OnChange`/`OnConditionChange`/`OnAnyBroadcastEvent`、可写入与脚本化的内联表达式引擎、检查点、快照差异、场景回放 |
+| 可观测性 | `Tracer`、`MultiTracer`、`StatsTracer`（路径与 `NodeId`）、`SampledTracer`、`AsyncStatsTracer`、Prometheus 文本导出、带状态树、错误事件、`last_status`、ASCII/DOT/Mermaid `describe`、结构化 `TreeDiff`、HTML inspector |
+| 持久化 | 带版本的结构快照与按 `NodeId` 的快照、闭包/任务状态钩子、原子检查点、可选 typed 黑板序列化 |
+| 运行时控制 | `WakeHint`/`WakeSignal`/`WakeDriver` 事件驱动 tick、确定性 reseed、`TickSchedule`/`TickScheduler` LOD 调度、`ParallelRunner` 并行独立树 |
+| 共享状态 | 跨树/线程 `SharedBlackboard`；独立树使用 `ParallelRunner` |
+| 配置 | `TreeSpec` + `NodeRegistry`、JSON/TOML/YAML/RON、typed 参数、include、key 别名、声明式比较/表达式（含数值内置函数）、异步任务注册、子树端口、应用提供与声明式版本迁移、注册表感知 JSON Schema（含描述、参数与 key 值）、Markdown 节点目录、校验、热重载、远程加载 |
+| 异步 | 运行时无关 `AsyncTask`、`AsyncSequence`/`AsyncFallback`/`AsyncParallel`（阈值）/`AsyncRace`/`AsyncTimeout`、`ThreadTask`、可选 `TokioTask`、运行中任务状态快照、事件驱动完成唤醒 |
 | 可移植性 | `no_std + alloc` 核心；可选集成按 feature 门控 |
-| 开发体验 | `bt!` DSL、`BtNode` derive、可运行的入门与战斗示例、CLI 工具、基准与确定性压力测试 |
+| 开发体验 | 覆盖全部内置节点并带拼写建议的 `bt!` DSL、带编译期检查的 `BtNode`/`BlackboardState` derive、可运行示例、CLI `run`/`replay` 工具、基准、确定性性能门禁与压力测试 |
 
 ## 工作区结构
 
 | 路径 | 用途 |
 |---|---|
 | [`crates/playact`](crates/playact) | 引擎库：节点、构建器、黑板、配置、重载、异步适配器、快照。见 [crate 指南](crates/playact/README.zh-CN.md) |
-| [`crates/playact-cli`](crates/playact-cli) | 配置 CLI：lint、fmt、convert、bundle、graph、diff、migrate。见 [CLI 文档](crates/playact-cli/README.zh-CN.md) |
+| [`crates/playact-cli`](crates/playact-cli) | 配置 CLI：lint、fmt、convert、bundle、graph、diff、migrate、run、replay。见 [CLI 文档](crates/playact-cli/README.zh-CN.md) |
 | [`crates/playact-macros`](crates/playact-macros) | `bt!` proc-macro DSL 与 `BtNode` derive。见 [macros 文档](crates/playact-macros/README.zh-CN.md) |
 | [`crates/playact/examples`](crates/playact/examples) | 可运行的入门、战斗、配置、重载、inspector 与存档示例 |
 | [`crates/playact/tests`](crates/playact/tests) | 公共 API、解析边界与确定性压力测试 |

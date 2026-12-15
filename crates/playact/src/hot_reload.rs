@@ -60,6 +60,15 @@ pub const DEFAULT_MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 /// watched files changed.
 const MAX_PENDING_EVENTS: usize = 1024;
 
+/// Attempts to read and parse a changed configuration before reporting a parse
+/// error. A writer that truncates and rewrites the file can expose a transient
+/// partial snapshot; retrying briefly avoids failing on that window while still
+/// returning persistent parse errors.
+const RELOAD_PARSE_ATTEMPTS: usize = 10;
+
+/// Delay between transient parse-failure retries.
+const RELOAD_PARSE_RETRY_DELAY: Duration = Duration::from_millis(5);
+
 /// Hot reload error.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -606,6 +615,21 @@ impl<W: 'static> TreeWatcher<W> {
         Ok(true)
     }
 
+    fn read_spec_with_retry(&self) -> Result<TreeSpec, HotReloadError> {
+        let mut remaining = RELOAD_PARSE_ATTEMPTS;
+        loop {
+            let text = read_config_text(&self.path, self.max_config_bytes)?;
+            match self.parser.as_ref()(&text) {
+                Ok(spec) => return Ok(spec),
+                Err(_) if remaining > 1 => {
+                    remaining -= 1;
+                    std::thread::sleep(RELOAD_PARSE_RETRY_DELAY);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     fn reload_with_world(&mut self, world: Option<(&mut W, Time)>) -> Result<(), HotReloadError> {
         let result = self.reload_inner(world);
         // Only a successful build describes the current include graph. Keeping
@@ -623,8 +647,7 @@ impl<W: 'static> TreeWatcher<W> {
     }
 
     fn reload_inner(&mut self, world: Option<(&mut W, Time)>) -> Result<(), HotReloadError> {
-        let text = read_config_text(&self.path, self.max_config_bytes)?;
-        let spec = self.parser.as_ref()(&text)?;
+        let spec = self.read_spec_with_retry()?;
         let mut new_tree = match self.resolver.as_deref() {
             Some(resolver) => {
                 resolver.reset_watched_paths();
@@ -758,6 +781,49 @@ mod tests {
     fn watcher_is_send_when_the_world_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<TreeWatcher<()>>();
+    }
+
+    static TRANSIENT_PARSER_CALLS: AtomicU32 = AtomicU32::new(0);
+    static TRANSIENT_PARSER_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+    fn transient_parser(text: &str) -> Result<TreeSpec, ConfigError> {
+        let call = TRANSIENT_PARSER_CALLS.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            // Simulate the writer completing the file after the watcher read a
+            // partial snapshot of it.
+            fs::write(
+                TRANSIENT_PARSER_PATH.get().expect("parser path"),
+                r#"{"version":1,"root":{"type":"action","name":"new"}}"#,
+            )
+            .expect("finish write");
+            return Err(ConfigError::new("EOF while parsing a value"));
+        }
+        TreeSpec::from_json_str(text)
+    }
+
+    #[test]
+    fn reload_retries_a_transient_parse_failure() {
+        let path = temp_path();
+        let _ = TRANSIENT_PARSER_PATH.set(path.clone());
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"old"}}"#,
+        )
+        .expect("write initial");
+        let mut watcher =
+            TreeWatcher::<()>::with_parser(path.clone(), registry(), transient_parser)
+                .expect("watcher");
+        let mut world = ();
+        fs::write(&path, r#"{"version":1,"#).expect("write partial");
+        watcher
+            .reload_now()
+            .expect("a transient parse failure should be retried");
+        assert_eq!(
+            watcher.tree_mut().tick(&mut world, Time::ZERO),
+            Status::Success
+        );
+        assert_eq!(drain(&mut watcher), vec!["new"]);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

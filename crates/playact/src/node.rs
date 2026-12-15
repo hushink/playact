@@ -32,6 +32,10 @@ pub enum Kind {
     RandomSelector,
     /// Weighted random selector with a deterministic seed.
     WeightedRandomSelector,
+    /// Random sequence with a deterministic seed.
+    RandomSequence,
+    /// Weighted random sequence with a deterministic seed.
+    WeightedRandomSequence,
     /// Utility selector that picks a child by dynamic score.
     UtilitySelector,
     /// Executes the child only when the condition holds.
@@ -46,6 +50,8 @@ pub enum Kind {
     MemParallel,
     /// Parallel node where the first terminal state wins.
     Race,
+    /// Parallel node whose children must succeed in child order.
+    After,
     /// Inverts the result.
     Inverter,
     /// Always succeeds.
@@ -78,16 +84,84 @@ pub enum Kind {
     WaitUntil,
     /// Waits for a typed event.
     WaitForEvent,
+    /// Waits for the next event from any of several typed event queues.
+    WaitForAnyEvent,
+    /// Waits for the next event on a broadcast event channel.
+    WaitForBroadcastEvent,
+    /// Waits for the next event on any of several broadcast event channels.
+    WaitForAnyBroadcastEvent,
+    /// Waits until a watched blackboard key changes.
+    WaitForKeyChange,
+    /// Aborts the child when a watched blackboard key changes.
+    OnChange,
+    /// Aborts the child when a watched predicate value changes.
+    OnConditionChange,
+    /// Aborts the child when an event queue receives an event.
+    OnEvent,
+    /// Aborts the child when a broadcast event channel receives an event.
+    OnBroadcastEvent,
+    /// Aborts the child when any of several broadcast event channels receives an event.
+    OnAnyBroadcastEvent,
+    /// Delays the first tick of the child.
+    Delay,
+    /// Retries failures with exponential virtual-time backoff.
+    RetryBackoff,
+    /// Runs the child once and caches its terminal status.
+    RunOnce,
+    /// Runs an action before the first tick of the child in each activation.
+    EntryAction,
+    /// Runs an action when the wrapped child terminates or is aborted.
+    ExitAction,
+    /// Remaps each child status to a configured status.
+    StatusMap,
+    /// Default-parallel point of entry.
+    SimpleParallel,
     /// Closure action.
     Action,
     /// Fallible closure action.
     TryAction,
     /// Async/remote action.
     AsyncAction,
+    /// Runs async task starters in sequence.
+    AsyncSequence,
+    /// Runs async task starters until one succeeds.
+    AsyncFallback,
+    /// Runs async task starters concurrently with configurable thresholds.
+    AsyncParallel,
+    /// Runs async task starters concurrently and returns the first terminal result.
+    AsyncRace,
+    /// Runs one async task starter with a virtual-time timeout.
+    AsyncTimeout,
+    /// Typed blackboard value comparison.
+    Compare,
+    /// Comparison between two typed blackboard keys.
+    CompareKeys,
     /// Closure condition.
     Condition,
     /// Writes a fixed value to the blackboard.
     SetValue,
+    /// Writes an expression result to a typed blackboard key.
+    ExprSetValue,
+    /// Executes a sequence of expression assignments.
+    ExprScript,
+    /// Appends a command to a typed command buffer.
+    EmitCommand,
+    /// Generates and appends a command from a closure.
+    EmitCommandWith,
+    /// Appends a value to a queue event key.
+    EmitEvent,
+    /// Publishes a value to a broadcast event key.
+    PublishBroadcastEvent,
+    /// Logs a message leaf.
+    Log,
+    /// Constant success leaf.
+    Succeed,
+    /// Constant failure leaf.
+    Fail,
+    /// Leaf that stays running forever.
+    AlwaysRunning,
+    /// No-op success leaf.
+    Noop,
     /// Subtree slot switched dynamically by a blackboard key.
     SubtreeSlot,
     /// Subtree boundary with required/provided blackboard keys.
@@ -111,6 +185,8 @@ impl Kind {
             Self::ReactiveSelector => "reactive_selector",
             Self::RandomSelector => "random_selector",
             Self::WeightedRandomSelector => "weighted_random_selector",
+            Self::RandomSequence => "random_sequence",
+            Self::WeightedRandomSequence => "weighted_random_sequence",
             Self::UtilitySelector => "utility_selector",
             Self::Guard => "guard",
             Self::IfThenElse => "if_then_else",
@@ -118,6 +194,7 @@ impl Kind {
             Self::Parallel => "parallel",
             Self::MemParallel => "mem_parallel",
             Self::Race => "race",
+            Self::After => "after",
             Self::Inverter => "inverter",
             Self::AlwaysSucceed => "always_succeed",
             Self::AlwaysFail => "always_fail",
@@ -134,11 +211,45 @@ impl Kind {
             Self::Wait => "wait",
             Self::WaitUntil => "wait_until",
             Self::WaitForEvent => "wait_for_event",
+            Self::WaitForAnyEvent => "wait_for_any_event",
+            Self::WaitForBroadcastEvent => "wait_for_broadcast_event",
+            Self::WaitForAnyBroadcastEvent => "wait_for_any_broadcast_event",
+            Self::WaitForKeyChange => "wait_for_key_change",
+            Self::OnChange => "on_change",
+            Self::OnConditionChange => "on_condition_change",
+            Self::OnEvent => "on_event",
+            Self::OnBroadcastEvent => "on_broadcast_event",
+            Self::OnAnyBroadcastEvent => "on_any_broadcast_event",
+            Self::Delay => "delay",
+            Self::RetryBackoff => "retry_backoff",
+            Self::RunOnce => "run_once",
+            Self::EntryAction => "entry_action",
+            Self::ExitAction => "exit_action",
+            Self::StatusMap => "status_map",
+            Self::SimpleParallel => "simple_parallel",
             Self::Action => "action",
             Self::TryAction => "try_action",
             Self::AsyncAction => "async_action",
+            Self::AsyncSequence => "async_sequence",
+            Self::AsyncFallback => "async_fallback",
+            Self::AsyncParallel => "async_parallel",
+            Self::AsyncRace => "async_race",
+            Self::AsyncTimeout => "async_timeout",
+            Self::Compare => "compare",
+            Self::CompareKeys => "compare_keys",
             Self::Condition => "condition",
             Self::SetValue => "set_value",
+            Self::ExprSetValue => "expr_set_value",
+            Self::ExprScript => "expr_script",
+            Self::EmitCommand => "emit_command",
+            Self::EmitCommandWith => "emit_command_with",
+            Self::EmitEvent => "emit_event",
+            Self::PublishBroadcastEvent => "publish_broadcast_event",
+            Self::Log => "log",
+            Self::Succeed => "succeed",
+            Self::Fail => "fail",
+            Self::AlwaysRunning => "always_running",
+            Self::Noop => "noop",
             Self::SubtreeSlot => "subtree_slot",
             Self::Contract => "contract",
             Self::ScopedSubtree => "scoped_subtree",
@@ -161,6 +272,8 @@ impl Kind {
             "reactive_selector" => Self::ReactiveSelector,
             "random_selector" => Self::RandomSelector,
             "weighted_random_selector" => Self::WeightedRandomSelector,
+            "random_sequence" => Self::RandomSequence,
+            "weighted_random_sequence" => Self::WeightedRandomSequence,
             "utility_selector" => Self::UtilitySelector,
             "guard" => Self::Guard,
             "if_then_else" => Self::IfThenElse,
@@ -168,6 +281,7 @@ impl Kind {
             "parallel" => Self::Parallel,
             "mem_parallel" => Self::MemParallel,
             "race" => Self::Race,
+            "after" => Self::After,
             "inverter" => Self::Inverter,
             "always_succeed" => Self::AlwaysSucceed,
             "always_fail" => Self::AlwaysFail,
@@ -184,11 +298,45 @@ impl Kind {
             "wait" => Self::Wait,
             "wait_until" => Self::WaitUntil,
             "wait_for_event" => Self::WaitForEvent,
+            "wait_for_any_event" => Self::WaitForAnyEvent,
+            "wait_for_broadcast_event" => Self::WaitForBroadcastEvent,
+            "wait_for_any_broadcast_event" => Self::WaitForAnyBroadcastEvent,
+            "wait_for_key_change" => Self::WaitForKeyChange,
+            "on_change" => Self::OnChange,
+            "on_condition_change" => Self::OnConditionChange,
+            "on_event" => Self::OnEvent,
+            "on_broadcast_event" => Self::OnBroadcastEvent,
+            "on_any_broadcast_event" => Self::OnAnyBroadcastEvent,
+            "delay" => Self::Delay,
+            "retry_backoff" => Self::RetryBackoff,
+            "run_once" => Self::RunOnce,
+            "entry_action" => Self::EntryAction,
+            "exit_action" => Self::ExitAction,
+            "status_map" => Self::StatusMap,
+            "simple_parallel" => Self::SimpleParallel,
             "action" => Self::Action,
             "try_action" => Self::TryAction,
             "async_action" => Self::AsyncAction,
+            "async_sequence" => Self::AsyncSequence,
+            "async_fallback" => Self::AsyncFallback,
+            "async_parallel" => Self::AsyncParallel,
+            "async_race" => Self::AsyncRace,
+            "async_timeout" => Self::AsyncTimeout,
+            "compare" => Self::Compare,
+            "compare_keys" => Self::CompareKeys,
             "condition" => Self::Condition,
             "set_value" => Self::SetValue,
+            "expr_set_value" => Self::ExprSetValue,
+            "expr_script" => Self::ExprScript,
+            "emit_command" => Self::EmitCommand,
+            "emit_command_with" => Self::EmitCommandWith,
+            "emit_event" => Self::EmitEvent,
+            "publish_broadcast_event" => Self::PublishBroadcastEvent,
+            "log" => Self::Log,
+            "succeed" => Self::Succeed,
+            "fail" => Self::Fail,
+            "always_running" => Self::AlwaysRunning,
+            "noop" => Self::Noop,
             "subtree_slot" => Self::SubtreeSlot,
             "contract" => Self::Contract,
             "scoped_subtree" => Self::ScopedSubtree,
@@ -347,6 +495,10 @@ impl<W> Node<W> for IdentifiedNode<W> {
         self.inner.reset();
     }
 
+    fn reseed(&mut self, seed: u64) {
+        self.inner.reseed(seed);
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -365,6 +517,10 @@ impl<W> Node<W> for IdentifiedNode<W> {
 
     fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
         self.inner.children_mut()
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        self.inner.details()
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
@@ -430,6 +586,26 @@ pub trait Node<W>: Send {
     /// abort.
     fn reset(&mut self) {}
 
+    /// Installs a deterministic base seed for this node and its children.
+    ///
+    /// Random built-in nodes override [`Node::reseed_self`]; the default
+    /// implementation calls `reseed_self` and then forwards a derived seed
+    /// ([`crate::random::derive_seed`]) to each child, so one call on the root
+    /// reseeds the whole tree with distinct per-node seeds.
+    fn reseed(&mut self, seed: u64) {
+        self.reseed_self(seed);
+        for (index, child) in self.children_mut().iter_mut().enumerate() {
+            child.reseed(crate::random::derive_seed(seed, index as u64));
+        }
+    }
+
+    /// Installs a deterministic seed on this node only.
+    ///
+    /// Random nodes override this to reset their RNG state from `seed`;
+    /// wrapper nodes that hide their inner node from `children_mut` should
+    /// override [`Node::reseed`] to forward into it.
+    fn reseed_self(&mut self, _seed: u64) {}
+
     /// Display name for debugging.
     fn name(&self) -> &str {
         "node"
@@ -459,6 +635,15 @@ pub trait Node<W>: Send {
     /// [`NodeIdSnapshot`]: crate::NodeIdSnapshot
     fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
         &mut []
+    }
+
+    /// Key/value parameters for debugging and inspection.
+    ///
+    /// Built-in nodes report their timing, limits, keys, and thresholds so
+    /// `describe()` and the inspector can display them. The default is empty;
+    /// wrapper nodes that hide an inner node should forward this method.
+    fn details(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// Export only this node's own state, excluding child state.

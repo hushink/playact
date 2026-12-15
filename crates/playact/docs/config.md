@@ -30,6 +30,7 @@ walkthrough see the [guide](guide.md); for method-level usage see the
 | `name` | no | `"BehaviorTree"` | Tree display name |
 | `root` | yes | - | Root node |
 | `services` | no | `[]` | Nodes that run before the root on every tick |
+| `service_timings` | no | `[]` | Optional per-service schedule (`interval_ms`, `initial_delay_ms`); when non-empty its length must equal `services` |
 
 Services share the world, blackboard, time, and tracer. Their returned status is
 recorded for tracing but does not replace the root status.
@@ -315,9 +316,21 @@ carries its merged `index`, `op`, relative `source`, `source_index`,
 | `parallel` | - | `name`, `success` (`all`), `failure` (`any`), `children` (`[]`) | single-tick threshold aggregation |
 | `mem_parallel` | - | `name`, `success` (`all`), `failure` (`any`), `children` (`[]`) | accumulates terminal states across ticks |
 | `race` | - | `name`, `children` (`[]`) | first terminal child wins |
+| `after` | - | `name`, `children` (`[]`) | children tick in parallel but must succeed in child order |
 | `switch` | `key` | `name`, `values` (`[]`), `children` (`[]`), `default` (`null`) | branch by a registered typed key |
 | `utility_selector` | - | `name`, `hysteresis` (`0.0`), `branches` (`[]`) | scores branches every tick |
 | `if_then_else` | `condition`, `then`, `else` | `name`, `params` (`null`) | predicate-selected branch |
+| `compare` | `key`, `op`, `value` | `name` | compares a registered key with a fixed value (`eq`, `ne`, `lt`, `le`, `gt`, `ge`) |
+| `compare_keys` | `left`, `right`, `op` | `name` | compares two registered typed keys (both registered with `compare_key`) |
+| `expr_if_then_else` | `expr`, `then`, `else` | `name` | branch selected by an inline boolean expression |
+| `random_sequence` | `seed` | `name`, `children` (`[]`) | deterministic shuffled sequence with memory |
+| `weighted_random_sequence` | `seed` | `name`, `weights` (`[]`), `children` (`[]`) | weighted shuffled sequence; weight `0` skips the child |
+| `simple_parallel` | `main` | `name`, `background` (`null`) | main child drives status; optional background child runs while main is `Running` |
+| `async_sequence` | - | `name`, `tasks` (`[]`) | runs registered async task starters in order |
+| `async_fallback` | - | `name`, `tasks` (`[]`) | tries registered async task starters until one succeeds |
+| `async_parallel` | - | `name`, `success` (`all`), `failure` (`any`), `tasks` (`[]`) | runs registered async task starters with accumulating thresholds |
+| `async_race` | - | `name`, `tasks` (`[]`) | first terminal task wins; remaining tasks are cancelled |
+| `async_timeout` | `duration_ms`, `task` | `name` | runs one registered task with a virtual-time timeout |
 
 Thresholds:
 
@@ -334,8 +347,16 @@ value matches no branch; without it those cases return Failure.
 `utility_selector` branches use:
 
 ```json
-{"score": "heal_urgency", "params": {"threshold": 0.3}, "child": {...}}
+{"score": "heal_urgency", "params": {"threshold": 0.3}, "curve": "quadratic", "weight": 1.5, "child": {...}}
 ```
+
+`utility_selector` branches accept an optional `curve` (`linear`, `quadratic`,
+`cubic`, `inverse_quadratic`, `smooth_step`) applied to the clamped score, and a
+`weight` multiplier (default `1.0`).
+
+Async composite `tasks` entries use `{"task": "registered_name", "params": ...}`
+where the task is registered with `NodeRegistry::async_task`; `params` defaults
+to `null` and is deserialized into the task's parameter type at build time.
 
 Compact examples:
 
@@ -366,7 +387,20 @@ Compact examples:
 | `probability` | `chance` (`0..=1`), `seed`, `child` | `name` | deterministic gate |
 | `while` | `condition`, `child` | `name`, `params` (`null`) | repeats while predicate holds |
 | `guard` | `condition`, `child` | `name`, `params` (`null`) | blocks/aborts child when false |
-| `cooldown` | `duration_ms`, `child` | `name` | cooldown after Success |
+| `expr_while` | `expr`, `child` | `name` | repeats child while an inline expression holds |
+| `expr_guard` | `expr`, `child` | `name` | blocks/aborts child when an inline expression is false |
+| `on_change` | `key`, `child` | `name` | aborts a running child when a registered watched key changes |
+| `on_condition_change` | `condition`, `child` | `name`, `params` (`null`) | aborts a running child when a registered predicate's value changes |
+| `on_event` | `event`, `child` | `name` | aborts a running child when a registered event queue has an event |
+| `on_broadcast_event` | `event`, `child` | `name` | aborts a running child when a broadcast event arrives |
+| `on_any_broadcast_event` | `events`, `child` | `name` | aborts a running child when any listed broadcast event arrives |
+| `delay` | `duration_ms`, `child` | `name` | waits virtual time before the first child tick of an activation |
+| `retry_backoff` | `max_attempts`, `initial_delay_ms`, `child` | `name`, `max_delay_ms` (`initial_delay_ms`) | retries failures with exponential virtual-time backoff |
+| `run_once` | `child` | `name` | runs the child once and caches its terminal status until reset |
+| `entry_action` | `action`, `child` | `name`, `params` (`null`) | runs a registered action before the child's first tick per activation |
+| `exit_action` | `action`, `child` | `name`, `params` (`null`) | runs a registered action when the child terminates or is aborted |
+| `status_map` | `child` | `name`, `success`, `failure`, `running` | remaps child statuses (`success`/`failure`/`running`, default identity) |
+| `cooldown` | `duration_ms`, `child` | `name`, `trigger` (`success`; `failure`/`any`) | cooldown after the trigger status |
 | `timeout` | `duration_ms`, `child` | `name` | virtual-time timeout |
 | `limiter` | `max` (`> 0`), `child` | `name` | terminal-result quota |
 | `throttle` | `window_ms`, `max` (`> 0`), `child` | `name` | terminal-result rate limit |
@@ -404,6 +438,22 @@ Compact examples:
 | `wait` | `duration_ms` | `name` | virtual-time wait |
 | `wait_until` | `condition` | `name`, `params` (`null`) | waits for a predicate |
 | `wait_for_event` | `event` | `name` | consumes the registered event queue FIFO |
+| `wait_for_any_event` | `events` | `name` | consumes the first event from any listed registered queue (all same type) |
+| `wait_for_broadcast_event` | `event` | `name` | waits for a broadcast event on a registered broadcast key |
+| `wait_for_any_broadcast_event` | `events` | `name` | waits for an event on any listed broadcast key (all same type) |
+| `wait_for_key_change` | `key` | `name` | waits until a registered watched key version changes (wake-hint friendly) |
+| `emit_event` | `event`, `value` | `name` | pushes a typed value to a registered event queue |
+| `emit_command` | `key`, `value` | `name` | pushes a cloned command to a registered command buffer |
+| `publish_broadcast_event` | `event`, `value` | `name` | publishes a typed value to a registered broadcast channel |
+| `expr_condition` | `expr` | `name` | condition leaf driven by an inline boolean expression |
+| `expr_wait_until` | `expr` | `name` | waits until an inline boolean expression is true |
+| `expr_set_value` | `key`, `expr` | `name` | writes an inline expression result to a registered expression key |
+| `expr_script` | `script` | `name` | executes ordered `key = expression;` assignments in one transaction |
+| `compare_keys` | `left`, `right`, `op` | `name` | compares two registered compare keys |
+| `log` | `message` | `name`, `level` (`info`; `debug`/`info`/`warn`/`error`) | logs a message and returns `Success` |
+| `succeed` / `noop` | - | `name` | constant success leaves |
+| `fail` | - | `name` | constant failure leaf |
+| `always_running` | - | `name` | leaf that always returns `Running` |
 | `set_value` | `key`, `value` | `name` | writes a typed blackboard value every tick |
 
 ```json
@@ -417,15 +467,30 @@ Compact examples:
 {"type": "set_value", "key": "combat.phase", "value": 2}
 ```
 
+### Modern node examples
+
+```json
+{"type": "after", "children": [{"type": "succeed"}, {"type": "succeed"}]}
+{"type": "cooldown", "duration_ms": 1000, "trigger": "failure", "child": {"type": "action", "name": "attack"}}
+{"type": "entry_action", "action": "enter", "child": {"type": "succeed"}}
+{"type": "status_map", "success": "failure", "child": {"type": "action", "name": "probe"}}
+{"type": "on_any_broadcast_event", "events": ["combat.hit", "combat.stun"], "child": {"type": "always_running"}}
+{"type": "wait_for_any_broadcast_event", "events": ["combat.hit", "combat.stun"]}
+{"type": "expr_script", "script": "if (combat.hp < 30) { combat.hp = clamp(combat.hp + 20, 0, 100); }"}
+{"type": "async_parallel", "success": {"at_least": 1}, "tasks": [{"task": "fetch", "params": {"id": 1}}, {"task": "sense"}]}
+{"type": "async_race", "tasks": [{"task": "fetch"}, {"task": "sense"}]}
+{"type": "async_timeout", "duration_ms": 500, "task": {"task": "fetch"}}
+```
+
 ## Structural nodes
 
 | `type` | Required | Optional (default) | Meaning |
 |---|---|---|---|
 | `identified` | `id`, `child` | - | attaches a stable `NodeId` |
 | `include` | `path` | `name` | included spec; resolver required |
-| `subtree` | `template` | `name`, `params` (`null`) | instantiates a registered `SubtreeFactory` |
+| `subtree` | `template` | `name`, `params` (`null`), `inputs`/`outputs` (`[]`), `input_mappings`/`output_mappings` (`[]`) | instantiates a registered `SubtreeFactory`; optional ports wrap it in a scoped boundary |
 | `custom` | `kind` | `name`, `params` (`null`), `children` (`[]`) | registered custom factory |
-| `scoped` | `child` | `name`, `inputs` (`[]`), `outputs` (`[]`) | private blackboard with copied inputs/outputs |
+| `scoped` | `child` | `name`, `inputs` (`[]`), `outputs` (`[]`), `input_mappings` (`[]`), `output_mappings` (`[]`) | private blackboard with copied or remapped inputs/outputs |
 | `contract` | `child` | `name`, `required` (`[]`), `provided` (`[]`) | required/provided key boundary |
 
 ```json
@@ -438,27 +503,66 @@ Compact examples:
 ```
 
 `scoped` copies `inputs` into a private blackboard on activation and copies
-`outputs` back on terminal status. `contract` checks `required` keys before the
+`outputs` back on terminal status. `input_mappings` / `output_mappings` remap
+keys of the same value type (`{"from": "parent.key", "to": "child.key"}` for
+inputs, reversed for outputs). `contract` checks `required` keys before the
 child runs and clears `provided` keys on activation and abort. Both require key
-names registered with `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`.
+names registered with `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`
+(remapped keys also need `scoped_key` registration).
+
+Inline expressions support `true`/`false`, integers, floats, quoted strings,
+registered key identifiers, unary `!`/`-`, arithmetic `+ - * / %`, comparisons
+`== != < <= > >=`, short-circuit `&&`/`||`, parentheses, and built-in numeric
+functions `abs(x)`, `min(a, b, ...)`, `max(a, b, ...)`, `clamp(x, lower, upper)`,
+`floor(x)`, `ceil(x)`, and `round(x)`. Expressions are type-checked at build
+time; missing keys and runtime arithmetic errors make the condition evaluate to
+`false`.
+
+`expr_script` accepts assignments of the form `key = expression;` (separated by
+`;`; the trailing `;` is optional), `if (condition) { ... } else { ... }`
+(including `else if` chains), and `while (condition) { ... }`. Conditions must
+be boolean. Assignment targets and expression identifiers must be registered
+with `expr_key`, and each right-hand side must match its destination type.
+Statements run in order in one blackboard write transaction, so later statements
+observe earlier writes; the first evaluation or conversion error returns
+`Failure` and stops the script. Loops consume the tree's per-tick step budget
+and fail if the budget is exhausted.
 
 ## Registry mapping
 
 | Configuration | Registration |
 |---|---|
-| `action` | `registry.action::<P>(name, factory)` |
+| `action` / `entry_action` / `exit_action` | `registry.action::<P>(name, factory)` |
 | `condition` | `registry.condition::<P>(name, factory)`; also a predicate |
 | `try_action` | `registry.try_action::<P, E>(name, factory)` |
 | `async_action` | `registry.async_action::<P>(name, factory)` |
+| async composite step `task` | `registry.async_task::<P>(name, factory)` |
 | predicates in `guard` / `while` / `if_then_else` / `wait_until` | `registry.condition` or `registry.predicate::<P>` |
 | `utility_selector` branch `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
-| `wait_for_event` | `registry.event_key::<T>(key)` |
+| `wait_for_event` / `wait_for_any_event` | `registry.event_key::<T>(key)` (requires `Clone + Deserialize`; all queues in `wait_for_any_event` must share `T`) |
+| `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
+| `emit_command` | `registry.command_key::<C>(key)` (requires `Clone + Deserialize`) |
+| `wait_for_broadcast_event` / `wait_for_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)` (requires `Clone + Deserialize`; all queues in `wait_for_any_broadcast_event` must share `T`) |
+| `publish_broadcast_event` / `on_broadcast_event` / `on_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `compare` | `registry.compare_key::<T>(key)` |
+| `compare_keys` | both keys registered with `registry.compare_key::<T>(key)` |
+| `on_change` / `wait_for_key_change` | `registry.watch_key::<T>(key)` |
+| `expr_*` identifiers | `registry.expr_key::<T>(key)` |
+| `expr_set_value` destination | `registry.expr_key::<T>(key)` with an `ExprConvert` type that supports assignment |
+| `expr_script` identifiers and targets | `registry.expr_key::<T>(key)` |
+| key aliases | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)` (value must be `Clone`) |
 | `contract` | `registry.contract_key(&KEY)` |
 | `subtree` | `registry.subtree(name, factory)` or `registry.subtree_with_params::<P>` |
 | `custom` | `registry.custom::<P>(kind, factory)` |
+
+Key aliases are resolved at build time anywhere a key name is accepted (`switch`,
+`set_value`, `compare`, `wait_for_event`, `wait_for_any_event`, `emit_command`,
+`wait_for_any_broadcast_event`, `on_any_broadcast_event`, broadcast/scheduled
+events, `scoped`, `contract`, and expression identifiers). An alias cannot
+shadow another key or alias name.
 
 Factories receive typed params once per node and return that node's independent
 tick/condition/score closure. `condition` names are also predicates; use
@@ -499,8 +603,8 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 - Parse errors are `ConfigError` with an optional path.
 - Build errors are `ConfigBuildError` with a path and a typed
   `ConfigBuildErrorKind` such as `UnknownAction`, `UnknownSwitchKey`,
-  `UnknownSubtreeTemplate`, `InvalidParams`, `DuplicateNodeId`, or
-  `DuplicateSwitchValue`.
+  `UnknownCommandKey`, `UnknownAsyncTask`, `UnknownSubtreeTemplate`,
+  `InvalidParams`, `DuplicateNodeId`, or `DuplicateSwitchValue`.
 - `TreeSpec::json_schema()` (feature `schema`) returns a JSON Schema for editor
   completion and external validation.
 - `NodeRegistry::json_schema()` (feature `schema`) returns the same schema with

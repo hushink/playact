@@ -26,6 +26,10 @@ pub enum AbortReason {
     RaceDone,
     /// The whole tree was aborted externally.
     TreeAbort,
+    /// A watched blackboard key changed while the child was running.
+    Changed,
+    /// A status-mapping decorator turned a running child into a terminal result.
+    Mapped,
 }
 
 impl fmt::Display for AbortReason {
@@ -36,15 +40,32 @@ impl fmt::Display for AbortReason {
             Self::ParallelDone => "parallel_done",
             Self::RaceDone => "race_done",
             Self::TreeAbort => "tree_abort",
+            Self::Changed => "changed",
+            Self::Mapped => "mapped",
         })
     }
 }
+
+/// First segment of a [`TraceEvent`] path that addresses a service node.
+///
+/// Main-tree paths are child-index sequences from the root (`[]` is the root).
+/// Service paths start with `SERVICE_PATH_PREFIX`, followed by the service
+/// index: `[SERVICE_PATH_PREFIX, service_index]` is the service root, and its
+/// children append their child indices after that.
+pub const SERVICE_PATH_PREFIX: usize = usize::MAX;
+
+/// Path segment used for an `EntryAction` hook node in trace events.
+pub const ENTRY_HOOK_PATH_INDEX: usize = usize::MAX - 1;
+
+/// Path segment used for an `ExitAction` hook node in trace events.
+pub const EXIT_HOOK_PATH_INDEX: usize = usize::MAX - 2;
 
 /// A node-level trace event.
 ///
 /// `path` is the child-index path from the root to the current node: the root is
 /// `[]`, its first child is `[0]`, and the third child of the second child is
-/// `[1, 2]`. Each event also carries the node's optional stable [`NodeId`].
+/// `[1, 2]`. Service nodes use paths prefixed with [`SERVICE_PATH_PREFIX`].
+/// Each event also carries the node's optional stable [`NodeId`].
 /// Events carry no wall-clock durations, preserving determinism under virtual
 /// time.
 #[derive(Debug, Clone, Copy)]
@@ -167,6 +188,55 @@ impl Tracer for MultiTracer {
     fn event(&mut self, event: TraceEvent<'_>) {
         for tracer in &mut self.tracers {
             tracer.event(event);
+        }
+    }
+}
+
+/// A Tracer wrapper that forwards every `every`-th event to an inner Tracer.
+///
+/// Useful for reducing observability overhead on hot paths. Because sampling
+/// drops events independently, timing-oriented consumers such as
+/// [`crate::StatsTracer`] may miss matching `Enter`/`Exit` pairs; use sampling
+/// primarily for logging or coarse tracing.
+pub struct SampledTracer {
+    inner: Box<dyn Tracer + Send>,
+    every: usize,
+    seen: u64,
+}
+
+impl SampledTracer {
+    /// Wraps `inner`, forwarding one out of every `every` events (`every` is
+    /// clamped to at least one).
+    #[must_use]
+    pub fn new(inner: Box<dyn Tracer + Send>, every: usize) -> Self {
+        Self {
+            inner,
+            every: every.max(1),
+            seen: 0,
+        }
+    }
+
+    /// The configured sampling interval.
+    #[must_use]
+    pub fn every(&self) -> usize {
+        self.every
+    }
+}
+
+impl fmt::Debug for SampledTracer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SampledTracer")
+            .field("every", &self.every)
+            .field("seen", &self.seen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Tracer for SampledTracer {
+    fn event(&mut self, event: TraceEvent<'_>) {
+        self.seen += 1;
+        if self.seen.is_multiple_of(self.every as u64) {
+            self.inner.event(event);
         }
     }
 }

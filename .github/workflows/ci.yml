@@ -43,6 +43,14 @@ jobs:
       - name: Test examples
         run: cargo test --workspace --all-features --examples
 
+      - name: Benchmarks
+        if: matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable'
+        run: cargo bench -p playact
+
+      - name: Cross-engine benchmark smoke
+        if: matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable'
+        run: cargo run --manifest-path bench-compare/Cargo.toml --release -- --quick
+
       - name: no_std core
         if: matrix.toolchain == 'stable'
         run: cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --lib

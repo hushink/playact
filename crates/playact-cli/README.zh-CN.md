@@ -55,6 +55,8 @@ cargo run -p playact-cli -- migrate --explain --manifest migrations.json
 cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 cargo run -p playact-cli -- diff config/old.json config/new.json
 cargo run -p playact-cli -- diff --json config/old.toml config/new.toml
+cargo run -p playact-cli -- run --steps 4 --dt-ms 16 config/root.json
+cargo run -p playact-cli -- replay expected-trace.json actual-trace.json
 ```
 
 ## Schema 与节点目录
@@ -134,6 +136,17 @@ include 图。
 type 与 name/kind/key 匹配，插入与重排会报告为 moved，而不是后续索引全部变化。
 相对路径相同的 include 文件会递归比较，其变化带有 `file` 字段。存在差异时非零退出，
 并支持 `--json` 供审阅工具使用。
+
+## Run 与 replay
+
+`run` 使用空注册表构建纯结构/内置叶子配置（如 `wait`、组合与装饰节点），按虚拟
+时钟 tick 指定次数；`--steps`（默认 1）、`--dt-ms`（默认 16）、`--start-ms`
+（默认 0）与 `--json` 控制输出。需要已注册 action/condition/key/custom 节点的配置
+会在构建期报错。
+
+`replay` 比较两个由 `TraceRecorder::to_json` 生成的 trace 录制文件（应用需启用
+`trace-serde`），报告首个分歧事件，并在不一致时非零退出；`--json` 输出结构化
+对比报告。
 
 ## 安全保证
 

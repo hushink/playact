@@ -5,14 +5,90 @@ use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
+use core::time::Duration;
 
 use crate::blackboard::Blackboard;
-use crate::context::{Context, DEFAULT_STEP_BUDGET};
+use crate::context::{Context, DEFAULT_STEP_BUDGET, WakeHint};
 use crate::node::{BoxedNode, Kind, Node, NodeId};
 use crate::snapshot::{load_children, save_children, state};
 use crate::status::Status;
 use crate::time::Time;
 use crate::trace::{AbortReason, Tracer};
+
+enum ServiceWake {
+    Poll,
+    At(Duration),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ServiceTiming {
+    period: Option<Duration>,
+    initial_delay: Duration,
+    first_tick: Option<Duration>,
+    last_run: Option<Duration>,
+}
+
+impl ServiceTiming {
+    fn every_tick() -> Self {
+        Self {
+            period: None,
+            initial_delay: Duration::ZERO,
+            first_tick: None,
+            last_run: None,
+        }
+    }
+
+    fn scheduled(period: Duration, initial_delay: Duration) -> Self {
+        Self {
+            period: Some(period),
+            initial_delay,
+            first_tick: None,
+            last_run: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.first_tick = None;
+        self.last_run = None;
+    }
+
+    fn due(&mut self, now: Duration) -> bool {
+        let Some(period) = self.period else {
+            return true;
+        };
+        let first = *self.first_tick.get_or_insert(now);
+        let ready_at = first.saturating_add(self.initial_delay);
+        if now < ready_at {
+            return false;
+        }
+        match self.last_run {
+            None => true,
+            Some(last) => now.saturating_sub(last) >= period,
+        }
+    }
+
+    fn mark_run(&mut self, now: Duration) {
+        self.last_run = Some(now);
+    }
+
+    fn next_wake(&self, now: Duration) -> ServiceWake {
+        let Some(period) = self.period else {
+            return ServiceWake::Poll;
+        };
+        if period.is_zero() {
+            return ServiceWake::Poll;
+        }
+        let first = self.first_tick.unwrap_or(now);
+        let ready_at = first.saturating_add(self.initial_delay);
+        if now < ready_at {
+            return ServiceWake::At(ready_at);
+        }
+        match self.last_run {
+            Some(last) => ServiceWake::At(last.saturating_add(period)),
+            None => ServiceWake::At(now),
+        }
+    }
+}
 
 /// A complete behavior tree.
 ///
@@ -27,8 +103,17 @@ pub struct BehaviorTree<W> {
     tracer: Option<Box<dyn Tracer + Send>>,
     services: Vec<BoxedNode<W>>,
     service_status: Vec<Option<Status>>,
+    service_timings: Vec<ServiceTiming>,
     last_status: Option<Status>,
+    wake_hint: WakeHint,
     step_budget: usize,
+}
+
+enum TickBoard<'a> {
+    Own,
+    Local(&'a mut Blackboard),
+    #[cfg(feature = "std")]
+    Shared(&'a crate::shared::SharedBlackboard),
 }
 
 impl<W> BehaviorTree<W> {
@@ -42,7 +127,9 @@ impl<W> BehaviorTree<W> {
             tracer: None,
             services: Vec::new(),
             service_status: Vec::new(),
+            service_timings: Vec::new(),
             last_status: None,
+            wake_hint: WakeHint::poll(),
             step_budget: DEFAULT_STEP_BUDGET,
         }
     }
@@ -111,6 +198,52 @@ impl<W> BehaviorTree<W> {
     pub fn add_service(&mut self, service: BoxedNode<W>) {
         self.services.push(service);
         self.service_status.push(None);
+        self.service_timings.push(ServiceTiming::every_tick());
+    }
+
+    /// Appends a service that runs at most once per `period`.
+    ///
+    /// The first tick establishes the schedule origin; the service runs on the
+    /// first tick and then whenever at least `period` has elapsed since its last
+    /// run. A zero period runs every tick.
+    pub fn add_service_with_interval(&mut self, service: BoxedNode<W>, period: Duration) {
+        self.add_service_scheduled(service, period, Duration::ZERO);
+    }
+
+    /// Appends a service with an interval and an initial delay.
+    ///
+    /// The first tick establishes the schedule origin; the service first runs
+    /// once `initial_delay` has elapsed since that tick, then at most once per
+    /// `period`. Reset and abort restart the schedule.
+    pub fn add_service_scheduled(
+        &mut self,
+        service: BoxedNode<W>,
+        period: Duration,
+        initial_delay: Duration,
+    ) {
+        self.services.push(service);
+        self.service_status.push(None);
+        self.service_timings
+            .push(ServiceTiming::scheduled(period, initial_delay));
+    }
+
+    /// Builder-style [`BehaviorTree::add_service_with_interval`].
+    #[must_use]
+    pub fn with_service_interval(mut self, service: BoxedNode<W>, period: Duration) -> Self {
+        self.add_service_with_interval(service, period);
+        self
+    }
+
+    /// Builder-style [`BehaviorTree::add_service_scheduled`].
+    #[must_use]
+    pub fn with_service_scheduled(
+        mut self,
+        service: BoxedNode<W>,
+        period: Duration,
+        initial_delay: Duration,
+    ) -> Self {
+        self.add_service_scheduled(service, period, initial_delay);
+        self
     }
 
     /// The list of service nodes.
@@ -173,13 +306,23 @@ impl<W> BehaviorTree<W> {
 
     /// Drives one logic frame.
     pub fn tick(&mut self, world: &mut W, time: Time) -> Status {
-        let status = {
+        self.tick_with_board_source(world, time, TickBoard::Own)
+    }
+
+    fn tick_with_board_source(
+        &mut self,
+        world: &mut W,
+        time: Time,
+        source: TickBoard<'_>,
+    ) -> Status {
+        let (status, hint) = {
             let Self {
                 root,
                 blackboard,
                 tracer,
                 services,
                 service_status,
+                service_timings,
                 step_budget,
                 ..
             } = self;
@@ -187,60 +330,119 @@ impl<W> BehaviorTree<W> {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+            let mut ctx = match source {
+                TickBoard::Own => Context::with_tracer_and_budget(
+                    world,
+                    blackboard,
+                    time,
+                    tracer_ref,
+                    *step_budget,
+                ),
+                TickBoard::Local(board) => {
+                    Context::with_tracer_and_budget(world, board, time, tracer_ref, *step_budget)
+                }
+                #[cfg(feature = "std")]
+                TickBoard::Shared(shared) => {
+                    Context::with_tracer_and_shared(world, shared, time, tracer_ref, *step_budget)
+                }
+            };
 
-            for (service, status) in services.iter_mut().zip(service_status.iter_mut()) {
-                let mut service_ctx = ctx.service_context();
-                *status = Some(service.tick(&mut service_ctx));
+            let now = time.now;
+            for (index, service) in services.iter_mut().enumerate() {
+                if !service_timings[index].due(now) {
+                    continue;
+                }
+                let mut service_ctx = ctx.service_context_for(index);
+                let service_status_value = service_ctx.tick_root(service);
+                service_status[index] = Some(service_status_value);
+                service_timings[index].mark_run(now);
             }
 
-            ctx.tick_root(root)
+            let status = ctx.tick_root(root);
+            if !status.is_running() {
+                ctx.request_poll();
+            }
+            for timing in service_timings.iter() {
+                match timing.next_wake(now) {
+                    ServiceWake::Poll => ctx.request_poll(),
+                    ServiceWake::At(at) => ctx.wake_at(at),
+                }
+            }
+            let hint = ctx.wake_hint();
+            (status, hint)
         };
 
         self.last_status = Some(status);
+        self.wake_hint = hint;
         status
     }
 
-    /// Ticks with an external blackboard; intended for `SharedBlackboard` or
-    /// custom shared state.
+    /// The wake hint computed by the most recent tick.
+    ///
+    /// When [`WakeHint::is_sleepable`] returns true, the tree returned
+    /// `Running` and is only waiting on the reported deadline and/or an event
+    /// notification, so a driver may sleep instead of polling every frame.
+    /// Before the first tick (and after reset/abort/restore) the hint is
+    /// [`WakeHint::poll`].
+    #[must_use]
+    pub fn wake_hint(&self) -> WakeHint {
+        self.wake_hint
+    }
+
+    /// Ticks with an external local blackboard.
     ///
     /// This tick does not use the tree's own blackboard, which stays untouched.
-    /// The tracer still applies. Do not switch blackboard sources while the
-    /// tree is Running: nodes may have cached blackboard data. To switch, first
-    /// `abort` and `reset` the whole tree.
+    /// The tracer still applies. Nodes may use `ctx.blackboard()` and
+    /// `ctx.blackboard_ref()` directly because this is a local, lock-free board.
+    /// For a [`crate::SharedBlackboard`] use [`BehaviorTree::tick_with_shared_blackboard`]
+    /// or [`crate::SharedBlackboard::tick`]. Do not switch blackboard sources
+    /// while the tree is Running: nodes may have cached blackboard data. To
+    /// switch, first `abort` and `reset` the whole tree.
     pub fn tick_with_blackboard(
         &mut self,
         world: &mut W,
         time: Time,
         blackboard: &mut Blackboard,
     ) -> Status {
-        let status = {
-            let Self {
-                root,
-                tracer,
-                services,
-                service_status,
-                step_budget,
-                ..
-            } = self;
-            let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
-                Some(tracer) => Some(&mut **tracer),
-                None => None,
-            };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+        self.tick_with_board_source(world, time, TickBoard::Local(blackboard))
+    }
 
-            for (service, status) in services.iter_mut().zip(service_status.iter_mut()) {
-                let mut service_ctx = ctx.service_context();
-                *status = Some(service.tick(&mut service_ctx));
-            }
+    /// Ticks with a [`crate::SharedBlackboard`].
+    ///
+    /// The board is locked only around each node's
+    /// `Context::with_blackboard` / `Context::with_blackboard_mut` closure, not
+    /// for the whole tick. Nodes using raw `ctx.blackboard()` or
+    /// `ctx.blackboard_ref()` panic in shared mode. The tree's own blackboard
+    /// stays untouched.
+    #[cfg(feature = "std")]
+    pub fn tick_with_shared_blackboard(
+        &mut self,
+        world: &mut W,
+        time: Time,
+        blackboard: &crate::shared::SharedBlackboard,
+    ) -> Status {
+        self.tick_with_board_source(world, time, TickBoard::Shared(blackboard))
+    }
 
-            ctx.tick_root(root)
-        };
+    /// Installs a deterministic base seed on every random node in the tree and
+    /// its services.
+    ///
+    /// Each node receives a seed derived from `seed` and its position, so two
+    /// trees built from the same blueprint produce independent behavior while
+    /// staying individually reproducible. Random node state is reset to the
+    /// start of its stream.
+    pub fn reseed(&mut self, seed: u64) {
+        self.root.reseed(crate::random::derive_seed(seed, 0));
+        for (index, service) in self.services.iter_mut().enumerate() {
+            service.reseed(crate::random::derive_seed(seed, 1 + index as u64));
+        }
+    }
 
-        self.last_status = Some(status);
-        status
+    /// Builder-style [`BehaviorTree::reseed`].
+    #[must_use]
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.reseed(seed);
+        self
     }
 
     /// Resets only internal node state; does not clear the blackboard and does
@@ -252,8 +454,12 @@ impl<W> BehaviorTree<W> {
         for service in &mut self.services {
             service.reset();
         }
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.service_status.fill(None);
         self.last_status = None;
+        self.wake_hint = WakeHint::poll();
     }
 
     /// Abandons the whole tree: the root runs `abort` only if its last tick
@@ -261,6 +467,10 @@ impl<W> BehaviorTree<W> {
     /// `Running` are also aborted, and all services are `reset`. A terminal
     /// tree has no Running subtree that needs cleanup.
     pub fn abort(&mut self, world: &mut W, time: Time) {
+        self.abort_with_board_source(world, time, TickBoard::Own);
+    }
+
+    fn abort_with_board_source(&mut self, world: &mut W, time: Time, source: TickBoard<'_>) {
         let root_running = self.last_status == Some(Status::Running);
 
         {
@@ -277,8 +487,22 @@ impl<W> BehaviorTree<W> {
                 Some(tracer) => Some(&mut **tracer),
                 None => None,
             };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+            let mut ctx = match source {
+                TickBoard::Own => Context::with_tracer_and_budget(
+                    world,
+                    blackboard,
+                    time,
+                    tracer_ref,
+                    *step_budget,
+                ),
+                TickBoard::Local(board) => {
+                    Context::with_tracer_and_budget(world, board, time, tracer_ref, *step_budget)
+                }
+                #[cfg(feature = "std")]
+                TickBoard::Shared(shared) => {
+                    Context::with_tracer_and_shared(world, shared, time, tracer_ref, *step_budget)
+                }
+            };
 
             if root_running {
                 ctx.abort_root(root, AbortReason::TreeAbort);
@@ -288,9 +512,10 @@ impl<W> BehaviorTree<W> {
                 abort_terminal_children(root, &mut ctx);
             }
 
-            for (service, status) in services.iter_mut().zip(service_status.iter()) {
-                let mut service_ctx = ctx.service_context();
-                if *status == Some(Status::Running) {
+            for (index, service) in services.iter_mut().enumerate() {
+                let running = service_status[index] == Some(Status::Running);
+                let mut service_ctx = ctx.service_context_for(index);
+                if running {
                     service.abort(&mut service_ctx);
                 }
                 service.reset();
@@ -298,54 +523,35 @@ impl<W> BehaviorTree<W> {
         }
 
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
+        self.wake_hint = WakeHint::poll();
     }
 
-    /// Abandons the whole tree using an external blackboard; semantics match
-    /// [`BehaviorTree::abort`].
+    /// Abandons the whole tree using an external local blackboard; semantics
+    /// match [`BehaviorTree::abort`].
     pub fn abort_with_blackboard(
         &mut self,
         world: &mut W,
         time: Time,
         blackboard: &mut Blackboard,
     ) {
-        let root_running = self.last_status == Some(Status::Running);
+        self.abort_with_board_source(world, time, TickBoard::Local(blackboard));
+    }
 
-        {
-            let Self {
-                root,
-                tracer,
-                services,
-                service_status,
-                step_budget,
-                ..
-            } = self;
-            let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
-                Some(tracer) => Some(&mut **tracer),
-                None => None,
-            };
-            let mut ctx =
-                Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
-
-            if root_running {
-                ctx.abort_root(root, AbortReason::TreeAbort);
-            } else {
-                // A terminal root can still contain nested trees whose own
-                // services are Running; release those engine-managed services.
-                abort_terminal_children(root, &mut ctx);
-            }
-
-            for (service, status) in services.iter_mut().zip(service_status.iter()) {
-                let mut service_ctx = ctx.service_context();
-                if *status == Some(Status::Running) {
-                    service.abort(&mut service_ctx);
-                }
-                service.reset();
-            }
-        }
-
-        self.service_status.fill(None);
-        self.last_status = None;
+    /// Abandons the whole tree using a [`crate::SharedBlackboard`]; semantics
+    /// match [`BehaviorTree::abort`], with the same per-access locking as
+    /// [`BehaviorTree::tick_with_shared_blackboard`].
+    #[cfg(feature = "std")]
+    pub fn abort_with_shared_blackboard(
+        &mut self,
+        world: &mut W,
+        time: Time,
+        blackboard: &crate::shared::SharedBlackboard,
+    ) {
+        self.abort_with_board_source(world, time, TickBoard::Shared(blackboard));
     }
 
     /// A structural description for debugging and visualization.
@@ -434,6 +640,7 @@ impl<W> BehaviorTree<W> {
 
         self.last_status = None;
         self.service_status.fill(None);
+        self.wake_hint = WakeHint::poll();
         Ok(())
     }
 
@@ -484,6 +691,7 @@ impl<W> BehaviorTree<W> {
         let result = crate::snapshot::apply_by_id(&mut self.root, &mut self.services, snapshot);
         self.last_status = None;
         self.service_status.fill(None);
+        self.wake_hint = WakeHint::poll();
         result
     }
 
@@ -505,7 +713,55 @@ impl<W> BehaviorTree<W> {
             crate::snapshot::apply_by_id_matching(&mut self.root, &mut self.services, snapshot);
         self.last_status = None;
         self.service_status.fill(None);
+        self.wake_hint = WakeHint::poll();
         result
+    }
+
+    /// Replaces the node with stable identity `id` with `replacement`.
+    ///
+    /// The old subtree is abandoned (`abort` then `reset`) using the supplied
+    /// world and time, and returned. Abort callbacks of subtrees that were not
+    /// running are still invoked, so implementations must be idempotent. Both
+    /// the root tree and service nodes are searched; nodes hidden inside a
+    /// dynamic `SubtreeSlot` are not, because their shape is runtime-defined.
+    ///
+    /// Returns `None` when no node in the tree, its children, or its services
+    /// carries `id`; the tree and `replacement` are left untouched in that case
+    /// (the replacement is dropped).
+    pub fn replace_subtree(
+        &mut self,
+        id: &NodeId,
+        replacement: BoxedNode<W>,
+        world: &mut W,
+        time: Time,
+    ) -> Option<BoxedNode<W>> {
+        let Self {
+            root,
+            blackboard,
+            tracer,
+            services,
+            step_budget,
+            ..
+        } = self;
+        let tracer_ref: Option<&mut (dyn Tracer + Send)> = match tracer.as_mut() {
+            Some(tracer) => Some(&mut **tracer),
+            None => None,
+        };
+        let mut ctx =
+            Context::with_tracer_and_budget(world, blackboard, time, tracer_ref, *step_budget);
+
+        let mut replacement = replacement;
+        match replace_node(&mut *root, id, replacement, &mut ctx) {
+            Ok(old) => return Some(old),
+            Err(returned) => replacement = returned,
+        }
+        for service in services.iter_mut() {
+            match replace_node(service, id, replacement, &mut ctx) {
+                Ok(old) => return Some(old),
+                Err(returned) => replacement = returned,
+            }
+        }
+        None
     }
 
     /// Extracts the root node so the tree can be reused as a subtree.
@@ -539,9 +795,15 @@ impl<W> BehaviorTree<W> {
 /// [`crate::SubtreeFactory`] when repeatable instantiation is needed.
 impl<W> Node<W> for BehaviorTree<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
-        for (service, status) in self.services.iter_mut().zip(self.service_status.iter_mut()) {
-            let mut service_ctx = ctx.service_context();
-            *status = Some(service.tick(&mut service_ctx));
+        let now = ctx.time().now;
+        for index in 0..self.services.len() {
+            if !self.service_timings[index].due(now) {
+                continue;
+            }
+            let mut service_ctx = ctx.service_context_for(index);
+            let status = service_ctx.tick_root(&mut self.services[index]);
+            self.service_status[index] = Some(status);
+            self.service_timings[index].mark_run(now);
         }
 
         let status = ctx.tick_child(0, &mut self.root);
@@ -554,26 +816,32 @@ impl<W> Node<W> for BehaviorTree<W> {
 
         for index in 0..self.services.len() {
             let running = self.service_status.get(index) == Some(&Some(Status::Running));
-            let mut service_ctx = ctx.service_context();
+            let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
             }
             self.services[index].reset();
         }
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
     }
 
     fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
         for index in 0..self.services.len() {
             let running = self.service_status.get(index) == Some(&Some(Status::Running));
-            let mut service_ctx = ctx.service_context();
+            let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
             }
             self.services[index].reset();
         }
         self.service_status.fill(None);
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.last_status = None;
     }
 
@@ -582,8 +850,15 @@ impl<W> Node<W> for BehaviorTree<W> {
         for service in &mut self.services {
             service.reset();
         }
+        for timing in &mut self.service_timings {
+            timing.reset();
+        }
         self.service_status.fill(None);
         self.last_status = None;
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        BehaviorTree::reseed(self, seed);
     }
 
     fn name(&self) -> &str {
@@ -718,6 +993,27 @@ fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>)
     }
 }
 
+fn replace_node<W>(
+    node: &mut BoxedNode<W>,
+    id: &NodeId,
+    mut replacement: BoxedNode<W>,
+    ctx: &mut Context<'_, W>,
+) -> Result<BoxedNode<W>, BoxedNode<W>> {
+    if node.id() == Some(id) {
+        let mut old = core::mem::replace(node, replacement);
+        old.abort(ctx);
+        old.reset();
+        return Ok(old);
+    }
+    for child in node.children_mut() {
+        match replace_node(child, id, replacement, ctx) {
+            Ok(old) => return Ok(old),
+            Err(returned) => replacement = returned,
+        }
+    }
+    Err(replacement)
+}
+
 fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
     node.normalize_time(now);
     for child in node.children_mut() {
@@ -799,6 +1095,8 @@ pub struct TreeDescription {
     pub id: Option<NodeId>,
     /// The node kind label.
     pub kind: Kind,
+    /// Key/value parameters reported by the node (timings, limits, keys, ...).
+    pub details: Vec<(String, String)>,
     /// Descriptions of the child nodes.
     pub children: Vec<TreeDescription>,
 }
@@ -809,6 +1107,7 @@ impl TreeDescription {
             name: node.name().to_string(),
             id: node.id().cloned(),
             kind: node.kind(),
+            details: node.details(),
             children: node
                 .children()
                 .iter()
@@ -997,6 +1296,10 @@ impl<W> Node<W> for Named<W> {
 
     fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
         core::slice::from_mut(&mut self.child)
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        self.child.details()
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {

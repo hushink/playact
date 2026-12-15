@@ -28,6 +28,7 @@
 | `name` | 否 | `"BehaviorTree"` | 树显示名称 |
 | `root` | 是 | - | 根节点 |
 | `services` | 否 | `[]` | 每帧先于根节点运行的节点 |
+| `service_timings` | 否 | `[]` | 可选的逐 service 调度（`interval_ms`、`initial_delay_ms`）；非空时长度必须与 `services` 相同 |
 
 Services 共享 world、黑板、时间与 tracer；其返回状态会被 trace 记录，但不替代根状态。
 
@@ -276,9 +277,21 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `parallel` | - | `name`、`success`（`all`）、`failure`（`any`）、`children`（`[]`） | 单帧阈值汇总 |
 | `mem_parallel` | - | `name`、`success`（`all`）、`failure`（`any`）、`children`（`[]`） | 跨帧累计终态 |
 | `race` | - | `name`、`children`（`[]`） | 第一个终态子节点获胜 |
+| `after` | - | `name`、`children`（`[]`） | 并行 tick 子节点，但成功必须按子节点顺序发生 |
 | `switch` | `key` | `name`、`values`（`[]`）、`children`（`[]`）、`default`（`null`） | 按注册的 typed key 选择分支 |
 | `utility_selector` | - | `name`、`hysteresis`（`0.0`）、`branches`（`[]`） | 每帧评分选择 |
 | `if_then_else` | `condition`、`then`、`else` | `name`、`params`（`null`） | 谓词选择分支 |
+| `compare` | `key`、`op`、`value` | `name` | 将注册 key 与固定值比较（`eq`、`ne`、`lt`、`le`、`gt`、`ge`） |
+| `compare_keys` | `left`、`right`、`op` | `name` | 比较两个已注册类型化 key（两者都用 `compare_key` 注册） |
+| `expr_if_then_else` | `expr`、`then`、`else` | `name` | 由内联布尔表达式选择分支 |
+| `random_sequence` | `seed` | `name`、`children`（`[]`） | 带记忆的确定性随机顺序 sequence |
+| `weighted_random_sequence` | `seed` | `name`、`weights`（`[]`）、`children`（`[]`） | 加权随机顺序 sequence；权重 `0` 跳过该子节点 |
+| `simple_parallel` | `main` | `name`、`background`（`null`） | 主节点决定结果；可选后台子节点在主节点 `Running` 期间运行 |
+| `async_sequence` | - | `name`、`tasks`（`[]`） | 顺序运行已注册的异步任务启动器 |
+| `async_fallback` | - | `name`、`tasks`（`[]`） | 依次尝试已注册异步任务直到某个成功 |
+| `async_parallel` | - | `name`、`success`（`all`）、`failure`（`any`）、`tasks`（`[]`） | 并发运行已注册异步任务并按累计阈值判定 |
+| `async_race` | - | `name`、`tasks`（`[]`） | 第一个终态任务获胜，其余任务取消 |
+| `async_timeout` | `duration_ms`、`task` | `name` | 运行单个注册任务并施加虚拟时间超时 |
 
 阈值写法：
 
@@ -294,8 +307,15 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 `utility_selector` 分支：
 
 ```json
-{"score": "heal_urgency", "params": {"threshold": 0.3}, "child": {...}}
+{"score": "heal_urgency", "params": {"threshold": 0.3}, "curve": "quadratic", "weight": 1.5, "child": {...}}
 ```
+
+`utility_selector` 分支支持可选 `curve`（`linear`、`quadratic`、`cubic`、
+`inverse_quadratic`、`smooth_step`，作用于钳制到 `[0,1]` 的分数）与 `weight`
+乘数（默认 `1.0`）。
+
+异步组合节点的 `tasks` 条目使用 `{"task": "注册名", "params": ...}`，任务通过
+`NodeRegistry::async_task` 注册；`params` 默认 `null`，构建期反序列化为任务的参数类型。
 
 紧凑示例：
 
@@ -326,7 +346,20 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `probability` | `chance`（`0..=1`）、`seed`、`child` | `name` | 确定性概率门 |
 | `while` | `condition`、`child` | `name`、`params`（`null`） | 条件为真时重复 |
 | `guard` | `condition`、`child` | `name`、`params`（`null`） | 条件为假时阻断/abort |
-| `cooldown` | `duration_ms`、`child` | `name` | 成功后的冷却 |
+| `expr_while` | `expr`、`child` | `name` | 内联表达式为真时重复子节点 |
+| `expr_guard` | `expr`、`child` | `name` | 内联表达式为假时阻断/abort |
+| `on_change` | `key`、`child` | `name` | 监视的注册 key 变化时 abort 运行中的子节点 |
+| `on_condition_change` | `condition`、`child` | `name`、`params`（`null`） | 注册谓词取值变化时 abort 运行中的子节点 |
+| `on_event` | `event`、`child` | `name` | 注册事件队列有事件时 abort 运行中的子节点 |
+| `on_broadcast_event` | `event`、`child` | `name` | 广播事件到达时 abort 运行中的子节点 |
+| `on_any_broadcast_event` | `events`、`child` | `name` | 所列任一广播事件到达时 abort 运行中的子节点 |
+| `delay` | `duration_ms`、`child` | `name` | 每次激活首次 tick 子节点前等待虚拟时间 |
+| `retry_backoff` | `max_attempts`、`initial_delay_ms`、`child` | `name`、`max_delay_ms`（默认 `initial_delay_ms`） | 按指数虚拟时间退避重试失败 |
+| `run_once` | `child` | `name` | 运行子节点一次并缓存终态直到 reset |
+| `entry_action` | `action`、`child` | `name`、`params`（`null`） | 每次激活首次 tick 子节点前运行注册 action |
+| `exit_action` | `action`、`child` | `name`、`params`（`null`） | 子节点终态或 abort 时运行注册 action |
+| `status_map` | `child` | `name`、`success`、`failure`、`running` | 重映射子节点状态（`success`/`failure`/`running`，默认不变） |
+| `cooldown` | `duration_ms`、`child` | `name`、`trigger`（`success`；`failure`/`any`） | 按触发状态进入冷却 |
 | `timeout` | `duration_ms`、`child` | `name` | 虚拟时间超时 |
 | `limiter` | `max`（`> 0`）、`child` | `name` | 终态次数配额 |
 | `throttle` | `window_ms`、`max`（`> 0`）、`child` | `name` | 时间窗口终态限流 |
@@ -364,6 +397,22 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `wait` | `duration_ms` | `name` | 虚拟时间等待 |
 | `wait_until` | `condition` | `name`、`params`（`null`） | 等待谓词成立 |
 | `wait_for_event` | `event` | `name` | FIFO 消费注册事件队列 |
+| `wait_for_any_event` | `events` | `name` | 消费所列注册队列中第一个非空队列的事件（类型必须一致） |
+| `wait_for_broadcast_event` | `event` | `name` | 等待注册广播 key 上的广播事件 |
+| `wait_for_any_broadcast_event` | `events` | `name` | 等待所列任一注册广播 key 上的事件（类型必须一致） |
+| `wait_for_key_change` | `key` | `name` | 等待注册监视 key 的版本变化（支持 wake hint） |
+| `emit_event` | `event`、`value` | `name` | 向注册事件队列推送类型化值 |
+| `emit_command` | `key`、`value` | `name` | 向注册命令缓冲推入克隆命令 |
+| `publish_broadcast_event` | `event`、`value` | `name` | 向注册广播通道发布类型化值 |
+| `expr_condition` | `expr` | `name` | 由内联布尔表达式驱动的 condition 叶子 |
+| `expr_wait_until` | `expr` | `name` | 等待内联布尔表达式为真 |
+| `expr_set_value` | `key`、`expr` | `name` | 将内联表达式结果写入注册表达式 key |
+| `expr_script` | `script` | `name` | 在单个事务中顺序执行 `key = expression;` 赋值 |
+| `compare_keys` | `left`、`right`、`op` | `name` | 比较两个已注册 compare key |
+| `log` | `message` | `name`、`level`（`info`；`debug`/`info`/`warn`/`error`） | 输出日志并返回 `Success` |
+| `succeed` / `noop` | - | `name` | 恒成功叶子 |
+| `fail` | - | `name` | 恒失败叶子 |
+| `always_running` | - | `name` | 恒返回 `Running` 的叶子 |
 | `set_value` | `key`、`value` | `name` | 每帧写入 typed 黑板值 |
 
 ```json
@@ -377,15 +426,30 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 {"type": "set_value", "key": "combat.phase", "value": 2}
 ```
 
+### 现代节点示例
+
+```json
+{"type": "after", "children": [{"type": "succeed"}, {"type": "succeed"}]}
+{"type": "cooldown", "duration_ms": 1000, "trigger": "failure", "child": {"type": "action", "name": "attack"}}
+{"type": "entry_action", "action": "enter", "child": {"type": "succeed"}}
+{"type": "status_map", "success": "failure", "child": {"type": "action", "name": "probe"}}
+{"type": "on_any_broadcast_event", "events": ["combat.hit", "combat.stun"], "child": {"type": "always_running"}}
+{"type": "wait_for_any_broadcast_event", "events": ["combat.hit", "combat.stun"]}
+{"type": "expr_script", "script": "if (combat.hp < 30) { combat.hp = clamp(combat.hp + 20, 0, 100); }"}
+{"type": "async_parallel", "success": {"at_least": 1}, "tasks": [{"task": "fetch", "params": {"id": 1}}, {"task": "sense"}]}
+{"type": "async_race", "tasks": [{"task": "fetch"}, {"task": "sense"}]}
+{"type": "async_timeout", "duration_ms": 500, "task": {"task": "fetch"}}
+```
+
 ## 结构节点
 
 | `type` | 必填 | 可选（默认） | 含义 |
 |---|---|---|---|
 | `identified` | `id`、`child` | - | 附加稳定 `NodeId` |
 | `include` | `path` | `name` | 引入其他配置；需要 resolver |
-| `subtree` | `template` | `name`、`params`（`null`） | 实例化注册的 `SubtreeFactory` |
+| `subtree` | `template` | `name`、`params`（`null`）、`inputs`/`outputs`（`[]`）、`input_mappings`/`output_mappings`（`[]`） | 实例化注册的 `SubtreeFactory`；可选端口会包一层作用域边界 |
 | `custom` | `kind` | `name`、`params`（`null`）、`children`（`[]`） | 注册的自定义工厂 |
-| `scoped` | `child` | `name`、`inputs`（`[]`）、`outputs`（`[]`） | 私有黑板，输入/输出按名称拷贝 |
+| `scoped` | `child` | `name`、`inputs`（`[]`）、`outputs`（`[]`）、`input_mappings`（`[]`）、`output_mappings`（`[]`） | 私有黑板，输入/输出按名称拷贝或重映射 |
 | `contract` | `child` | `name`、`required`（`[]`）、`provided`（`[]`） | 必需/提供 key 边界 |
 
 ```json
@@ -398,26 +462,59 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 ```
 
 `scoped` 在激活时把 `inputs` 拷入私有黑板，终态时把 `outputs` 拷回父黑板。
+`input_mappings` / `output_mappings` 会在同类型 key 之间重映射
+（输入为 `{"from": "parent.key", "to": "child.key"}`，输出方向相反）。
 `contract` 在子节点运行前检查 `required`，并在激活与 abort 时清空 `provided`。
-两者都要求 key 通过 `NodeRegistry::scoped_key` / `NodeRegistry::contract_key` 注册。
+两者都要求 key 通过 `NodeRegistry::scoped_key` / `NodeRegistry::contract_key`
+注册（被重映射的 key 也需要 `scoped_key` 注册）。
+
+内联表达式支持 `true`/`false`、整数、浮点、带引号字符串、已注册 key 标识符、
+一元 `!`/`-`、算术 `+ - * / %`、比较 `== != < <= > >=`、短路 `&&`/`||`、括号，
+以及内置数值函数 `abs(x)`、`min(a, b, ...)`、`max(a, b, ...)`、
+`clamp(x, lower, upper)`、`floor(x)`、`ceil(x)`、`round(x)`。
+表达式在构建期完成类型检查；缺失 key 或运行时算术错误会让条件求值为 `false`。
+
+`expr_script` 接受 `key = expression;` 赋值（语句以 `;` 分隔，末尾 `;` 可省略）、
+`if (condition) { ... } else { ... }`（支持 `else if` 链）以及
+`while (condition) { ... }`。条件结果必须为布尔值。赋值目标与表达式标识符都必须通过
+`expr_key` 注册，右侧结果类型必须与目标类型匹配。语句在单个黑板写事务中顺序执行，
+因此后续语句能看到前面语句的写入；首次求值或转换错误会返回 `Failure` 并停止后续语句。
+循环会消耗整树每帧的 step budget，预算耗尽时脚本失败。
 
 ## 注册表映射
 
 | 配置 | 注册方式 |
 |---|---|
-| `action` | `registry.action::<P>(name, factory)` |
+| `action` / `entry_action` / `exit_action` | `registry.action::<P>(name, factory)` |
 | `condition` | `registry.condition::<P>(name, factory)`；同时作为 predicate |
 | `try_action` | `registry.try_action::<P, E>(name, factory)` |
 | `async_action` | `registry.async_action::<P>(name, factory)` |
+| 异步组合/超时节点中的 `task` | `registry.async_task::<P>(name, factory)` |
 | `guard` / `while` / `if_then_else` / `wait_until` 的谓词 | `registry.condition` 或 `registry.predicate::<P>` |
 | `utility_selector` 分支的 `score` | `registry.score::<P>(name, factory)` |
 | `switch` | `registry.switch_key::<K>(key)` |
 | `set_value` | `registry.set_value_key::<T>(key)` |
-| `wait_for_event` | `registry.event_key::<T>(key)` |
+| `wait_for_event` / `wait_for_any_event` | `registry.event_key::<T>(key)`（需要 `Clone + Deserialize`；`wait_for_any_event` 中所有队列必须同为 `T`） |
+| `emit_event` / `on_event` | `registry.event_key::<T>(key)` |
+| `emit_command` | `registry.command_key::<C>(key)`（需要 `Clone + Deserialize`） |
+| `wait_for_broadcast_event` / `wait_for_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)`（需要 `Clone + Deserialize`；`wait_for_any_broadcast_event` 中所有通道必须同为 `T`） |
+| `publish_broadcast_event` / `on_broadcast_event` / `on_any_broadcast_event` | `registry.broadcast_event_key::<T>(key)` |
+| `compare` | `registry.compare_key::<T>(key)` |
+| `compare_keys` | 两个 key 都用 `registry.compare_key::<T>(key)` 注册 |
+| `on_change` / `wait_for_key_change` | `registry.watch_key::<T>(key)` |
+| `expr_*` 标识符 | `registry.expr_key::<T>(key)` |
+| `expr_set_value` 目标 key | `registry.expr_key::<T>(key)`，类型需实现 `ExprConvert` 且支持赋值 |
+| `expr_script` 标识符与目标 key | `registry.expr_key::<T>(key)` |
+| key 别名 | `registry.key_alias("short", "full.key.name")` |
 | `scoped` | `registry.scoped_key(&KEY)`（值类型需 `Clone`） |
 | `contract` | `registry.contract_key(&KEY)` |
 | `subtree` | `registry.subtree(name, factory)` 或 `registry.subtree_with_params::<P>` |
 | `custom` | `registry.custom::<P>(kind, factory)` |
+
+key 别名会在构建期解析到所有接受 key 名称的位置（`switch`、`set_value`、
+`compare`、`wait_for_event`、`wait_for_any_event`、`emit_command`、
+`wait_for_any_broadcast_event`、`on_any_broadcast_event`、广播/定时事件、`scoped`、
+`contract` 与表达式标识符）。别名不能覆盖已有 key 或其他别名。
 
 Factory 每个节点接收一次类型化参数，并返回该节点独立的 tick/condition/score 闭包。
 `condition` 名称同时注册为谓词；不需要 condition 叶子时使用 `predicate`。
@@ -453,8 +550,8 @@ let tree = spec.build_with_resolver(&registry, &resolver)?;
 
 - 解析错误为 `ConfigError`，带可选路径。
 - 构建错误为 `ConfigBuildError`，带路径与类型化的 `ConfigBuildErrorKind`，例如
-  `UnknownAction`、`UnknownSwitchKey`、`UnknownSubtreeTemplate`、`InvalidParams`、
-  `DuplicateNodeId`。
+  `UnknownAction`、`UnknownSwitchKey`、`UnknownCommandKey`、`UnknownAsyncTask`、
+  `UnknownSubtreeTemplate`、`InvalidParams`、`DuplicateNodeId`。
 - `TreeSpec::json_schema()`（`schema` feature）返回 JSON Schema，供编辑器补全与
   外部校验使用。
 - `NodeRegistry::json_schema()`（`schema` feature）在相同 schema 中把已注册的

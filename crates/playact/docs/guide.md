@@ -4,6 +4,7 @@ This is the narrative companion to the [API guide](api.md) and the
 [configuration reference](config.md). It walks through the decisions you make
 when adding `playact` to a game or automation tool: the tick model, state,
 interruption, observability, configuration, persistence, and migrations.
+Breaking-change upgrades are covered in the [migration guide](migration.md).
 
 The complete programs behind the snippets are in
 [`examples/`](../examples); every example runs with `cargo run -p playact
@@ -13,14 +14,14 @@ The complete programs behind the snippets are in
 
 ```toml
 [dependencies]
-playact = "0.2"
+playact = "0.4"
 ```
 
 Enable only the integrations you need:
 
 ```toml
 [dependencies]
-playact = { version = "0.2", features = ["config", "hot-reload", "macros"] }
+playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 ```
 
 The default build uses `std` and has no third-party dependencies. Disable
@@ -28,7 +29,7 @@ default features for a `no_std + alloc` core:
 
 ```toml
 [dependencies]
-playact = { version = "0.2", default-features = false }
+playact = { version = "0.4", default-features = false }
 ```
 
 MSRV is **Rust 1.95** (edition 2024). The full feature list and the modules each
@@ -205,16 +206,68 @@ fn push_command(ctx: &mut Context<'_, World>, command: Command) {
 }
 ```
 
-`Key` is `Copy`, `Send`, and `'static`; there is no runtime string-keyed lookup.
-Two keys with the same name and type share a slot. Wrap names with the `key!`
-macro to namespace them by module:
+`Key` is `Copy`, `Send`, `Sync`, and `'static`; blackboard values must be
+`Send + Sync`. There is no runtime string-keyed lookup. Two keys with the same
+name and type share a slot. Wrap names with the `key!` macro to namespace them
+by module:
 
 ```rust
 static TARGET: Key<u32> = playact::key!("target");
 ```
 
-For state shared by several trees or threads, use `SharedBlackboard` with
-`tick_with_blackboard`; each tree keeps its own node state.
+For state shared by several trees or threads, use `SharedBlackboard`; each tree
+keeps its own node state. Trees ticked on a shared board access it through
+`ctx.with_blackboard` / `ctx.with_blackboard_mut`:
+
+```rust
+use playact::prelude::*;
+
+static HP: Key<i32> = Key::new("combat.hp");
+
+let mut tree = BehaviorTreeBuilder::<()>::new("spend_hp")
+    .action("spend", |ctx| {
+        // Works on both local and shared blackboards.
+        let hp = ctx.with_blackboard(|board| board.get(&HP).copied().unwrap_or(0));
+        ctx.with_blackboard_mut(|board| {
+            board.set(&HP, (hp - 10).max(0));
+        });
+        Status::Success
+    })
+    .build()?;
+
+let shared = SharedBlackboard::new();
+shared.with_mut(|board| {
+    board.set(&HP, 100);
+});
+shared.tick(&mut tree, &mut (), Time::ZERO);
+
+assert_eq!(shared.with(|board| board.get(&HP).copied()), Some(90));
+```
+
+> [!WARNING]
+> Raw `ctx.blackboard()` / `ctx.blackboard_ref()` remain available for local
+> boards, but **panic on a `SharedBlackboard`**. Keep board closures short, do
+> not tick children or re-enter the same board inside a closure, and ensure all
+> blackboard values and listener captures are `Send + Sync`. See the
+> [migration guide](migration.md) for before/after conversions and guard APIs.
+
+For named fields, `#[derive(BlackboardState)]` generates typed keys and
+`write_to` / `read_from` helpers:
+
+```rust
+#[derive(Clone, Debug, PartialEq, playact::BlackboardState)]
+#[blackboard(prefix = "combat")]
+struct CombatState {
+    hp: i32,
+    #[blackboard(rename = "max_hp")]
+    max_hp: i32,
+}
+
+let mut board = Blackboard::new();
+CombatState { hp: 80, max_hp: 100 }.write_to(&mut board);
+assert_eq!(board.get(&CombatState::HP), Some(&80));
+assert_eq!(CombatState::read_from(&board).map(|s| s.hp), Some(80));
+```
 
 ## 6. Time and stateful nodes
 
@@ -228,16 +281,117 @@ tree.tick(&mut world, Time::from_millis(1_000, 16));
 
 Useful stateful decorators:
 
-- `Cooldown`: after a success, blocks the child for a duration.
+- `Cooldown`: after a success by default, blocks the child for a duration; use
+  `CooldownTrigger::Failure` / `Any` (builder `cooldown_on_failure` /
+  `cooldown_on_any`) to trigger on other terminal statuses.
 - `Throttle`: limits terminal results to a quota per time window.
 - `Limiter`: caps terminal results per activation.
 - `Repeat`: runs the child a fixed number of successful times.
 - `Timeout`: fails a Running child after a duration and aborts it.
+- `Delay`, `RetryBackoff`, `RunOnce`, `EntryAction`, `ExitAction`, `StatusMap`:
+  delayed starts, exponential backoff, cached-once execution, entry/exit hooks,
+  and status remapping.
 
 `Cooldown`, `Throttle`, and `Limiter` state is per activation; preemption's
 `abort → reset` clears it. Store the timestamp or quota in a blackboard slot if
 it must survive a branch switch. All of these nodes implement `Node::save_state`,
 so their progress is included in snapshots.
+
+### New node recipes
+
+```rust
+use playact::prelude::*;
+
+// Status mapping + entry/exit hooks.
+let mut tree = BehaviorTreeBuilder::<()>::new("mapped")
+    .status_map(Status::Success, Status::Success, Status::Running, |b| {
+        b.entry_action(
+            |_| Status::Success,
+            |b| {
+                b.exit_action(
+                    |_| Status::Success,
+                    |b| b.action("work", |_| Status::Success),
+                )
+            },
+        )
+    })
+    .build()?;
+```
+
+```rust
+// Declarative events and dynamic commands.
+let tree = BehaviorTreeBuilder::<World>::new("events")
+    .sequence(|b| {
+        b.publish_broadcast_event("signal", SIGNAL, 7_u32)
+            .wait_for_any_event(vec![EVENT_A, EVENT_B])
+            .on_any_broadcast_event(vec![SIGNAL, OTHER_SIGNAL], |b| {
+                b.action("interruptible", |_| Status::Running)
+            })
+            .emit_command_with("attack", &COMMANDS, |ctx| {
+                Command::Attack(ctx.world().target)
+            })
+    })
+    .build()?;
+```
+
+```rust
+// Expression scripts with builtins and control flow.
+use playact::expr::{ExprKeySpec, compile_script};
+use std::sync::Arc;
+
+static HP: Key<i32> = Key::new("combat.hp");
+static LOW: Key<bool> = Key::new("combat.low");
+
+let keys: Vec<Arc<dyn ExprKeySpec>> = vec![Arc::new(HP), Arc::new(LOW)];
+let script = compile_script(
+    r#"
+    if (combat.hp < 30) {
+        combat.hp = clamp(combat.hp + 20, 0, 100);
+        combat.low = true;
+    } else {
+        combat.low = false;
+    }
+    "#,
+    &keys,
+)?;
+```
+
+```rust
+// Async composites: parallel thresholds, race, and timeout.
+use playact::prelude::*;
+use std::time::Duration;
+
+struct ReadyTask;
+impl AsyncTask for ReadyTask {
+    fn poll(&mut self) -> Status {
+        Status::Success
+    }
+    fn cancel(&mut self) {}
+}
+
+fn ready_step() -> AsyncTaskStarter<()> {
+    AsyncTaskStarter::new(|_: &mut Context<'_, ()>| -> Box<dyn AsyncTask> {
+        Box::new(ReadyTask)
+    })
+}
+
+let parallel = BehaviorTreeBuilder::<()>::new("parallel")
+    .async_parallel_with_thresholds(
+        Threshold::Any,
+        Threshold::Any,
+        vec![ready_step(), ready_step()],
+    )
+    .build()?;
+let race = BehaviorTreeBuilder::<()>::new("race")
+    .async_race(vec![ready_step(), ready_step()])
+    .build()?;
+let timeout = BehaviorTreeBuilder::<()>::new("timeout")
+    .async_timeout(Duration::from_millis(500), ready_step())
+    .build()?;
+```
+
+For detailed signatures, config fields, and more complete examples, see
+[API guide §16](api.md#16-runtime-extensions).
 
 ## 7. Debugging and observability
 
@@ -452,6 +606,22 @@ snapshots as untrusted input and validate them at the process boundary.
 [`examples/save_game.rs`](../examples/save_game.rs) demonstrates a full save and
 resume, including the assertion that a completed step is not re-run.
 
+Compare two snapshots without applying them:
+
+```rust
+let diff = old_snapshot.diff(&new_snapshot);
+if !diff.is_empty() {
+    println!("root changed: {}", diff.root_changed);
+    println!("services added/removed/changed: {:?}/{:?}/{:?}",
+        diff.services_added, diff.services_removed, diff.services_changed);
+}
+let id_diff = old_id_snapshot.diff(&new_id_snapshot);
+println!("added ids: {:?}", id_diff.added);
+```
+
+`TreeSnapshot::diff` returns `TreeSnapshotDiff`; `NodeIdSnapshot::diff` returns
+`NodeIdSnapshotDiff` with sorted `added`, `removed`, and `changed` IDs.
+
 ## 10. Migrations
 
 ### 10.1 Configuration schema versions
@@ -497,9 +667,15 @@ reinterpret them.
 
 ### 10.3 Upgrading playact
 
-- Read [CHANGELOG.md](../CHANGELOG.md) before a major or minor upgrade; it lists
+- Read [CHANGELOG.md](../../../CHANGELOG.md) and the
+  [migration guide](migration.md) before a major or minor upgrade; they cover the
+  per-access shared blackboard lock, `Send + Sync` blackboard/listener bounds, and
   behavior changes such as `RandomSelector` activation semantics, `Switch`
   defaults, the tick step budget, and inspector Host handling.
+- `SharedBlackboard` migration: replace `ctx.blackboard()` / `ctx.blackboard_ref()`
+  in nodes that may run on a shared board with `ctx.with_blackboard` /
+  `ctx.with_blackboard_mut`; do not tick children or re-enter the same board
+  inside a board closure; update non-`Send + Sync` value and listener captures.
 - Cargo features are additive; removing a feature flag deletes the corresponding
   types and methods at compile time, not at runtime.
 - The MSRV is declared in `Cargo.toml` and validated in CI. Check it before

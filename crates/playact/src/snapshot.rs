@@ -38,6 +38,106 @@ pub struct TreeSnapshot {
     pub services: Vec<Option<Vec<u8>>>,
 }
 
+/// Difference between two structural tree snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TreeSnapshotDiff {
+    /// Whether the snapshot format version differs.
+    pub version_changed: bool,
+    /// Whether the root state differs.
+    pub root_changed: bool,
+    /// Service indices present in the newer snapshot but not the older one.
+    pub services_added: Vec<usize>,
+    /// Service indices present in the older snapshot but not the newer one.
+    pub services_removed: Vec<usize>,
+    /// Service indices whose state differs.
+    pub services_changed: Vec<usize>,
+}
+
+impl TreeSnapshotDiff {
+    /// Whether the two snapshots have identical versions, root, and services.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.version_changed
+            && !self.root_changed
+            && self.services_added.is_empty()
+            && self.services_removed.is_empty()
+            && self.services_changed.is_empty()
+    }
+}
+
+impl TreeSnapshot {
+    /// Compares this snapshot with `other` and reports state differences.
+    #[must_use]
+    pub fn diff(&self, other: &Self) -> TreeSnapshotDiff {
+        let mut diff = TreeSnapshotDiff {
+            version_changed: self.version != other.version,
+            root_changed: self.root != other.root,
+            ..TreeSnapshotDiff::default()
+        };
+        let max_services = self.services.len().max(other.services.len());
+        for index in 0..max_services {
+            match (self.services.get(index), other.services.get(index)) {
+                (None, Some(_)) => diff.services_added.push(index),
+                (Some(_), None) => diff.services_removed.push(index),
+                (Some(left), Some(right)) if left != right => diff.services_changed.push(index),
+                _ => {}
+            }
+        }
+        diff
+    }
+}
+
+/// Difference between two ID-keyed node snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NodeIdSnapshotDiff {
+    /// Whether the snapshot format version differs.
+    pub version_changed: bool,
+    /// IDs present in the newer snapshot but not the older one.
+    pub added: Vec<NodeId>,
+    /// IDs present in the older snapshot but not the newer one.
+    pub removed: Vec<NodeId>,
+    /// IDs whose state bytes differ.
+    pub changed: Vec<NodeId>,
+}
+
+impl NodeIdSnapshotDiff {
+    /// Whether the two snapshots have identical versions and node states.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.version_changed
+            && self.added.is_empty()
+            && self.removed.is_empty()
+            && self.changed.is_empty()
+    }
+}
+
+impl NodeIdSnapshot {
+    /// Compares this snapshot with `other` and reports added, removed, and
+    /// changed node IDs in sorted order.
+    #[must_use]
+    pub fn diff(&self, other: &Self) -> NodeIdSnapshotDiff {
+        let mut diff = NodeIdSnapshotDiff {
+            version_changed: self.version != other.version,
+            ..NodeIdSnapshotDiff::default()
+        };
+        for id in self.nodes.keys() {
+            match other.nodes.get(id) {
+                None => diff.removed.push(id.clone()),
+                Some(other_state) if self.nodes[id] != *other_state => {
+                    diff.changed.push(id.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        for id in other.nodes.keys() {
+            if !self.nodes.contains_key(id) {
+                diff.added.push(id.clone());
+            }
+        }
+        diff
+    }
+}
+
 /// Version of the signed snapshot wrapper format.
 #[cfg(feature = "snapshot-serde")]
 pub const SIGNED_SNAPSHOT_VERSION: u32 = 1;
@@ -657,7 +757,16 @@ fn restore_node_by_id<W>(
 }
 
 /// Compact binary encoding/decoding of node state.
-pub(crate) mod state {
+///
+/// Custom nodes can use this module to implement
+/// [`crate::Node::save_own_state`], [`crate::Node::load_own_state`],
+/// [`crate::Node::save_state`], and [`crate::Node::load_state`] without
+/// pulling in a serialization dependency. Implement `Codec` for a custom state
+/// type and call `encode` / `decode`. Built-in codecs cover primitive integers,
+/// `bool`, `usize`, `String`, [`Duration`](core::time::Duration), `Option`,
+/// `Vec`, and tuples up to five elements.
+pub mod state {
+    use alloc::string::String;
     use alloc::vec::Vec;
     use core::time::Duration;
 
@@ -665,13 +774,17 @@ pub(crate) mod state {
     /// triggering huge allocations.
     const MAX_ITEMS: usize = 1 << 20;
 
-    pub(crate) fn encode<T: Codec>(value: &T) -> Vec<u8> {
+    /// Encodes `value` into a new byte buffer.
+    #[must_use]
+    pub fn encode<T: Codec>(value: &T) -> Vec<u8> {
         let mut out = Vec::new();
         value.encode(&mut out);
         out
     }
 
-    pub(crate) fn decode<T: Codec>(bytes: &[u8]) -> Option<T> {
+    /// Decodes a complete value from `bytes`; trailing bytes are rejected.
+    #[must_use]
+    pub fn decode<T: Codec>(bytes: &[u8]) -> Option<T> {
         let mut reader = Reader { bytes, pos: 0 };
         let value = T::decode(&mut reader)?;
         if reader.pos == bytes.len() {
@@ -681,19 +794,24 @@ pub(crate) mod state {
         }
     }
 
-    pub(crate) trait Codec: Sized {
+    /// Binary encoding for one node-state value.
+    pub trait Codec: Sized {
+        /// Appends the wire representation of `self` to `out`.
         fn encode(&self, out: &mut Vec<u8>);
 
+        /// Reads a value from `reader`, returning `None` on invalid input.
         fn decode(reader: &mut Reader<'_>) -> Option<Self>;
     }
 
-    pub(crate) struct Reader<'a> {
+    /// A bounds-checked cursor over encoded state bytes.
+    pub struct Reader<'a> {
         bytes: &'a [u8],
         pos: usize,
     }
 
     impl<'a> Reader<'a> {
-        fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        /// Reads the next `len` bytes.
+        pub fn take(&mut self, len: usize) -> Option<&'a [u8]> {
             let end = self.pos.checked_add(len)?;
             let bytes = self.bytes.get(self.pos..end)?;
             self.pos = end;
@@ -701,19 +819,23 @@ pub(crate) mod state {
         }
 
         /// Bytes left to decode.
-        fn remaining(&self) -> usize {
+        #[must_use]
+        pub fn remaining(&self) -> usize {
             self.bytes.len().saturating_sub(self.pos)
         }
 
-        fn u8(&mut self) -> Option<u8> {
+        /// Reads one byte.
+        pub fn u8(&mut self) -> Option<u8> {
             Some(*self.take(1)?.first()?)
         }
 
-        fn u32(&mut self) -> Option<u32> {
+        /// Reads a little-endian `u32`.
+        pub fn u32(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
         }
 
-        fn u64(&mut self) -> Option<u64> {
+        /// Reads a little-endian `u64`.
+        pub fn u64(&mut self) -> Option<u64> {
             Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
         }
     }
@@ -728,6 +850,17 @@ pub(crate) mod state {
         }
     }
 
+    impl Codec for u16 {
+        fn encode(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.to_le_bytes());
+        }
+
+        fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+            let bytes: [u8; 2] = reader.take(2)?.try_into().ok()?;
+            Some(u16::from_le_bytes(bytes))
+        }
+    }
+
     impl Codec for u32 {
         fn encode(&self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.to_le_bytes());
@@ -735,6 +868,22 @@ pub(crate) mod state {
 
         fn decode(reader: &mut Reader<'_>) -> Option<Self> {
             reader.u32()
+        }
+    }
+
+    impl Codec for String {
+        fn encode(&self, out: &mut Vec<u8>) {
+            (self.len() as u64).encode(out);
+            out.extend_from_slice(self.as_bytes());
+        }
+
+        fn decode(reader: &mut Reader<'_>) -> Option<Self> {
+            let len = usize::try_from(reader.u64()?).ok()?;
+            if len > MAX_ITEMS || len > reader.remaining() {
+                return None;
+            }
+            let bytes = reader.take(len)?;
+            core::str::from_utf8(bytes).ok().map(String::from)
         }
     }
 

@@ -138,6 +138,24 @@ pub struct TreeSpec {
     /// Service nodes run before the root on every tick; defaults to empty.
     #[serde(default)]
     pub services: Vec<SpecNode>,
+    /// Optional per-service schedules; when non-empty its length must match
+    /// `services`. Entries default to running every tick.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_timings: Vec<ServiceTimingSpec>,
+}
+
+/// Optional schedule for one configured service.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTimingSpec {
+    /// Minimum interval between runs in milliseconds; when omitted the service
+    /// runs every tick.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    /// Delay after the first tick before the first run, in milliseconds.
+    #[serde(default)]
+    pub initial_delay_ms: u64,
 }
 
 /// Node description within a configuration.
@@ -234,6 +252,15 @@ pub enum SpecNode {
         #[serde(default)]
         children: Vec<SpecNode>,
     },
+    /// Parallel node whose children must succeed in child order.
+    After {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Child nodes.
+        #[serde(default)]
+        children: Vec<SpecNode>,
+    },
     /// Parallel that accumulates terminal states across ticks.
     MemParallel {
         /// Display name.
@@ -248,6 +275,115 @@ pub enum SpecNode {
         /// Child nodes.
         #[serde(default)]
         children: Vec<SpecNode>,
+    },
+    /// Random sequence with a deterministic seed.
+    RandomSequence {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Deterministic seed.
+        seed: u64,
+        /// Child nodes.
+        #[serde(default)]
+        children: Vec<SpecNode>,
+    },
+    /// Weighted random sequence.
+    WeightedRandomSequence {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Deterministic seed.
+        seed: u64,
+        /// Weights corresponding one-to-one with `children`.
+        #[serde(default)]
+        weights: Vec<u32>,
+        /// Child nodes.
+        #[serde(default)]
+        children: Vec<SpecNode>,
+    },
+    /// Compares a registered typed blackboard key with a fixed value.
+    Compare {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered compare key name.
+        key: String,
+        /// Comparison operator.
+        op: crate::compare::CompareOp,
+        /// Expected right-hand value, deserialized into the key's value type.
+        value: Value,
+    },
+    /// Compares two registered typed blackboard keys.
+    CompareKeys {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered left-hand switch/compare key name.
+        left: String,
+        /// Registered right-hand switch/compare key name.
+        right: String,
+        /// Comparison operator.
+        op: crate::compare::CompareOp,
+    },
+    /// Writes an inline expression result to a registered expression key.
+    ExprSetValue {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered expression destination key name.
+        key: String,
+        /// Expression whose result type must match the key type.
+        expr: String,
+    },
+    /// Condition leaf driven by an inline expression.
+    ExprCondition {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+    },
+    /// Guard driven by an inline expression.
+    ExprGuard {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Repeats the child while an inline expression holds.
+    ExprWhile {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Waits until an inline expression becomes true.
+    ExprWaitUntil {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+    },
+    /// Conditional branch selected by an inline expression.
+    ExprIfThenElse {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Expression that must evaluate to a boolean.
+        expr: String,
+        /// Branch taken when the expression is true.
+        #[serde(rename = "then")]
+        then_branch: Box<SpecNode>,
+        /// Branch taken when the expression is false.
+        #[serde(rename = "else")]
+        else_branch: Box<SpecNode>,
     },
     /// Switches branches by a registered typed blackboard key.
     Switch {
@@ -393,13 +529,16 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
-    /// Cooldown after success.
+    /// Cooldown after a trigger status (success by default).
     Cooldown {
         /// Display name.
         #[serde(default)]
         name: Option<String>,
         /// Cooldown duration (milliseconds).
         duration_ms: u64,
+        /// Which child outcome starts the cooldown; defaults to `success`.
+        #[serde(default)]
+        trigger: crate::decorator::CooldownTrigger,
         /// Child nodes.
         child: Box<SpecNode>,
     },
@@ -462,6 +601,296 @@ pub enum SpecNode {
         /// Registered event key name.
         event: String,
     },
+    /// Waits for the next event from any of several registered event keys.
+    WaitForAnyEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered event key names.
+        events: Vec<String>,
+    },
+    /// Waits for the next event from a registered broadcast event key.
+    WaitForBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key name.
+        event: String,
+    },
+    /// Waits for the next event from any of several registered broadcast keys.
+    WaitForAnyBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key names.
+        events: Vec<String>,
+    },
+    /// Waits until a registered watched key changes.
+    WaitForKeyChange {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered watch key name.
+        key: String,
+    },
+    /// Appends a value to a registered event queue.
+    EmitEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered event key name.
+        event: String,
+        /// Event value deserialized into the key's event type.
+        value: Value,
+    },
+    /// Appends a value to a registered command buffer.
+    EmitCommand {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered command buffer key name.
+        key: String,
+        /// Command value deserialized into the buffer's command type.
+        value: Value,
+    },
+    /// Publishes a value to a registered broadcast event channel.
+    PublishBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key name.
+        event: String,
+        /// Event value deserialized into the key's event type.
+        value: Value,
+    },
+    /// Log leaf with a message and optional level.
+    Log {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Severity level; defaults to `info`.
+        #[serde(default)]
+        level: crate::leaf::LogLevel,
+        /// Message text.
+        message: String,
+    },
+    /// Constant success leaf.
+    Succeed {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Constant failure leaf.
+    Fail {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Leaf that always returns Running.
+    AlwaysRunning {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// No-op success leaf.
+    Noop {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Aborts the child when a registered watched key changes.
+    OnChange {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered watch key name.
+        key: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Aborts the child when a registered predicate value changes.
+    OnConditionChange {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered predicate name.
+        condition: String,
+        /// Predicate parameters.
+        #[serde(default)]
+        params: Value,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Aborts the child when a registered event queue receives an event.
+    OnEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered event key name.
+        event: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Aborts the child when a registered broadcast event arrives.
+    OnBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key name.
+        event: String,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Aborts the child when any listed registered broadcast event arrives.
+    OnAnyBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key names.
+        events: Vec<String>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Delays the first tick of the child by virtual time.
+    Delay {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Delay duration in milliseconds.
+        duration_ms: u64,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Retries failures with exponential virtual-time backoff.
+    RetryBackoff {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Maximum number of attempts.
+        max_attempts: core::num::NonZeroUsize,
+        /// Initial delay between attempts in milliseconds.
+        initial_delay_ms: u64,
+        /// Maximum delay between attempts in milliseconds; defaults to the
+        /// initial delay.
+        #[serde(default)]
+        max_delay_ms: Option<u64>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Runs the child once and caches its terminal status.
+    RunOnce {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Runs a registered action before the child's first tick per activation.
+    EntryAction {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered action name.
+        action: String,
+        /// Action parameters.
+        #[serde(default)]
+        params: Value,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Runs a registered action when the child terminates or is aborted.
+    ExitAction {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered action name.
+        action: String,
+        /// Action parameters.
+        #[serde(default)]
+        params: Value,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Remaps child statuses to configured statuses.
+    StatusMap {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Replacement status for child success.
+        #[serde(default)]
+        success: Option<StatusSpec>,
+        /// Replacement status for child failure.
+        #[serde(default)]
+        failure: Option<StatusSpec>,
+        /// Replacement status for a running child.
+        #[serde(default)]
+        running: Option<StatusSpec>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
+    /// Main child plus optional background child running in parallel.
+    SimpleParallel {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Main child whose status is returned.
+        main: Box<SpecNode>,
+        /// Optional background child aborted when the main child finishes.
+        #[serde(default)]
+        background: Option<Box<SpecNode>>,
+    },
+    /// Async sequence of registered task starters.
+    AsyncSequence {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Async fallback of registered task starters.
+    AsyncFallback {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Async parallel of registered task starters.
+    AsyncParallel {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Success threshold; defaults to `all`.
+        #[serde(default = "default_success_threshold")]
+        success: ThresholdSpec,
+        /// Failure threshold; defaults to `any`.
+        #[serde(default = "default_failure_threshold")]
+        failure: ThresholdSpec,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Async race returning the first terminal task result.
+    AsyncRace {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered task steps.
+        #[serde(default)]
+        tasks: Vec<AsyncTaskStepSpec>,
+    },
+    /// Runs one registered async task with a virtual-time timeout.
+    AsyncTimeout {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Timeout duration in milliseconds.
+        duration_ms: u64,
+        /// Registered task step.
+        task: AsyncTaskStepSpec,
+    },
     /// Writes a fixed value to a registered typed key.
     SetValue {
         /// Display name.
@@ -471,6 +900,14 @@ pub enum SpecNode {
         key: String,
         /// Value deserialized into the key's value type.
         value: Value,
+    },
+    /// Executes a compiled expression script against registered expression keys.
+    ExprScript {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Script source of `key = expression;` statements.
+        script: String,
     },
     /// A registered action.
     Action {
@@ -508,7 +945,8 @@ pub enum SpecNode {
     ///
     /// Inputs are copied from the parent on activation; outputs are copied back
     /// on terminal status. Key names must be registered with
-    /// [`NodeRegistry::scoped_key`].
+    /// [`NodeRegistry::scoped_key`]. `input_mappings` and `output_mappings`
+    /// copy between differently named keys of the same value type.
     Scoped {
         /// Display name.
         #[serde(default)]
@@ -519,6 +957,12 @@ pub enum SpecNode {
         /// Keys copied back to the parent blackboard.
         #[serde(default)]
         outputs: Vec<String>,
+        /// Parent-to-child key name mappings for inputs.
+        #[serde(default)]
+        input_mappings: Vec<KeyMappingSpec>,
+        /// Child-to-parent key name mappings for outputs.
+        #[serde(default)]
+        output_mappings: Vec<KeyMappingSpec>,
         /// Child node.
         child: Box<SpecNode>,
     },
@@ -551,6 +995,9 @@ pub enum SpecNode {
     /// Instantiates a registered code-built subtree template.
     ///
     /// The template must be registered with [`NodeRegistry::subtree`].
+    /// Declaring any of `inputs`/`outputs`/`input_mappings`/`output_mappings`
+    /// wraps the instantiated subtree in a scoped blackboard boundary, passing
+    /// runtime blackboard values through ports.
     Subtree {
         /// Display name.
         #[serde(default)]
@@ -560,6 +1007,18 @@ pub enum SpecNode {
         /// Template parameters.
         #[serde(default)]
         params: Value,
+        /// Keys copied from the parent blackboard into the subtree scope.
+        #[serde(default)]
+        inputs: Vec<String>,
+        /// Keys copied from the subtree scope back to the parent blackboard.
+        #[serde(default)]
+        outputs: Vec<String>,
+        /// Parent-to-child key name mappings for inputs.
+        #[serde(default)]
+        input_mappings: Vec<KeyMappingSpec>,
+        /// Child-to-parent key name mappings for outputs.
+        #[serde(default)]
+        output_mappings: Vec<KeyMappingSpec>,
     },
     /// Custom node.
     Custom {
@@ -584,6 +1043,29 @@ pub enum SpecNode {
     },
 }
 
+/// One async task step in an async composite configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AsyncTaskStepSpec {
+    /// Registered async task name.
+    pub task: String,
+    /// Task parameters.
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// One parent/child key name mapping for a scoped subtree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeyMappingSpec {
+    /// Source key name (parent for inputs, child for outputs).
+    pub from: String,
+    /// Target key name (child for inputs, parent for outputs).
+    pub to: String,
+}
+
 /// One branch of a configured `utility_selector`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -594,8 +1076,41 @@ pub struct UtilityBranchSpec {
     /// Score parameters.
     #[serde(default)]
     pub params: Value,
+    /// Optional normalization curve applied to the score.
+    #[serde(default)]
+    pub curve: Option<crate::composite::UtilityCurve>,
+    /// Score weight; defaults to 1.0.
+    #[serde(default = "default_weight")]
+    pub weight: f32,
     /// Child node.
     pub child: Box<SpecNode>,
+}
+
+fn default_weight() -> f32 {
+    1.0
+}
+
+/// The three node statuses as named in configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSpec {
+    /// Success status.
+    Success,
+    /// Failure status.
+    Failure,
+    /// Running status.
+    Running,
+}
+
+impl From<StatusSpec> for crate::status::Status {
+    fn from(value: StatusSpec) -> Self {
+        match value {
+            StatusSpec::Success => Self::Success,
+            StatusSpec::Failure => Self::Failure,
+            StatusSpec::Running => Self::Running,
+        }
+    }
 }
 
 /// Parallel threshold in a configuration.
@@ -630,8 +1145,11 @@ impl SpecNode {
             | Self::ReactiveSelector { children, .. }
             | Self::RandomSelector { children, .. }
             | Self::WeightedRandomSelector { children, .. }
+            | Self::RandomSequence { children, .. }
+            | Self::WeightedRandomSequence { children, .. }
             | Self::Parallel { children, .. }
             | Self::Race { children, .. }
+            | Self::After { children, .. }
             | Self::MemParallel { children, .. }
             | Self::Custom { children, .. } => children
                 .iter()
@@ -651,12 +1169,31 @@ impl SpecNode {
                 }
                 entries
             }
+            Self::SimpleParallel {
+                main, background, ..
+            } => {
+                let mut entries = vec![(String::from("main"), main.as_ref())];
+                if let Some(background) = background {
+                    entries.push((String::from("background"), background.as_ref()));
+                }
+                entries
+            }
+            Self::AsyncSequence { .. }
+            | Self::AsyncFallback { .. }
+            | Self::AsyncParallel { .. }
+            | Self::AsyncRace { .. }
+            | Self::AsyncTimeout { .. } => Vec::new(),
             Self::UtilitySelector { branches, .. } => branches
                 .iter()
                 .enumerate()
                 .map(|(index, branch)| (format!("branches[{index}].child"), branch.child.as_ref()))
                 .collect(),
             Self::IfThenElse {
+                then_branch,
+                else_branch,
+                ..
+            }
+            | Self::ExprIfThenElse {
                 then_branch,
                 else_branch,
                 ..
@@ -680,11 +1217,42 @@ impl SpecNode {
             | Self::Probability { child, .. }
             | Self::Identified { child, .. }
             | Self::Scoped { child, .. }
-            | Self::Contract { child, .. } => vec![(String::from("child"), child.as_ref())],
+            | Self::Contract { child, .. }
+            | Self::ExprGuard { child, .. }
+            | Self::ExprWhile { child, .. }
+            | Self::OnChange { child, .. }
+            | Self::OnConditionChange { child, .. }
+            | Self::OnEvent { child, .. }
+            | Self::OnBroadcastEvent { child, .. }
+            | Self::OnAnyBroadcastEvent { child, .. }
+            | Self::Delay { child, .. }
+            | Self::RetryBackoff { child, .. }
+            | Self::RunOnce { child, .. }
+            | Self::EntryAction { child, .. }
+            | Self::ExitAction { child, .. }
+            | Self::StatusMap { child, .. } => vec![(String::from("child"), child.as_ref())],
             Self::Wait { .. }
             | Self::WaitUntil { .. }
             | Self::WaitForEvent { .. }
+            | Self::WaitForAnyEvent { .. }
+            | Self::WaitForBroadcastEvent { .. }
+            | Self::WaitForAnyBroadcastEvent { .. }
+            | Self::WaitForKeyChange { .. }
+            | Self::EmitEvent { .. }
+            | Self::EmitCommand { .. }
+            | Self::PublishBroadcastEvent { .. }
             | Self::SetValue { .. }
+            | Self::Compare { .. }
+            | Self::CompareKeys { .. }
+            | Self::ExprSetValue { .. }
+            | Self::ExprScript { .. }
+            | Self::Log { .. }
+            | Self::Succeed { .. }
+            | Self::Fail { .. }
+            | Self::AlwaysRunning { .. }
+            | Self::Noop { .. }
+            | Self::ExprCondition { .. }
+            | Self::ExprWaitUntil { .. }
             | Self::Action { .. }
             | Self::Condition { .. }
             | Self::TryAction { .. }

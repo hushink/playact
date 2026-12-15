@@ -11,21 +11,34 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 #[cfg(feature = "std")]
-use crate::async_action::{AsyncAction, AsyncTask};
+use crate::async_action::{
+    AsyncAction, AsyncFallback, AsyncParallel, AsyncRace, AsyncSequence, AsyncTask,
+    AsyncTaskStarter, AsyncTimeout,
+};
 use crate::blackboard::Key;
+use crate::command::CommandBuffer;
+use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector,
+    After, IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence,
+    ReactiveSelector, ReactiveSequence, Selector, Sequence, SimpleParallel, Switch, Threshold,
+    UtilityChild, UtilitySelector, WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::context::Context;
+use crate::contract::{KeySpec, SubtreeContract};
 use crate::decorator::{
-    AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, Probability, Repeat, Retry,
-    Throttle, Timeout, UntilFailure, UntilSuccess, While,
+    AlwaysFail, AlwaysSucceed, Cooldown, CooldownTrigger, Delay, EntryAction, ExitAction, Guard,
+    Inverter, Limiter, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange, OnConditionChange, OnEvent,
+    Probability, Repeat, Retry, RetryBackoff, RunOnce, StatusMap, Throttle, Timeout, UntilFailure,
+    UntilSuccess, While,
 };
 use crate::error::BuildError;
-use crate::event::EventKey;
-use crate::leaf::{Action, Condition, SetValue, TryAction, Wait, WaitForEvent, WaitUntil};
+use crate::event::{BroadcastEventKey, EventKey};
+use crate::expr::{CompiledExpr, CompiledScript, ExprConvert, ExprScript, ExprSetValue};
+use crate::leaf::{
+    Action, AlwaysRunning, Condition, EmitCommand, EmitCommandWith, EmitEvent, Fail, Log, LogLevel,
+    Noop, PublishBroadcastEvent, SetValue, Succeed, TryAction, Wait, WaitForAnyBroadcastEvent,
+    WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+};
 use crate::node::{BoxedNode, IdentifiedNode, NodeId};
 use crate::scope::{ScopedKeySpec, ScopedSubtree};
 use crate::status::Status;
@@ -193,6 +206,25 @@ where
         self.push_node(Box::new(Action::new(name, f)))
     }
 
+    /// Appends a closure action whose captured state participates in snapshots.
+    ///
+    /// `save` returns the closure's state bytes; `load` restores them and
+    /// returns whether the bytes were accepted. See [`Action::with_state`].
+    pub fn action_with_state<F, Sv, Ld>(
+        self,
+        name: impl Into<String>,
+        f: F,
+        save: Sv,
+        load: Ld,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+        Sv: Fn() -> Vec<u8> + Send + 'static,
+        Ld: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.push_node(Box::new(Action::new(name, f).with_state(save, load)))
+    }
+
     /// Appends a fallible action.
     ///
     /// On `Err`, the error is reported through the installed tracer and the
@@ -203,6 +235,24 @@ where
         E: core::fmt::Display + Send + 'static,
     {
         self.push_node(Box::new(TryAction::new(name, f)))
+    }
+
+    /// Appends a fallible action whose captured state participates in
+    /// snapshots; see [`TryAction::with_state`].
+    pub fn try_action_with_state<F, E, Sv, Ld>(
+        self,
+        name: impl Into<String>,
+        f: F,
+        save: Sv,
+        load: Ld,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Result<Status, E> + Send + 'static,
+        E: core::fmt::Display + Send + 'static,
+        Sv: Fn() -> Vec<u8> + Send + 'static,
+        Ld: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.push_node(Box::new(TryAction::new(name, f).with_state(save, load)))
     }
 
     /// Appends an async/remote action.
@@ -216,6 +266,84 @@ where
         F: for<'a> FnMut(&mut Context<'a, W>) -> Box<dyn AsyncTask> + Send + 'static,
     {
         self.push_node(Box::new(AsyncAction::new(name, start)))
+    }
+
+    /// Appends an async/remote action with snapshot state hooks.
+    #[cfg(feature = "std")]
+    pub fn async_action_with_state<F, Sv, Ld>(
+        self,
+        name: impl Into<String>,
+        start: F,
+        save: Sv,
+        load: Ld,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Box<dyn AsyncTask> + Send + 'static,
+        Sv: Fn() -> Vec<u8> + Send + 'static,
+        Ld: FnMut(&[u8]) -> bool + Send + 'static,
+    {
+        self.push_node(Box::new(
+            AsyncAction::new(name, start).with_state(save, load),
+        ))
+    }
+
+    /// Appends an async sequence of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_sequence(
+        self,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncSequence::new(steps)))
+    }
+
+    /// Appends an async fallback of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_fallback(
+        self,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncFallback::new(steps)))
+    }
+
+    /// Appends an async parallel of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_parallel(
+        self,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncParallel::new(steps)))
+    }
+
+    /// Appends an async parallel with custom success and failure thresholds.
+    #[cfg(feature = "std")]
+    pub fn async_parallel_with_thresholds(
+        self,
+        success: Threshold,
+        failure: Threshold,
+        steps: Vec<AsyncTaskStarter<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        match AsyncParallel::try_new(steps, success, failure) {
+            Ok(node) => self.push_node(Box::new(node)),
+            Err(error) => self
+                .push_node(Box::new(Noop::<W>::new()))
+                .set_error(Some(error)),
+        }
+    }
+
+    /// Appends an async race of task starters.
+    #[cfg(feature = "std")]
+    pub fn async_race(self, steps: Vec<AsyncTaskStarter<W>>) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncRace::new(steps)))
+    }
+
+    /// Appends an async timeout around one task starter.
+    #[cfg(feature = "std")]
+    pub fn async_timeout(
+        self,
+        duration: Duration,
+        step: AsyncTaskStarter<W>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AsyncTimeout::new(duration, step)))
     }
 
     /// Appends a read-only condition.
@@ -246,9 +374,104 @@ where
     /// Appends a leaf that waits for the next event of a typed event queue.
     pub fn wait_for_event<T>(self, key: EventKey<T>) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: Send + 'static,
+        T: Send + Sync + 'static,
     {
         self.push_node(Box::new(WaitForEvent::new(key)))
+    }
+
+    /// Appends a leaf that waits for the next event from any of several typed
+    /// event queues.
+    pub fn wait_for_any_event<T>(self, keys: Vec<EventKey<T>>) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForAnyEvent::new(keys)))
+    }
+
+    /// Appends a leaf that waits until the typed blackboard key changes.
+    pub fn wait_for_key_change<T>(self, key: &Key<T>) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForKeyChange::new(key)))
+    }
+
+    /// Appends a leaf that pushes a value to a typed event queue.
+    pub fn emit_event<T>(
+        self,
+        name: impl Into<String>,
+        key: EventKey<T>,
+        event: T,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(EmitEvent::new(name, key, event)))
+    }
+
+    /// Appends a leaf that pushes a cloned command to a typed blackboard
+    /// command buffer.
+    pub fn emit_command<C>(
+        self,
+        name: impl Into<String>,
+        key: &Key<CommandBuffer<C>>,
+        command: C,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        C: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(EmitCommand::new(name, key, command)))
+    }
+
+    /// Appends a leaf that generates a command from the context on every tick
+    /// and pushes it to a typed blackboard command buffer.
+    pub fn emit_command_with<C, F>(
+        self,
+        name: impl Into<String>,
+        key: &Key<CommandBuffer<C>>,
+        make: F,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        C: Send + Sync + 'static,
+        F: for<'a> FnMut(&mut Context<'a, W>) -> C + Send + 'static,
+    {
+        self.push_node(Box::new(EmitCommandWith::new(name, key, make)))
+    }
+
+    /// Appends a leaf that publishes a value to a broadcast event channel.
+    pub fn publish_broadcast_event<T>(
+        self,
+        name: impl Into<String>,
+        key: BroadcastEventKey<T>,
+        event: T,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(PublishBroadcastEvent::new(name, key, event)))
+    }
+
+    /// Appends a leaf that waits for the next event on a broadcast channel.
+    pub fn wait_for_broadcast_event<T>(
+        self,
+        key: BroadcastEventKey<T>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForBroadcastEvent::new(key)))
+    }
+
+    /// Appends a leaf that waits for the next event on any of several broadcast
+    /// channels.
+    pub fn wait_for_any_broadcast_event<T>(
+        self,
+        keys: Vec<BroadcastEventKey<T>>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForAnyBroadcastEvent::new(keys)))
     }
 
     /// Appends a leaf that writes a fixed value to the blackboard on every
@@ -260,9 +483,200 @@ where
         value: T,
     ) -> BehaviorTreeBuilder<W, S::Next>
     where
-        T: Clone + Send + 'static,
+        T: Clone + Send + Sync + 'static,
     {
         self.push_node(Box::new(SetValue::<W, T>::new(name, key, value)))
+    }
+
+    /// Appends a leaf that compares a typed blackboard value with a fixed
+    /// value.
+    ///
+    /// Returns `Success` when the comparison holds and `Failure` when it does
+    /// not or when the key is missing.
+    pub fn compare<T>(
+        self,
+        name: impl Into<String>,
+        key: &Key<T>,
+        op: CompareOp,
+        expected: T,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: PartialOrd + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(Compare::new(name, key, op, expected)))
+    }
+
+    /// Appends a leaf that compares two typed blackboard keys.
+    pub fn compare_keys<T>(
+        self,
+        name: impl Into<String>,
+        left: &Key<T>,
+        right: &Key<T>,
+        op: CompareOp,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: PartialOrd + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(CompareKeys::new(name, left, right, op)))
+    }
+
+    /// Appends a leaf that compiles a boolean expression against the context
+    /// blackboard; evaluation errors count as `false`.
+    pub fn expr_condition(
+        self,
+        name: impl Into<String>,
+        expr: CompiledExpr,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Condition::new(
+            name,
+            move |ctx: &Context<'_, W>| {
+                ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+            },
+        )))
+    }
+
+    /// Appends a leaf that waits until an expression evaluates to `true`.
+    pub fn expr_wait_until(
+        self,
+        name: impl Into<String>,
+        expr: CompiledExpr,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(WaitUntil::new(
+            name,
+            move |ctx: &Context<'_, W>| {
+                ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+            },
+        )))
+    }
+
+    /// Appends a leaf that writes an expression result to a typed key.
+    ///
+    /// Type mismatches or non-assignable destination types are reported by
+    /// [`BehaviorTreeBuilder::build`].
+    pub fn expr_set_value<T>(
+        self,
+        name: impl Into<String>,
+        key: &Key<T>,
+        expr: CompiledExpr,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: ExprConvert + Send + Sync + 'static,
+    {
+        if !T::supports_set() {
+            return self.push_node(Box::new(Noop::new())).set_error(Some(
+                BuildError::ExpressionNotAssignable { key: key.name() },
+            ));
+        }
+        if expr.result_type() != T::expr_type() {
+            return self.push_node(Box::new(Noop::new())).set_error(Some(
+                BuildError::ExpressionTypeMismatch {
+                    expected: T::expr_type().as_str(),
+                    found: expr.result_type().as_str(),
+                },
+            ));
+        }
+        match ExprSetValue::new(name, expr, key) {
+            Ok(node) => self.push_node(Box::new(node)),
+            Err(_) => self.push_node(Box::new(Noop::new())).set_error(Some(
+                BuildError::ExpressionNotAssignable { key: key.name() },
+            )),
+        }
+    }
+
+    /// Appends a leaf that executes a compiled expression script.
+    pub fn expr_script(
+        self,
+        name: impl Into<String>,
+        script: CompiledScript,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(ExprScript::new(name, script)))
+    }
+
+    /// Runs the child only while an expression evaluates to `true`.
+    pub fn expr_guard(
+        self,
+        expr: CompiledExpr,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Guard::new(
+                move |ctx: &Context<'_, W>| {
+                    ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+                },
+                child,
+            ))
+        })
+    }
+
+    /// Repeats the child while an expression evaluates to `true`.
+    pub fn expr_while_do(
+        self,
+        expr: CompiledExpr,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(While::new(
+                move |ctx: &Context<'_, W>| {
+                    ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+                },
+                child,
+            ))
+        })
+    }
+
+    /// Selects the then/else branch using an expression.
+    pub fn expr_if_then_else(
+        self,
+        expr: CompiledExpr,
+        then_branch: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+        else_branch: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.if_then_else(
+            move |ctx: &Context<'_, W>| {
+                ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+            },
+            then_branch,
+            else_branch,
+        )
+    }
+
+    /// Appends a leaf that logs a message and returns `Success`.
+    pub fn log(
+        self,
+        name: impl Into<String>,
+        message: impl Into<String>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Log::new(name, message)))
+    }
+
+    /// Appends a leaf that logs a message at an explicit level.
+    pub fn log_with_level(
+        self,
+        name: impl Into<String>,
+        level: LogLevel,
+        message: impl Into<String>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Log::new(name, message).with_level(level)))
+    }
+
+    /// Appends a leaf that always succeeds.
+    pub fn succeed(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Succeed::new()))
+    }
+
+    /// Appends a leaf that always fails.
+    pub fn fail(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Fail::new()))
+    }
+
+    /// Appends a leaf that always returns `Running`.
+    pub fn always_running(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AlwaysRunning::new()))
+    }
+
+    /// Appends a no-op leaf that always succeeds.
+    pub fn noop(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Noop::new()))
     }
 
     /// Appends a pre-built custom node or subtree.
@@ -397,6 +811,39 @@ where
         self.push_node(Box::new(WeightedRandomSelector::new(children, seed)))
     }
 
+    /// Appends a simple parallel composite (main child + optional background).
+    pub fn simple_parallel(
+        self,
+        main: BoxedNode<W>,
+        background: Option<BoxedNode<W>>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(SimpleParallel::new(main, background)))
+    }
+
+    /// Opens a random sequence node with memory.
+    pub fn random_sequence<S2>(
+        self,
+        seed: u64,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, S2>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        S2: BuilderState,
+    {
+        let branch = f(BehaviorTreeBuilder::branch());
+        let (children, error) = branch.into_parts();
+        self.push_node(Box::new(RandomSequence::new(children, seed)))
+            .set_error(error)
+    }
+
+    /// Appends a weighted random sequence node.
+    pub fn weighted_random_sequence(
+        self,
+        children: Vec<WeightedChild<W>>,
+        seed: u64,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(WeightedRandomSequence::new(children, seed)))
+    }
+
     /// Appends a utility selector node.
     ///
     /// Scoring closures cannot be expressed through a builder closure, so this
@@ -476,6 +923,63 @@ where
         });
 
         self.push_node(Box::new(IfThenElse::new(condition, then_child, else_child)))
+            .set_error(error)
+    }
+
+    /// Appends a switch node selecting among pre-built branches by a typed
+    /// blackboard key.
+    ///
+    /// Duplicate branch values are reported as [`BuildError::DuplicateSwitchKey`].
+    pub fn switch<K>(
+        self,
+        name: impl Into<String>,
+        key: &Key<K>,
+        branches: Vec<(K, BoxedNode<W>)>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        K: Clone + PartialEq + Send + Sync + 'static,
+    {
+        match Switch::try_new(name, key, branches) {
+            Ok(node) => self.push_node(Box::new(node)),
+            Err(error) => {
+                let placeholder = Switch::new("Switch", key, Vec::new());
+                self.push_node(Box::new(placeholder)).set_error(Some(error))
+            }
+        }
+    }
+
+    /// Like [`BehaviorTreeBuilder::switch`], with a default branch.
+    pub fn switch_with_default<K>(
+        self,
+        name: impl Into<String>,
+        key: &Key<K>,
+        branches: Vec<(K, BoxedNode<W>)>,
+        default: BoxedNode<W>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        K: Clone + PartialEq + Send + Sync + 'static,
+    {
+        match Switch::try_new(name, key, branches) {
+            Ok(node) => self.push_node(Box::new(node.with_default(default))),
+            Err(error) => {
+                let placeholder = Switch::new("Switch", key, Vec::new());
+                self.push_node(Box::new(placeholder)).set_error(Some(error))
+            }
+        }
+    }
+
+    /// Opens an `After` node: children tick in parallel but must succeed in
+    /// child order.
+    pub fn after<S2>(
+        self,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, S2>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        S2: BuilderState,
+    {
+        let branch = f(BehaviorTreeBuilder::branch());
+        let (children, error) = branch.into_parts();
+        self.push_node(Box::new(After::new(children)))
             .set_error(error)
     }
 
@@ -626,6 +1130,85 @@ where
         self.decorator(f, move |child| Box::new(Cooldown::new(duration, child)))
     }
 
+    /// Cooldown after failure.
+    pub fn cooldown_on_failure(
+        self,
+        duration: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Cooldown::new(duration, child).with_trigger(CooldownTrigger::Failure))
+        })
+    }
+
+    /// Cooldown after any terminal status, whether success or failure.
+    pub fn cooldown_on_any(
+        self,
+        duration: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Cooldown::new(duration, child).with_trigger(CooldownTrigger::Any))
+        })
+    }
+
+    /// Cooldown after the configured trigger status.
+    pub fn cooldown_with_trigger(
+        self,
+        duration: Duration,
+        trigger: CooldownTrigger,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Cooldown::new(duration, child).with_trigger(trigger))
+        })
+    }
+
+    /// Runs an entry action before the wrapped child's first tick in each
+    /// activation; see [`EntryAction`].
+    pub fn entry_action<F>(
+        self,
+        entry: F,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+    {
+        self.decorator(f, move |child| Box::new(EntryAction::new(entry, child)))
+    }
+
+    /// Runs an exit action when the wrapped child terminates or is aborted; see
+    /// [`ExitAction`].
+    pub fn exit_action<F>(
+        self,
+        exit: F,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
+    {
+        self.decorator(f, move |child| Box::new(ExitAction::new(exit, child)))
+    }
+
+    /// Remaps each child status through the given success/failure/running
+    /// table; see [`StatusMap`].
+    pub fn status_map(
+        self,
+        success: Status,
+        failure: Status,
+        running: Status,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(
+                StatusMap::new(child)
+                    .map_success(success)
+                    .map_failure(failure)
+                    .map_running(running),
+            )
+        })
+    }
+
     /// Enforces a timeout on the running child.
     pub fn timeout(
         self,
@@ -652,6 +1235,141 @@ where
         f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
     ) -> BehaviorTreeBuilder<W, S::Next> {
         self.decorator(f, move |child| Box::new(Throttle::new(window, max, child)))
+    }
+
+    /// Aborts the running child when a predicate value changes; see
+    /// [`OnConditionChange`].
+    pub fn on_condition_change<F>(
+        self,
+        predicate: F,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
+    {
+        self.decorator(f, move |child| {
+            Box::new(OnConditionChange::new(predicate, child))
+        })
+    }
+
+    /// Aborts the running child when an event queue receives an event.
+    pub fn on_event<T>(
+        self,
+        key: EventKey<T>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.decorator(f, move |child| Box::new(OnEvent::new(key, child)))
+    }
+
+    /// Aborts the running child when a broadcast event arrives.
+    pub fn on_broadcast_event<T>(
+        self,
+        key: BroadcastEventKey<T>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.decorator(f, move |child| Box::new(OnBroadcastEvent::new(key, child)))
+    }
+
+    /// Aborts the running child when an event arrives on any of several
+    /// broadcast channels.
+    pub fn on_any_broadcast_event<T>(
+        self,
+        keys: Vec<BroadcastEventKey<T>>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.decorator(f, move |child| {
+            Box::new(OnAnyBroadcastEvent::new(keys, child))
+        })
+    }
+
+    /// Delays the first tick of the child by a virtual-time duration.
+    pub fn delay(
+        self,
+        duration: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| Box::new(Delay::new(duration, child)))
+    }
+
+    /// Retries failed children with exponential virtual-time backoff.
+    pub fn retry_backoff(
+        self,
+        max_attempts: core::num::NonZeroUsize,
+        initial_delay: Duration,
+        max_delay: Duration,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(RetryBackoff::new(
+                max_attempts,
+                initial_delay,
+                max_delay,
+                child,
+            ))
+        })
+    }
+
+    /// Runs the child once and caches its terminal status until reset.
+    pub fn run_once(
+        self,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, |child| Box::new(RunOnce::new(child)))
+    }
+
+    /// Aborts the running child when `key` changes; see [`OnChange`].
+    pub fn on_change<T>(
+        self,
+        key: &Key<T>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        let key = *key;
+        self.decorator(f, move |child| {
+            Box::new(OnChange::new("OnChange", &key, child))
+        })
+    }
+
+    /// Wraps a subtree in a contract: required keys must exist before each
+    /// activation, and provided keys are cleared on activation/abort.
+    pub fn contract<const N: usize, const M: usize>(
+        self,
+        name: impl Into<String>,
+        required: [&'static dyn KeySpec; N],
+        provided: [&'static dyn KeySpec; M],
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            let mut node = SubtreeContract::new(name, child);
+            for key in required {
+                node = node.require(key);
+            }
+            for key in provided {
+                node = node.provide(key);
+            }
+            Box::new(node)
+        })
+    }
+
+    /// Wraps a child branch and assigns it a stable [`NodeId`].
+    pub fn identified(
+        self,
+        id: impl Into<NodeId>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        let id = id.into();
+        self.decorator(f, move |child| Box::new(IdentifiedNode::new(id, child)))
     }
 
     /// Wraps a subtree in a private blackboard.

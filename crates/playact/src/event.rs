@@ -8,7 +8,7 @@
 use alloc::collections::VecDeque;
 use core::fmt;
 
-use crate::blackboard::Key;
+use crate::blackboard::{Blackboard, Key};
 use crate::context::Context;
 
 /// A FIFO queue of events of one type.
@@ -91,11 +91,11 @@ impl<T> EventQueue<T> {
 /// Create one with [`EventKey::new`] or the [`event_key!`](crate::event_key)
 /// macro and store it in a `static`. Producers call [`EventKey::push`]; wait
 /// nodes consume events in FIFO order.
-pub struct EventKey<T: Send + 'static> {
+pub struct EventKey<T: Send + Sync + 'static> {
     key: Key<EventQueue<T>>,
 }
 
-impl<T: Send + 'static> EventKey<T> {
+impl<T: Send + Sync + 'static> EventKey<T> {
     /// Creates an event key from a `'static` name.
     pub const fn new(name: &'static str) -> Self {
         Self {
@@ -111,9 +111,12 @@ impl<T: Send + 'static> EventKey<T> {
 
     /// Appends an event to the queue, creating the queue on first use.
     pub fn push<W>(&self, ctx: &mut Context<'_, W>, event: T) {
-        ctx.blackboard()
-            .get_or_insert_with(&self.key, EventQueue::new)
-            .push(event);
+        ctx.with_blackboard_mut(|board| {
+            board
+                .get_or_insert_with(&self.key, EventQueue::new)
+                .push(event);
+            board.notify_wake();
+        });
     }
 
     /// Replaces the queue with a bounded one, dropping the oldest event when
@@ -122,21 +125,24 @@ impl<T: Send + 'static> EventKey<T> {
     /// Call this during setup when a producer may outpace its consumer; the
     /// default queue is unbounded.
     pub fn init_bounded<W>(&self, ctx: &mut Context<'_, W>, capacity: usize) {
-        ctx.blackboard()
-            .set(&self.key, EventQueue::bounded(capacity));
+        ctx.with_blackboard_mut(|board| {
+            board.set(&self.key, EventQueue::bounded(capacity));
+        });
     }
 
     /// Removes the oldest event, if any.
     pub fn pop<W>(&self, ctx: &mut Context<'_, W>) -> Option<T> {
-        ctx.blackboard().get_mut(&self.key)?.pop()
+        ctx.with_blackboard_mut(|board| board.get_mut(&self.key)?.pop())
+    }
+
+    pub(crate) fn pop_from(&self, board: &mut Blackboard) -> Option<T> {
+        board.get_mut(&self.key)?.pop()
     }
 
     /// Number of queued events.
     #[must_use]
     pub fn len<W>(&self, ctx: &Context<'_, W>) -> usize {
-        ctx.blackboard_ref()
-            .get(&self.key)
-            .map_or(0, EventQueue::len)
+        ctx.with_blackboard(|board| board.get(&self.key).map_or(0, EventQueue::len))
     }
 
     /// Whether the queue is empty.
@@ -147,25 +153,225 @@ impl<T: Send + 'static> EventKey<T> {
 
     /// Drops all queued events.
     pub fn clear<W>(&self, ctx: &mut Context<'_, W>) {
-        if let Some(queue) = ctx.blackboard().get_mut(&self.key) {
-            queue.clear();
-        }
+        ctx.with_blackboard_mut(|board| {
+            if let Some(queue) = board.get_mut(&self.key) {
+                queue.clear();
+            }
+        });
     }
 }
 
-impl<T: Send + 'static> Clone for EventKey<T> {
+impl<T: Send + Sync + 'static> Clone for EventKey<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<T: Send + 'static> Copy for EventKey<T> {}
+impl<T: Send + Sync + 'static> Copy for EventKey<T> {}
 
-impl<T: Send + 'static> fmt::Debug for EventKey<T> {
+impl<T: Send + Sync + 'static> fmt::Debug for EventKey<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventKey")
             .field("name", &self.name())
             .field("type", &core::any::type_name::<T>())
+            .finish()
+    }
+}
+
+struct BroadcastChannel<T> {
+    events: VecDeque<(u64, T)>,
+    next_seq: u64,
+    capacity: Option<usize>,
+}
+
+impl<T> Default for BroadcastChannel<T> {
+    fn default() -> Self {
+        Self {
+            events: VecDeque::new(),
+            next_seq: 0,
+            capacity: None,
+        }
+    }
+}
+
+impl<T> BroadcastChannel<T> {
+    fn push(&mut self, event: T) {
+        if let Some(capacity) = self.capacity
+            && self.events.len() >= capacity
+        {
+            self.events.pop_front();
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.events.push_back((seq, event));
+    }
+}
+
+/// A typed key for a broadcast event channel.
+///
+/// Unlike [`EventKey`]'s consuming queue, a broadcast channel keeps events (up
+/// to an optional capacity) and each [`EventSubscription`] maintains its own
+/// cursor. Multiple nodes can therefore wait for and observe the same event
+/// stream without competing. New subscriptions start after events that were
+/// already published.
+pub struct BroadcastEventKey<T: Clone + Send + Sync + 'static> {
+    key: Key<BroadcastChannel<T>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> BroadcastEventKey<T> {
+    /// Creates a broadcast event key from a `'static` name.
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            key: Key::new(name),
+        }
+    }
+
+    /// The key's static name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        Key::name(self.key)
+    }
+
+    /// Publishes an event to every current and future subscriber.
+    pub fn publish<W>(&self, ctx: &mut Context<'_, W>, event: T) {
+        ctx.with_blackboard_mut(|board| {
+            board
+                .get_or_insert_with(&self.key, BroadcastChannel::default)
+                .push(event);
+            board.notify_wake();
+        });
+    }
+
+    /// Sets a bounded capacity, dropping the oldest events when full.
+    ///
+    /// Calling this replaces the stored channel; existing subscriptions keep
+    /// their sequence cursor and skip dropped events.
+    pub fn init_bounded<W>(&self, ctx: &mut Context<'_, W>, capacity: usize) {
+        let channel = BroadcastChannel {
+            events: VecDeque::new(),
+            next_seq: 0,
+            capacity: Some(capacity.max(1)),
+        };
+        ctx.with_blackboard_mut(|board| board.set(&self.key, channel));
+    }
+
+    /// Subscribes from the current tail: only future events are delivered.
+    #[must_use]
+    pub fn subscribe<W>(&self, ctx: &Context<'_, W>) -> EventSubscription<T> {
+        let next_seq =
+            ctx.with_blackboard(|board| board.get(&self.key).map_or(0, |channel| channel.next_seq));
+        EventSubscription {
+            key: Self { key: self.key },
+            next_seq,
+        }
+    }
+
+    /// Discards all retained events without resetting the next sequence number.
+    pub fn clear<W>(&self, ctx: &mut Context<'_, W>) {
+        ctx.with_blackboard_mut(|board| {
+            if let Some(channel) = board.get_mut(&self.key) {
+                channel.events.clear();
+            }
+        });
+    }
+
+    /// Number of events currently retained by the channel.
+    #[must_use]
+    pub fn retained<W>(&self, ctx: &Context<'_, W>) -> usize {
+        ctx.with_blackboard(|board| {
+            board
+                .get(&self.key)
+                .map_or(0, |channel| channel.events.len())
+        })
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Clone for BroadcastEventKey<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Copy for BroadcastEventKey<T> {}
+
+impl<T: Clone + Send + Sync + 'static> fmt::Debug for BroadcastEventKey<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BroadcastEventKey")
+            .field("name", &self.name())
+            .finish()
+    }
+}
+
+/// An independent cursor over a [`BroadcastEventKey`]'s event stream.
+///
+/// The subscription does not consume events from other subscribers. If a
+/// bounded channel drops events that this subscriber has not read yet, the
+/// cursor skips forward to the oldest retained event.
+pub struct EventSubscription<T: Clone + Send + Sync + 'static> {
+    key: BroadcastEventKey<T>,
+    next_seq: u64,
+}
+
+impl<T: Clone + Send + Sync + 'static> EventSubscription<T> {
+    /// Returns the next unread event, if any.
+    pub fn next<W>(&mut self, ctx: &Context<'_, W>) -> Option<T> {
+        let key = self.key.key;
+        ctx.with_blackboard(|board| {
+            let channel = board.get(&key)?;
+            let front_seq = channel
+                .events
+                .front()
+                .map_or(channel.next_seq, |(seq, _)| *seq);
+            if self.next_seq < front_seq {
+                self.next_seq = front_seq;
+            }
+            let offset = usize::try_from(self.next_seq.checked_sub(front_seq)?).ok()?;
+            let (seq, event) = channel.events.get(offset)?;
+            if *seq != self.next_seq {
+                return None;
+            }
+            self.next_seq += 1;
+            Some(event.clone())
+        })
+    }
+
+    /// Whether at least one unread event is currently retained.
+    ///
+    /// A bounded channel may have dropped older unread events; this still
+    /// reports whether anything remains to read.
+    #[must_use]
+    pub fn has_pending<W>(&self, ctx: &Context<'_, W>) -> bool {
+        let key = self.key.key;
+        ctx.with_blackboard(|board| {
+            let Some(channel) = board.get(&key) else {
+                return false;
+            };
+            let Some((front_seq, _)) = channel.events.front() else {
+                return false;
+            };
+            let next = self.next_seq.max(*front_seq);
+            match channel.events.back() {
+                Some((back_seq, _)) => next <= *back_seq,
+                None => false,
+            }
+        })
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Clone for EventSubscription<T> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key,
+            next_seq: self.next_seq,
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> fmt::Debug for EventSubscription<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventSubscription")
+            .field("key", &self.key)
+            .field("next_seq", &self.next_seq)
             .finish()
     }
 }
