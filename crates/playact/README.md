@@ -41,7 +41,7 @@ commands, and configuration parameter types stay on your side of the boundary.
 
 ```toml
 [dependencies]
-playact = "0.3"
+playact = "0.4"
 ```
 
 MSRV: **Rust 1.95** (edition 2024).
@@ -1078,7 +1078,7 @@ Disable default features to build the core with `alloc`:
 
 ```toml
 [dependencies]
-playact = { version = "0.3", default-features = false }
+playact = { version = "0.4", default-features = false }
 ```
 
 Available in the core: nodes, `BehaviorTree` (including services and snapshots),

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/hushink/playact/compare/playact-v0.3.0...playact-v0.4.0) - 2026-12-09
+
+### Added
+
+- *(snapshot)* add restore_at to normalize absolute timestamps
+- *(snapshot)* add application-signed snapshot wrapper
+
+### Fixed
+
+- *(engine)* roll back a failed snapshot restore
+- *(snapshot)* tag tree snapshot root and service state with the kind
+- *(snapshot)* tag ID-keyed state with the node kind
+- *(persistence)* validate all blackboard values before writing
+- *(inspector)* rate-limit peers and bound per-peer state
+- *(security)* reject plaintext HTTP to non-loopback config hosts
+- *(engine)* pool ThreadTask work on bounded workers
+- *(engine)* wake ThreadTask cancellation waiters
+- *(engine)* stop nested tree services when aborting a terminal root
+- *(engine)* detect SharedBlackboard reentry instead of deadlocking
+- *(security)* redact credentials and query tokens from remote-config errors
+- *(security)* harden snapshots, hot reload, and CLI output
+- *(security)* close remaining lifecycle and output-injection gaps
+- *(security)* harden inspector, remote config, events, and CLI limits
+- *(security)* harden untrusted input and lifecycle semantics
+
 ## [0.3.0](https://github.com/hushink/playact/compare/playact-v0.2.0...playact-v0.3.0) - 2026-12-04
 
 ### Added
