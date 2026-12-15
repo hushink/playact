@@ -267,6 +267,31 @@ pub enum SpecNode {
         #[serde(default)]
         children: Vec<SpecNode>,
     },
+    /// Random sequence with a deterministic seed.
+    RandomSequence {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Deterministic seed.
+        seed: u64,
+        /// Child nodes.
+        #[serde(default)]
+        children: Vec<SpecNode>,
+    },
+    /// Weighted random sequence.
+    WeightedRandomSequence {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Deterministic seed.
+        seed: u64,
+        /// Weights corresponding one-to-one with `children`.
+        #[serde(default)]
+        weights: Vec<u32>,
+        /// Child nodes.
+        #[serde(default)]
+        children: Vec<SpecNode>,
+    },
     /// Compares a registered typed blackboard key with a fixed value.
     Compare {
         /// Display name.
@@ -278,6 +303,28 @@ pub enum SpecNode {
         op: crate::compare::CompareOp,
         /// Expected right-hand value, deserialized into the key's value type.
         value: Value,
+    },
+    /// Compares two registered typed blackboard keys.
+    CompareKeys {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered left-hand switch/compare key name.
+        left: String,
+        /// Registered right-hand switch/compare key name.
+        right: String,
+        /// Comparison operator.
+        op: crate::compare::CompareOp,
+    },
+    /// Writes an inline expression result to a registered expression key.
+    ExprSetValue {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered expression destination key name.
+        key: String,
+        /// Expression whose result type must match the key type.
+        expr: String,
     },
     /// Condition leaf driven by an inline expression.
     ExprCondition {
@@ -550,6 +597,69 @@ pub enum SpecNode {
         /// Registered broadcast event key name.
         event: String,
     },
+    /// Waits until a registered watched key changes.
+    WaitForKeyChange {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered watch key name.
+        key: String,
+    },
+    /// Appends a value to a registered event queue.
+    EmitEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered event key name.
+        event: String,
+        /// Event value deserialized into the key's event type.
+        value: Value,
+    },
+    /// Publishes a value to a registered broadcast event channel.
+    PublishBroadcastEvent {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Registered broadcast event key name.
+        event: String,
+        /// Event value deserialized into the key's event type.
+        value: Value,
+    },
+    /// Log leaf with a message and optional level.
+    Log {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Severity level; defaults to `info`.
+        #[serde(default)]
+        level: crate::leaf::LogLevel,
+        /// Message text.
+        message: String,
+    },
+    /// Constant success leaf.
+    Succeed {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Constant failure leaf.
+    Fail {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Leaf that always returns Running.
+    AlwaysRunning {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// No-op success leaf.
+    Noop {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Aborts the child when a registered watched key changes.
     OnChange {
         /// Display name.
@@ -761,6 +871,8 @@ impl SpecNode {
             | Self::ReactiveSelector { children, .. }
             | Self::RandomSelector { children, .. }
             | Self::WeightedRandomSelector { children, .. }
+            | Self::RandomSequence { children, .. }
+            | Self::WeightedRandomSequence { children, .. }
             | Self::Parallel { children, .. }
             | Self::Race { children, .. }
             | Self::MemParallel { children, .. }
@@ -824,8 +936,18 @@ impl SpecNode {
             | Self::WaitUntil { .. }
             | Self::WaitForEvent { .. }
             | Self::WaitForBroadcastEvent { .. }
+            | Self::WaitForKeyChange { .. }
+            | Self::EmitEvent { .. }
+            | Self::PublishBroadcastEvent { .. }
             | Self::SetValue { .. }
             | Self::Compare { .. }
+            | Self::CompareKeys { .. }
+            | Self::ExprSetValue { .. }
+            | Self::Log { .. }
+            | Self::Succeed { .. }
+            | Self::Fail { .. }
+            | Self::AlwaysRunning { .. }
+            | Self::Noop { .. }
             | Self::ExprCondition { .. }
             | Self::ExprWaitUntil { .. }
             | Self::Action { .. }

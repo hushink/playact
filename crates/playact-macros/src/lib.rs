@@ -200,14 +200,47 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "wait_until"
         | "wait_for_event"
         | "wait_for_broadcast_event"
+        | "wait_for_key_change"
         | "switch"
         | "switch_with_default"
         | "weighted_random_selector"
+        | "weighted_random_sequence"
         | "utility_selector"
+        | "compare"
+        | "compare_keys"
+        | "emit_event"
+        | "publish_broadcast_event"
+        | "log"
+        | "log_with_level"
+        | "expr_condition"
+        | "expr_wait_until"
+        | "expr_set_value"
         | "subtree" => {
             let args = require_args(node)?;
             reject_children(node)?;
             Ok(quote!(.#node_kind(#args)))
+        }
+        "succeed" | "fail" | "always_running" | "noop" => {
+            reject_args(node)?;
+            reject_children(node)?;
+            Ok(quote!(.#node_kind()))
+        }
+        "expr_if_then_else" => {
+            let args = require_args(node)?;
+            let children = require_children(node)?;
+            if children.len() != 2 {
+                return Err(syn::Error::new(
+                    node.kind.span(),
+                    "`expr_if_then_else` requires exactly two children (then, else)",
+                ));
+            }
+            let then_call = expand_node(&children[0], path)?;
+            let else_call = expand_node(&children[1], path)?;
+            Ok(quote!(.expr_if_then_else(
+                #args,
+                |__b| __b #then_call,
+                |__b| __b #else_call
+            )))
         }
         "if_then_else" => {
             let args = require_args(node)?;
@@ -231,10 +264,10 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
             let body = expand_children(require_children(node)?, path)?;
             Ok(quote!(.#node_kind(|__b| #body)))
         }
-        "random_selector" => {
+        "random_selector" | "random_sequence" => {
             let args = require_args(node)?;
             let body = expand_children(require_children(node)?, path)?;
-            Ok(quote!(.random_selector(#args, |__b| #body)))
+            Ok(quote!(.#node_kind(#args, |__b| #body)))
         }
         "parallel" | "mem_parallel" => {
             let args = require_args(node)?;
@@ -248,7 +281,8 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
             Ok(quote!(.#node_kind(|__b| __b #child_call)))
         }
         "repeat" | "retry" | "cooldown" | "timeout" | "limiter" | "throttle" | "guard"
-        | "probability" | "while_do" | "on_change" | "scoped" | "contract" | "identified" => {
+        | "probability" | "while_do" | "on_change" | "expr_guard" | "expr_while_do" | "scoped"
+        | "contract" | "identified" => {
             let args = require_args(node)?;
             let child = require_single_child(node)?;
             let child_call = expand_node(child, path)?;

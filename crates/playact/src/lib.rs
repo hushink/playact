@@ -194,11 +194,11 @@ pub use async_action::{AsyncAction, AsyncTask, CancellationToken, ThreadTask};
 pub use blackboard::{Blackboard, Key};
 pub use builder::{BehaviorTreeBuilder, BranchBuilder};
 pub use command::CommandBuffer;
-pub use compare::{Compare, CompareOp};
+pub use compare::{Compare, CompareKeys, CompareOp};
 pub use composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector,
+    IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
+    ReactiveSequence, Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector,
+    WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 #[cfg(feature = "config")]
 pub use config::{BuildLimits, ConfigFormat, ConfigMigrator, TreeParser, ValidationLimits};
@@ -211,12 +211,17 @@ pub use decorator::{
 pub use diff::{DiffEntry, DiffHistory, DiffNode, MovedNode, RenamedNode, TreeDiff};
 pub use error::BuildError;
 pub use event::{BroadcastEventKey, EventKey, EventQueue, EventSubscription};
+pub use expr::{
+    CompiledExpr, ExprConvert, ExprError, ExprKeySpec, ExprSetValue, ExprType, ExprValue, compile,
+};
 #[cfg(feature = "hot-reload")]
 pub use hot_reload::{HotReloadError, TreeWatcher};
 #[cfg(feature = "inspector")]
 pub use inspector::{Inspector, InspectorServer};
 pub use leaf::{
-    Action, Condition, SetValue, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil,
+    Action, AlwaysRunning, Condition, EmitEvent, Fail, Log, LogLevel, Noop, PublishBroadcastEvent,
+    SetValue, Succeed, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
+    WaitUntil,
 };
 pub use node::{BoxedNode, IdentifiedNode, Kind, Node, NodeId};
 #[cfg(feature = "std")]
@@ -289,20 +294,23 @@ pub mod prelude {
     pub use crate::event_key;
     pub use crate::key;
     pub use crate::{
-        AbortReason, Action, AlwaysFail, AlwaysSucceed, BehaviorTree, BehaviorTreeBuilder,
-        Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError, CommandBuffer,
-        Compare, CompareOp, Condition, Context, Cooldown, DEFAULT_STEP_BUDGET, DiffEntry,
-        DiffHistory, DiffNode, EventKey, EventQueue, EventSubscription, Guard, IdentifiedNode,
-        IfThenElse, Inverter, Key, KeySpec, Kind, Limiter, MAX_REPEAT_STEPS_PER_TICK, MemParallel,
-        MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot,
-        NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race, RandomSelector,
-        ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry,
-        SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
-        SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,
-        Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer, TreeDescription,
-        TreeDiff, TreeSnapshot, TryAction, UntilFailure, UntilSuccess, UtilityChild,
-        UtilitySelector, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil, WakeHint,
-        WeightedChild, WeightedRandomSelector, While,
+        AbortReason, Action, AlwaysFail, AlwaysRunning, AlwaysSucceed, BehaviorTree,
+        BehaviorTreeBuilder, Blackboard, BoxedNode, BranchBuilder, BroadcastEventKey, BuildError,
+        CommandBuffer, Compare, CompareKeys, CompareOp, CompiledExpr, Condition, Context, Cooldown,
+        DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EmitEvent, EventKey, EventQueue,
+        EventSubscription, ExprConvert, ExprError, ExprKeySpec, ExprSetValue, ExprType, ExprValue,
+        Fail, Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter, Log,
+        LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer,
+        NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath,
+        Noop, OnChange, Parallel, Probability, PublishBroadcastEvent, Race, RandomSelector,
+        RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
+        RestoreError, Retry, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree,
+        Selector, Sequence, SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot,
+        Succeed, Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout,
+        TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TryAction, UntilFailure,
+        UntilSuccess, UtilityChild, UtilitySelector, Wait, WaitForBroadcastEvent, WaitForEvent,
+        WaitForKeyChange, WaitUntil, WakeHint, WeightedChild, WeightedRandomSelector,
+        WeightedRandomSequence, While, compile,
     };
     #[cfg(feature = "std")]
     pub use crate::{

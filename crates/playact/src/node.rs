@@ -32,6 +32,10 @@ pub enum Kind {
     RandomSelector,
     /// Weighted random selector with a deterministic seed.
     WeightedRandomSelector,
+    /// Random sequence with a deterministic seed.
+    RandomSequence,
+    /// Weighted random sequence with a deterministic seed.
+    WeightedRandomSequence,
     /// Utility selector that picks a child by dynamic score.
     UtilitySelector,
     /// Executes the child only when the condition holds.
@@ -80,6 +84,8 @@ pub enum Kind {
     WaitForEvent,
     /// Waits for the next event on a broadcast event channel.
     WaitForBroadcastEvent,
+    /// Waits until a watched blackboard key changes.
+    WaitForKeyChange,
     /// Aborts the child when a watched blackboard key changes.
     OnChange,
     /// Closure action.
@@ -90,10 +96,28 @@ pub enum Kind {
     AsyncAction,
     /// Typed blackboard value comparison.
     Compare,
+    /// Comparison between two typed blackboard keys.
+    CompareKeys,
     /// Closure condition.
     Condition,
     /// Writes a fixed value to the blackboard.
     SetValue,
+    /// Writes an expression result to a typed blackboard key.
+    ExprSetValue,
+    /// Appends a value to a queue event key.
+    EmitEvent,
+    /// Publishes a value to a broadcast event key.
+    PublishBroadcastEvent,
+    /// Logs a message leaf.
+    Log,
+    /// Constant success leaf.
+    Succeed,
+    /// Constant failure leaf.
+    Fail,
+    /// Leaf that stays running forever.
+    AlwaysRunning,
+    /// No-op success leaf.
+    Noop,
     /// Subtree slot switched dynamically by a blackboard key.
     SubtreeSlot,
     /// Subtree boundary with required/provided blackboard keys.
@@ -117,6 +141,8 @@ impl Kind {
             Self::ReactiveSelector => "reactive_selector",
             Self::RandomSelector => "random_selector",
             Self::WeightedRandomSelector => "weighted_random_selector",
+            Self::RandomSequence => "random_sequence",
+            Self::WeightedRandomSequence => "weighted_random_sequence",
             Self::UtilitySelector => "utility_selector",
             Self::Guard => "guard",
             Self::IfThenElse => "if_then_else",
@@ -141,13 +167,23 @@ impl Kind {
             Self::WaitUntil => "wait_until",
             Self::WaitForEvent => "wait_for_event",
             Self::WaitForBroadcastEvent => "wait_for_broadcast_event",
+            Self::WaitForKeyChange => "wait_for_key_change",
             Self::OnChange => "on_change",
             Self::Action => "action",
             Self::TryAction => "try_action",
             Self::AsyncAction => "async_action",
             Self::Compare => "compare",
+            Self::CompareKeys => "compare_keys",
             Self::Condition => "condition",
             Self::SetValue => "set_value",
+            Self::ExprSetValue => "expr_set_value",
+            Self::EmitEvent => "emit_event",
+            Self::PublishBroadcastEvent => "publish_broadcast_event",
+            Self::Log => "log",
+            Self::Succeed => "succeed",
+            Self::Fail => "fail",
+            Self::AlwaysRunning => "always_running",
+            Self::Noop => "noop",
             Self::SubtreeSlot => "subtree_slot",
             Self::Contract => "contract",
             Self::ScopedSubtree => "scoped_subtree",
@@ -170,6 +206,8 @@ impl Kind {
             "reactive_selector" => Self::ReactiveSelector,
             "random_selector" => Self::RandomSelector,
             "weighted_random_selector" => Self::WeightedRandomSelector,
+            "random_sequence" => Self::RandomSequence,
+            "weighted_random_sequence" => Self::WeightedRandomSequence,
             "utility_selector" => Self::UtilitySelector,
             "guard" => Self::Guard,
             "if_then_else" => Self::IfThenElse,
@@ -194,13 +232,23 @@ impl Kind {
             "wait_until" => Self::WaitUntil,
             "wait_for_event" => Self::WaitForEvent,
             "wait_for_broadcast_event" => Self::WaitForBroadcastEvent,
+            "wait_for_key_change" => Self::WaitForKeyChange,
             "on_change" => Self::OnChange,
             "action" => Self::Action,
             "try_action" => Self::TryAction,
             "async_action" => Self::AsyncAction,
             "compare" => Self::Compare,
+            "compare_keys" => Self::CompareKeys,
             "condition" => Self::Condition,
             "set_value" => Self::SetValue,
+            "expr_set_value" => Self::ExprSetValue,
+            "emit_event" => Self::EmitEvent,
+            "publish_broadcast_event" => Self::PublishBroadcastEvent,
+            "log" => Self::Log,
+            "succeed" => Self::Succeed,
+            "fail" => Self::Fail,
+            "always_running" => Self::AlwaysRunning,
+            "noop" => Self::Noop,
             "subtree_slot" => Self::SubtreeSlot,
             "contract" => Self::Contract,
             "scoped_subtree" => Self::ScopedSubtree,

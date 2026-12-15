@@ -169,6 +169,93 @@ where
     }
 }
 
+/// Leaf node that compares two typed blackboard values.
+///
+/// The node never mutates the blackboard. If either key is absent the
+/// comparison fails (`Failure`).
+pub struct CompareKeys<W, T: Send + Sync + 'static> {
+    name: String,
+    left: Key<T>,
+    right: Key<T>,
+    op: CompareOp,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Send + Sync + 'static> CompareKeys<W, T> {
+    /// Creates a key-to-key comparison node; the default name is `CompareKeys`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, left: &Key<T>, right: &Key<T>, op: CompareOp) -> Self {
+        Self {
+            name: name.into(),
+            left: *left,
+            right: *right,
+            op,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The left-hand blackboard key.
+    #[must_use]
+    pub fn left(&self) -> &Key<T> {
+        &self.left
+    }
+
+    /// The right-hand blackboard key.
+    #[must_use]
+    pub fn right(&self) -> &Key<T> {
+        &self.right
+    }
+
+    /// The comparison operator.
+    #[must_use]
+    pub fn op(&self) -> CompareOp {
+        self.op
+    }
+}
+
+impl<W, T> Node<W> for CompareKeys<W, T>
+where
+    T: PartialOrd + Send + Sync + 'static,
+{
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let matched =
+            ctx.with_blackboard(
+                |board| match (board.get(&self.left), board.get(&self.right)) {
+                    (Some(left), Some(right)) => self.op.matches(left, right),
+                    _ => false,
+                },
+            );
+        if matched {
+            Status::Success
+        } else {
+            Status::Failure
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::CompareKeys
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("left"), String::from(self.left.name())),
+            (String::from("right"), String::from(self.right.name())),
+            (String::from("op"), String::from(self.op.as_str())),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -57,6 +57,18 @@ pub enum BuildError {
         /// Target key name.
         target: &'static str,
     },
+    /// An expression node's result type does not match its destination key.
+    ExpressionTypeMismatch {
+        /// Expected expression type name.
+        expected: &'static str,
+        /// Actual expression type name.
+        found: &'static str,
+    },
+    /// An expression node targets a key that cannot be assigned from expressions.
+    ExpressionNotAssignable {
+        /// Destination key name.
+        key: &'static str,
+    },
 }
 
 impl fmt::Display for BuildError {
@@ -80,6 +92,15 @@ impl fmt::Display for BuildError {
                 f,
                 "blackboard key `{source}` and `{target}` have different value types"
             ),
+            Self::ExpressionTypeMismatch { expected, found } => {
+                write!(f, "expression returns {found}, expected {expected}")
+            }
+            Self::ExpressionNotAssignable { key } => {
+                write!(
+                    f,
+                    "blackboard key `{key}` does not support expression assignment"
+                )
+            }
             Self::InvalidTree { message } => f.write_str(message),
         }
     }

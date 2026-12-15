@@ -208,6 +208,7 @@ impl Blackboard {
             Some(index) => self.slot_versions[index].1 = revision,
             None => self.slot_versions.push((slot, revision)),
         }
+        self.notify_wake();
         revision
     }
 
@@ -386,6 +387,7 @@ impl Blackboard {
         self.revision += 1;
         self.clear_revision = self.revision;
         self.slot_versions.clear();
+        self.notify_wake();
         self.notify(&BlackboardChange::Cleared);
     }
 
@@ -459,10 +461,12 @@ impl Blackboard {
         None
     }
 
-    /// Installs (or removes) a callback invoked when an event is published.
+    /// Installs (or removes) a callback invoked when an event is published or a
+    /// slot changes.
     ///
-    /// Event keys call [`Blackboard::notify_wake`] after pushing or publishing;
-    /// drivers can install a wake signal so event waits do not require polling.
+    /// Event keys and blackboard mutations call [`Blackboard::notify_wake`];
+    /// drivers can install a wake signal so event and key-change waits do not
+    /// require polling.
     pub fn set_wake_notifier(&mut self, notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.wake_notifier = notifier;
     }

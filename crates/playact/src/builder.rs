@@ -13,11 +13,11 @@ use core::time::Duration;
 #[cfg(feature = "std")]
 use crate::async_action::{AsyncAction, AsyncTask};
 use crate::blackboard::Key;
-use crate::compare::{Compare, CompareOp};
+use crate::compare::{Compare, CompareKeys, CompareOp};
 use crate::composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector,
+    IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
+    ReactiveSequence, Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector,
+    WeightedChild, WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::context::Context;
 use crate::contract::{KeySpec, SubtreeContract};
@@ -27,8 +27,11 @@ use crate::decorator::{
 };
 use crate::error::BuildError;
 use crate::event::{BroadcastEventKey, EventKey};
+use crate::expr::{CompiledExpr, ExprConvert, ExprSetValue};
 use crate::leaf::{
-    Action, Condition, SetValue, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitUntil,
+    Action, AlwaysRunning, Condition, EmitEvent, Fail, Log, LogLevel, Noop, PublishBroadcastEvent,
+    SetValue, Succeed, TryAction, Wait, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange,
+    WaitUntil,
 };
 use crate::node::{BoxedNode, IdentifiedNode, NodeId};
 use crate::scope::{ScopedKeySpec, ScopedSubtree};
@@ -311,6 +314,40 @@ where
         self.push_node(Box::new(WaitForEvent::new(key)))
     }
 
+    /// Appends a leaf that waits until the typed blackboard key changes.
+    pub fn wait_for_key_change<T>(self, key: &Key<T>) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.push_node(Box::new(WaitForKeyChange::new(key)))
+    }
+
+    /// Appends a leaf that pushes a value to a typed event queue.
+    pub fn emit_event<T>(
+        self,
+        name: impl Into<String>,
+        key: EventKey<T>,
+        event: T,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(EmitEvent::new(name, key, event)))
+    }
+
+    /// Appends a leaf that publishes a value to a broadcast event channel.
+    pub fn publish_broadcast_event<T>(
+        self,
+        name: impl Into<String>,
+        key: BroadcastEventKey<T>,
+        event: T,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(PublishBroadcastEvent::new(name, key, event)))
+    }
+
     /// Appends a leaf that waits for the next event on a broadcast channel.
     pub fn wait_for_broadcast_event<T>(
         self,
@@ -352,6 +389,170 @@ where
         T: PartialOrd + Send + Sync + 'static,
     {
         self.push_node(Box::new(Compare::new(name, key, op, expected)))
+    }
+
+    /// Appends a leaf that compares two typed blackboard keys.
+    pub fn compare_keys<T>(
+        self,
+        name: impl Into<String>,
+        left: &Key<T>,
+        right: &Key<T>,
+        op: CompareOp,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: PartialOrd + Send + Sync + 'static,
+    {
+        self.push_node(Box::new(CompareKeys::new(name, left, right, op)))
+    }
+
+    /// Appends a leaf that compiles a boolean expression against the context
+    /// blackboard; evaluation errors count as `false`.
+    pub fn expr_condition(
+        self,
+        name: impl Into<String>,
+        expr: CompiledExpr,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Condition::new(
+            name,
+            move |ctx: &Context<'_, W>| {
+                ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+            },
+        )))
+    }
+
+    /// Appends a leaf that waits until an expression evaluates to `true`.
+    pub fn expr_wait_until(
+        self,
+        name: impl Into<String>,
+        expr: CompiledExpr,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(WaitUntil::new(
+            name,
+            move |ctx: &Context<'_, W>| {
+                ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+            },
+        )))
+    }
+
+    /// Appends a leaf that writes an expression result to a typed key.
+    ///
+    /// Type mismatches or non-assignable destination types are reported by
+    /// [`BehaviorTreeBuilder::build`].
+    pub fn expr_set_value<T>(
+        self,
+        name: impl Into<String>,
+        key: &Key<T>,
+        expr: CompiledExpr,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        T: ExprConvert + Send + Sync + 'static,
+    {
+        if !T::supports_set() {
+            return self.push_node(Box::new(Noop::new())).set_error(Some(
+                BuildError::ExpressionNotAssignable { key: key.name() },
+            ));
+        }
+        if expr.result_type() != T::expr_type() {
+            return self.push_node(Box::new(Noop::new())).set_error(Some(
+                BuildError::ExpressionTypeMismatch {
+                    expected: T::expr_type().as_str(),
+                    found: expr.result_type().as_str(),
+                },
+            ));
+        }
+        match ExprSetValue::new(name, expr, key) {
+            Ok(node) => self.push_node(Box::new(node)),
+            Err(_) => self.push_node(Box::new(Noop::new())).set_error(Some(
+                BuildError::ExpressionNotAssignable { key: key.name() },
+            )),
+        }
+    }
+
+    /// Runs the child only while an expression evaluates to `true`.
+    pub fn expr_guard(
+        self,
+        expr: CompiledExpr,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(Guard::new(
+                move |ctx: &Context<'_, W>| {
+                    ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+                },
+                child,
+            ))
+        })
+    }
+
+    /// Repeats the child while an expression evaluates to `true`.
+    pub fn expr_while_do(
+        self,
+        expr: CompiledExpr,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            Box::new(While::new(
+                move |ctx: &Context<'_, W>| {
+                    ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+                },
+                child,
+            ))
+        })
+    }
+
+    /// Selects the then/else branch using an expression.
+    pub fn expr_if_then_else(
+        self,
+        expr: CompiledExpr,
+        then_branch: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+        else_branch: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.if_then_else(
+            move |ctx: &Context<'_, W>| {
+                ctx.with_blackboard(|board| expr.eval_condition(board).unwrap_or(false))
+            },
+            then_branch,
+            else_branch,
+        )
+    }
+
+    /// Appends a leaf that logs a message and returns `Success`.
+    pub fn log(
+        self,
+        name: impl Into<String>,
+        message: impl Into<String>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Log::new(name, message)))
+    }
+
+    /// Appends a leaf that logs a message at an explicit level.
+    pub fn log_with_level(
+        self,
+        name: impl Into<String>,
+        level: LogLevel,
+        message: impl Into<String>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Log::new(name, message).with_level(level)))
+    }
+
+    /// Appends a leaf that always succeeds.
+    pub fn succeed(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Succeed::new()))
+    }
+
+    /// Appends a leaf that always fails.
+    pub fn fail(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Fail::new()))
+    }
+
+    /// Appends a leaf that always returns `Running`.
+    pub fn always_running(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(AlwaysRunning::new()))
+    }
+
+    /// Appends a no-op leaf that always succeeds.
+    pub fn noop(self) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(Noop::new()))
     }
 
     /// Appends a pre-built custom node or subtree.
@@ -484,6 +685,30 @@ where
         seed: u64,
     ) -> BehaviorTreeBuilder<W, S::Next> {
         self.push_node(Box::new(WeightedRandomSelector::new(children, seed)))
+    }
+
+    /// Opens a random sequence node with memory.
+    pub fn random_sequence<S2>(
+        self,
+        seed: u64,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, S2>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        S2: BuilderState,
+    {
+        let branch = f(BehaviorTreeBuilder::branch());
+        let (children, error) = branch.into_parts();
+        self.push_node(Box::new(RandomSequence::new(children, seed)))
+            .set_error(error)
+    }
+
+    /// Appends a weighted random sequence node.
+    pub fn weighted_random_sequence(
+        self,
+        children: Vec<WeightedChild<W>>,
+        seed: u64,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.push_node(Box::new(WeightedRandomSequence::new(children, seed)))
     }
 
     /// Appends a utility selector node.

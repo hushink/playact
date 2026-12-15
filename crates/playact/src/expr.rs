@@ -27,8 +27,12 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::marker::PhantomData;
 
 use crate::blackboard::{Blackboard, Key};
+use crate::context::Context;
+use crate::node::{Kind, Node};
+use crate::status::Status;
 
 /// Maximum expression source length in bytes.
 const MAX_EXPR_LEN: usize = 4096;
@@ -61,14 +65,22 @@ pub enum ExprType {
     Str,
 }
 
-impl fmt::Display for ExprType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+impl ExprType {
+    /// A stable lowercase name for the type.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Bool => "bool",
             Self::Int => "integer",
             Self::Float => "float",
             Self::Str => "string",
-        })
+        }
+    }
+}
+
+impl fmt::Display for ExprType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -122,13 +134,32 @@ impl fmt::Display for ExprError {
 
 impl core::error::Error for ExprError {}
 
-/// Conversion from a typed blackboard value into an expression value.
+/// Conversion from a typed blackboard value into an expression value and back.
 pub trait ExprConvert: Send + Sync + 'static {
     /// The expression type exposed for this value.
     fn expr_type() -> ExprType;
 
     /// Converts the value into its expression representation.
     fn to_expr_value(&self) -> ExprValue;
+
+    /// Converts an expression value back into this type.
+    ///
+    /// Returns `None` when the value cannot be represented (for example a
+    /// negative integer for an unsigned type or an out-of-range value).
+    fn from_expr_value(_value: ExprValue) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Whether this type can be assigned from an expression.
+    fn supports_set() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 macro_rules! impl_expr_convert_int {
@@ -141,6 +172,17 @@ macro_rules! impl_expr_convert_int {
 
                 fn to_expr_value(&self) -> ExprValue {
                     ExprValue::Int(*self as i64)
+                }
+
+                fn from_expr_value(value: ExprValue) -> Option<Self> {
+                    match value {
+                        ExprValue::Int(value) => <$ty>::try_from(value).ok(),
+                        _ => None,
+                    }
+                }
+
+                fn supports_set() -> bool {
+                    true
                 }
             }
         )*
@@ -157,6 +199,24 @@ impl ExprConvert for u64 {
     fn to_expr_value(&self) -> ExprValue {
         ExprValue::Float(*self as f64)
     }
+
+    fn from_expr_value(value: ExprValue) -> Option<Self> {
+        let ExprValue::Float(value) = value else {
+            return None;
+        };
+        if value.is_finite()
+            && value.fract() == 0.0
+            && (0.0..18_446_744_073_709_551_616.0).contains(&value)
+        {
+            Some(value as u64)
+        } else {
+            None
+        }
+    }
+
+    fn supports_set() -> bool {
+        true
+    }
 }
 
 impl ExprConvert for usize {
@@ -166,6 +226,22 @@ impl ExprConvert for usize {
 
     fn to_expr_value(&self) -> ExprValue {
         ExprValue::Float(*self as f64)
+    }
+
+    fn from_expr_value(value: ExprValue) -> Option<Self> {
+        let ExprValue::Float(value) = value else {
+            return None;
+        };
+        if value.is_finite() && value.fract() == 0.0 && value >= 0.0 && value < (usize::MAX as f64)
+        {
+            Some(value as usize)
+        } else {
+            None
+        }
+    }
+
+    fn supports_set() -> bool {
+        true
     }
 }
 
@@ -177,6 +253,21 @@ impl ExprConvert for f32 {
     fn to_expr_value(&self) -> ExprValue {
         ExprValue::Float(f64::from(*self))
     }
+
+    fn from_expr_value(value: ExprValue) -> Option<Self> {
+        let ExprValue::Float(value) = value else {
+            return None;
+        };
+        if value.is_finite() && value.abs() <= f64::from(f32::MAX) {
+            Some(value as f32)
+        } else {
+            None
+        }
+    }
+
+    fn supports_set() -> bool {
+        true
+    }
 }
 
 impl ExprConvert for f64 {
@@ -186,6 +277,17 @@ impl ExprConvert for f64 {
 
     fn to_expr_value(&self) -> ExprValue {
         ExprValue::Float(*self)
+    }
+
+    fn from_expr_value(value: ExprValue) -> Option<Self> {
+        match value {
+            ExprValue::Float(value) if value.is_finite() => Some(value),
+            _ => None,
+        }
+    }
+
+    fn supports_set() -> bool {
+        true
     }
 }
 
@@ -197,6 +299,17 @@ impl ExprConvert for bool {
     fn to_expr_value(&self) -> ExprValue {
         ExprValue::Bool(*self)
     }
+
+    fn from_expr_value(value: ExprValue) -> Option<Self> {
+        match value {
+            ExprValue::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn supports_set() -> bool {
+        true
+    }
 }
 
 impl ExprConvert for String {
@@ -206,6 +319,17 @@ impl ExprConvert for String {
 
     fn to_expr_value(&self) -> ExprValue {
         ExprValue::Str(self.clone())
+    }
+
+    fn from_expr_value(value: ExprValue) -> Option<Self> {
+        match value {
+            ExprValue::Str(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn supports_set() -> bool {
+        true
     }
 }
 
@@ -229,6 +353,19 @@ pub trait ExprKeySpec: Send + Sync {
 
     /// Reads the current value from the blackboard, if present.
     fn value(&self, board: &Blackboard) -> Option<ExprValue>;
+
+    /// Whether [`ExprKeySpec::set_value`] can assign values to this key.
+    fn supports_set(&self) -> bool {
+        false
+    }
+
+    /// Converts and writes an expression value into this key.
+    ///
+    /// Returns `false` when the value cannot be converted or the key is not
+    /// writable.
+    fn set_value(&self, _board: &mut Blackboard, _value: ExprValue) -> bool {
+        false
+    }
 }
 
 impl<T: ExprConvert + Send + Sync + 'static> ExprKeySpec for Key<T> {
@@ -242,6 +379,18 @@ impl<T: ExprConvert + Send + Sync + 'static> ExprKeySpec for Key<T> {
 
     fn value(&self, board: &Blackboard) -> Option<ExprValue> {
         board.get(self).map(ExprConvert::to_expr_value)
+    }
+
+    fn supports_set(&self) -> bool {
+        T::supports_set()
+    }
+
+    fn set_value(&self, board: &mut Blackboard, value: ExprValue) -> bool {
+        let Some(converted) = T::from_expr_value(value) else {
+            return false;
+        };
+        board.set(self, converted);
+        true
     }
 }
 
@@ -274,6 +423,14 @@ impl ExprKeySpec for AliasedExprKey {
     fn value(&self, board: &Blackboard) -> Option<ExprValue> {
         self.inner.value(board)
     }
+
+    fn supports_set(&self) -> bool {
+        self.inner.supports_set()
+    }
+
+    fn set_value(&self, board: &mut Blackboard, value: ExprValue) -> bool {
+        self.inner.set_value(board, value)
+    }
 }
 
 /// A compiled, type-checked expression bound to concrete blackboard keys.
@@ -281,11 +438,13 @@ pub struct CompiledExpr {
     ast: BoundAst,
     bindings: Vec<KeyBinding>,
     result_type: ExprType,
+    source: String,
 }
 
 impl fmt::Debug for CompiledExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledExpr")
+            .field("source", &self.source)
             .field("result_type", &self.result_type)
             .field("bindings", &self.bindings.len())
             .finish()
@@ -303,6 +462,12 @@ impl CompiledExpr {
     #[must_use]
     pub fn result_type(&self) -> ExprType {
         self.result_type
+    }
+
+    /// The source expression text.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Evaluates the expression against a blackboard.
@@ -344,7 +509,123 @@ pub fn compile(source: &str, keys: &[Arc<dyn ExprKeySpec>]) -> Result<CompiledEx
         ast: bound,
         bindings,
         result_type,
+        source: String::from(source),
     })
+}
+
+/// Leaf that evaluates an expression and writes the result to a typed key.
+///
+/// Evaluation and assignment happen inside one blackboard write transaction, so
+/// on a [`crate::SharedBlackboard`] the read-modify-write is atomic. Evaluation
+/// errors and conversion failures are reported through the tracer and return
+/// `Failure`.
+pub struct ExprSetValue<W> {
+    name: String,
+    expr: CompiledExpr,
+    target: Arc<dyn ExprKeySpec>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W> ExprSetValue<W> {
+    /// Creates the node for a typed destination key.
+    ///
+    /// Returns an error when the expression result type does not match the key
+    /// type or the key type cannot be assigned from expressions.
+    pub fn new<T>(
+        name: impl Into<String>,
+        expr: CompiledExpr,
+        key: &Key<T>,
+    ) -> Result<Self, ExprError>
+    where
+        T: ExprConvert + Send + Sync + 'static,
+    {
+        let target: Arc<dyn ExprKeySpec> = Arc::new(*key);
+        Self::from_spec(name, expr, target)
+    }
+
+    /// Creates the node for a type-erased registered key.
+    pub fn from_spec(
+        name: impl Into<String>,
+        expr: CompiledExpr,
+        target: Arc<dyn ExprKeySpec>,
+    ) -> Result<Self, ExprError> {
+        if !target.supports_set() {
+            return Err(ExprError::new(format!(
+                "key `{}` does not support expression assignment",
+                target.name()
+            )));
+        }
+        if expr.result_type() != target.value_type() {
+            return Err(ExprError::new(format!(
+                "expression returns {}, but key `{}` requires {}",
+                expr.result_type(),
+                target.name(),
+                target.value_type()
+            )));
+        }
+        Ok(Self {
+            name: name.into(),
+            expr,
+            target,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The destination key name.
+    #[must_use]
+    pub fn key_name(&self) -> &str {
+        self.target.name()
+    }
+
+    /// The compiled expression.
+    #[must_use]
+    pub fn expr(&self) -> &CompiledExpr {
+        &self.expr
+    }
+}
+
+impl<W> Node<W> for ExprSetValue<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let result = ctx.with_blackboard_mut(|board| {
+            let value = self.expr.eval(board)?;
+            if !self.target.set_value(board, value) {
+                return Err(ExprError::new(format!(
+                    "cannot assign expression result to key `{}`",
+                    self.target.name()
+                )));
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => Status::Success,
+            Err(error) => {
+                ctx.report_error(&self.name, Kind::ExprSetValue, &error);
+                Status::Failure
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::ExprSetValue
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("key"), String::from(self.target.name())),
+            (String::from("expr"), String::from(self.expr.source())),
+        ]
+    }
 }
 
 // ---------- Lexer ----------

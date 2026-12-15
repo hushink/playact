@@ -1,9 +1,9 @@
 //! Thread-safe wake signals for event-driven tree driving.
 //!
-//! [`WakeSignal`] can be installed on a [`Blackboard`]; event keys then wake
-//! waiters when events are published, so a driver can sleep until either the
-//! tree's [`crate::WakeHint::deadline`] or a wake notification arrives instead
-//! of ticking every frame.
+//! [`WakeSignal`] can be installed on a [`Blackboard`]; event keys and
+//! blackboard mutations then wake waiters, so a driver can sleep until either
+//! the tree's [`crate::WakeHint::deadline`] or a wake notification arrives
+//! instead of ticking every frame.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ impl WakeSignal {
 
     /// Installs this signal as the wake notifier of `board`.
     ///
-    /// Publishing an event through an event or broadcast event key then calls
+    /// Publishing an event or mutating a blackboard slot then calls
     /// [`WakeSignal::notify`].
     pub fn install(&self, board: &mut Blackboard) {
         let signal = self.clone();

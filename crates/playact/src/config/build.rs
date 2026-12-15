@@ -7,16 +7,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::composite::{
-    IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
-    WeightedRandomSelector,
+    IfThenElse, MemParallel, Parallel, Race, RandomSelector, RandomSequence, ReactiveSelector,
+    ReactiveSequence, Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
+    WeightedRandomSelector, WeightedRandomSequence,
 };
 use crate::contract::SubtreeContract;
 use crate::decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, Probability, Repeat, Retry,
     Throttle, Timeout, UntilFailure, UntilSuccess, While,
 };
-use crate::leaf::{Condition, Wait, WaitUntil};
+use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
 use crate::scope::ScopedSubtree;
 use crate::tree::{BehaviorTree, Named};
@@ -255,6 +255,41 @@ fn build_node<W: 'static>(
             children,
         } => {
             let node = RandomSelector::new(build_children(children, ctx, path)?, *seed);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::RandomSequence {
+            name,
+            seed,
+            children,
+        } => {
+            let node = RandomSequence::new(build_children(children, ctx, path)?, *seed);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::WeightedRandomSequence {
+            name,
+            seed,
+            weights,
+            children,
+        } => {
+            let children = build_children(children, ctx, path)?;
+            if !weights.is_empty() && weights.len() != children.len() {
+                return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
+                    message: format!(
+                        "weighted_random_sequence weights length {} does not match children length {}",
+                        weights.len(),
+                        children.len()
+                    ),
+                })
+                .at(path));
+            }
+            let weighted = children
+                .into_iter()
+                .enumerate()
+                .map(|(index, child)| {
+                    WeightedChild::new(weights.get(index).copied().unwrap_or(1), child)
+                })
+                .collect();
+            let node = WeightedRandomSequence::new(weighted, *seed);
             Ok(Box::new(with_name(node, name)))
         }
         SpecNode::WeightedRandomSelector {
@@ -509,6 +544,32 @@ fn build_node<W: 'static>(
             .registry
             .build_broadcast_event(event, name.as_deref())
             .map_err(|error| error.at(path)),
+        SpecNode::WaitForKeyChange { name, key } => ctx
+            .registry
+            .build_wait_for_change(key, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::EmitEvent { name, event, value } => ctx
+            .registry
+            .build_emit_event(event, name.as_deref(), value)
+            .map_err(|error| error.at(path)),
+        SpecNode::PublishBroadcastEvent { name, event, value } => ctx
+            .registry
+            .build_publish_broadcast_event(event, name.as_deref(), value)
+            .map_err(|error| error.at(path)),
+        SpecNode::Log {
+            name,
+            level,
+            message,
+        } => {
+            let node = Log::<W>::new("Log", message.clone()).with_level(*level);
+            Ok(Box::new(with_name(node, name)))
+        }
+        SpecNode::Succeed { name } => Ok(Box::new(with_name(Succeed::<W>::new(), name))),
+        SpecNode::Fail { name } => Ok(Box::new(with_name(Fail::<W>::new(), name))),
+        SpecNode::AlwaysRunning { name } => {
+            Ok(Box::new(with_name(AlwaysRunning::<W>::new(), name)))
+        }
+        SpecNode::Noop { name } => Ok(Box::new(with_name(Noop::<W>::new(), name))),
         SpecNode::OnChange { name, key, child } => {
             let child = build_node(child, ctx, &child_path(path))?;
             ctx.registry
@@ -527,6 +588,19 @@ fn build_node<W: 'static>(
         } => ctx
             .registry
             .build_compare(key, name.as_deref(), *op, value)
+            .map_err(|error| error.at(path)),
+        SpecNode::CompareKeys {
+            name,
+            left,
+            right,
+            op,
+        } => ctx
+            .registry
+            .build_compare_keys(left, right, *op, name.as_deref())
+            .map_err(|error| error.at(path)),
+        SpecNode::ExprSetValue { name, key, expr } => ctx
+            .registry
+            .build_expr_set_value(key, name.as_deref(), expr)
             .map_err(|error| error.at(path)),
         SpecNode::ExprCondition { name, expr } => {
             let predicate = ctx
@@ -919,6 +993,8 @@ impl_named_node!(
     ReactiveSelector,
     RandomSelector,
     WeightedRandomSelector,
+    RandomSequence,
+    WeightedRandomSequence,
     Parallel,
     Race,
     MemParallel,
@@ -940,4 +1016,9 @@ impl_named_node!(
     Throttle,
     Wait,
     WaitUntil,
+    Log,
+    Succeed,
+    Fail,
+    AlwaysRunning,
+    Noop,
 );

@@ -1215,6 +1215,519 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
     }
 }
 
+// ==================== Random sequence ====================
+
+/// Memory-based random sequence node.
+///
+/// When a new activation starts, a deterministic PRNG shuffles the child order.
+/// The sequence then runs children in that order: a `Running` child pauses the
+/// sequence until the next tick, and a `Failure` ends the activation with
+/// `Failure`. The same `seed` and tick sequence produce the same order;
+/// `reset()` restores the initial seed.
+pub struct RandomSequence<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    seed: u64,
+    rng: u64,
+    order: Vec<usize>,
+    position: usize,
+    current: Option<usize>,
+}
+
+impl<W> RandomSequence<W> {
+    /// Creates the node from its children and a deterministic seed. `seed = 0`
+    /// is replaced with a fixed non-zero value.
+    #[must_use]
+    pub fn new(children: Vec<BoxedNode<W>>, seed: u64) -> Self {
+        let seed = crate::random::normalize_seed(seed);
+        Self {
+            name: String::from("RandomSequence"),
+            children,
+            seed,
+            rng: seed,
+            order: Vec::new(),
+            position: 0,
+            current: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.rng;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        self.rng = value;
+        value.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn shuffle(&mut self) {
+        self.order.clear();
+        self.order.extend(0..self.children.len());
+        for index in (1..self.order.len()).rev() {
+            let swap_with = (self.next_u64() % (index as u64 + 1)) as usize;
+            self.order.swap(index, swap_with);
+        }
+        self.position = 0;
+    }
+
+    fn finish_activation(&mut self) {
+        self.order.clear();
+        self.position = 0;
+        self.current = None;
+    }
+
+    fn abort_index(&mut self, ctx: &mut Context<'_, W>, index: usize) {
+        if index < self.children.len() {
+            ctx.abort_child(index, &mut self.children[index], AbortReason::Preempted);
+        }
+    }
+}
+
+impl<W> Node<W> for RandomSequence<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.children.is_empty() {
+            return Status::Success;
+        }
+
+        if let Some(index) = self.current.take() {
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+                Status::Success => {}
+            }
+        }
+
+        if self.order.is_empty() {
+            self.shuffle();
+        }
+
+        while self.position < self.order.len() {
+            let index = self.order[self.position];
+            self.position += 1;
+
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Success => continue,
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+            }
+        }
+
+        self.finish_activation();
+        Status::Success
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if let Some(index) = self.current.take() {
+            self.abort_index(ctx, index);
+        }
+        self.finish_activation();
+    }
+
+    fn reset(&mut self) {
+        self.finish_activation();
+        self.rng = self.seed;
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        self.seed = crate::random::normalize_seed(seed);
+        self.rng = self.seed;
+        self.finish_activation();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::RandomSequence
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("seed"), alloc::format!("{}", self.seed))]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current, children)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        if !load_children(&mut self.children, &children) {
+            return false;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+}
+
+/// Weighted random sequence with a deterministic seed.
+///
+/// Weighted sampling without replacement produces the order for one activation;
+/// children run in that order until all succeed (`Success`), one fails
+/// (`Failure`), or one stays `Running`. Children with weight zero are skipped.
+/// If all weights are zero (and there are children) the result is `Failure`.
+pub struct WeightedRandomSequence<W> {
+    name: String,
+    children: Vec<BoxedNode<W>>,
+    weights: Vec<u32>,
+    seed: u64,
+    rng: u64,
+    order: Vec<usize>,
+    position: usize,
+    current: Option<usize>,
+}
+
+impl<W> WeightedRandomSequence<W> {
+    /// Creates the node from weighted children and a deterministic seed.
+    /// `seed = 0` is replaced with a fixed non-zero value.
+    #[must_use]
+    pub fn new(children: Vec<WeightedChild<W>>, seed: u64) -> Self {
+        let seed = crate::random::normalize_seed(seed);
+        let mut nodes = Vec::with_capacity(children.len());
+        let mut weights = Vec::with_capacity(children.len());
+        for weighted in children {
+            nodes.push(weighted.child);
+            weights.push(weighted.weight);
+        }
+        Self {
+            name: String::from("WeightedRandomSequence"),
+            children: nodes,
+            weights,
+            seed,
+            rng: seed,
+            order: Vec::new(),
+            position: 0,
+            current: None,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.rng;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        self.rng = value;
+        value.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn build_order(&mut self) {
+        self.order.clear();
+        self.position = 0;
+        self.order.extend(
+            self.weights
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &weight)| (weight > 0).then_some(index)),
+        );
+
+        let mut remaining = self.order.len();
+        let mut total: u64 = self.order[..remaining]
+            .iter()
+            .map(|&index| u64::from(self.weights[index]))
+            .sum();
+        while remaining > 0 {
+            let mut draw = self.next_u64() % total;
+            let mut picked = 0;
+            for (position, &index) in self.order[..remaining].iter().enumerate() {
+                let weight = u64::from(self.weights[index]);
+                if draw < weight {
+                    picked = position;
+                    break;
+                }
+                draw -= weight;
+            }
+            self.order.swap(picked, remaining - 1);
+            total -= u64::from(self.weights[self.order[remaining - 1]]);
+            remaining -= 1;
+        }
+        self.order.reverse();
+    }
+
+    fn finish_activation(&mut self) {
+        self.order.clear();
+        self.position = 0;
+        self.current = None;
+    }
+
+    fn abort_index(&mut self, ctx: &mut Context<'_, W>, index: usize) {
+        if index < self.children.len() {
+            ctx.abort_child(index, &mut self.children[index], AbortReason::Preempted);
+        }
+    }
+}
+
+impl<W> Node<W> for WeightedRandomSequence<W> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        if self.children.is_empty() {
+            return Status::Success;
+        }
+
+        if let Some(index) = self.current.take() {
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+                Status::Success => {}
+            }
+        }
+
+        if self.order.is_empty() {
+            self.build_order();
+            if self.order.is_empty() {
+                self.finish_activation();
+                return Status::Failure;
+            }
+        }
+
+        while self.position < self.order.len() {
+            let index = self.order[self.position];
+            self.position += 1;
+
+            match ctx.tick_child(index, &mut self.children[index]) {
+                Status::Success => continue,
+                Status::Running => {
+                    self.current = Some(index);
+                    return Status::Running;
+                }
+                Status::Failure => {
+                    self.finish_activation();
+                    return Status::Failure;
+                }
+            }
+        }
+
+        self.finish_activation();
+        Status::Success
+    }
+
+    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+        if let Some(index) = self.current.take() {
+            self.abort_index(ctx, index);
+        }
+        self.finish_activation();
+    }
+
+    fn reset(&mut self) {
+        self.finish_activation();
+        self.rng = self.seed;
+        for child in &mut self.children {
+            child.reset();
+        }
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        self.seed = crate::random::normalize_seed(seed);
+        self.rng = self.seed;
+        self.finish_activation();
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::WeightedRandomSequence
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        let weights = self
+            .weights
+            .iter()
+            .map(|weight| alloc::format!("{weight}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        alloc::vec![
+            (String::from("seed"), alloc::format!("{}", self.seed)),
+            (String::from("weights"), weights),
+        ]
+    }
+
+    fn children(&self) -> &[BoxedNode<W>] {
+        &self.children
+    }
+
+    fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
+        &mut self.children
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+        )))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.rng,
+            self.order.clone(),
+            self.position,
+            self.current,
+            save_children(&self.children),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((rng, order, position, current, children)) =
+            state::decode::<(u64, Vec<usize>, usize, Option<usize>, Vec<Option<Vec<u8>>>)>(bytes)
+        else {
+            return false;
+        };
+        if order.len() > self.children.len()
+            || position > order.len()
+            || current.is_some_and(|index| index >= self.children.len())
+        {
+            return false;
+        }
+        let mut seen = alloc::vec![false; self.children.len()];
+        for &index in &order {
+            if index >= seen.len() || seen[index] {
+                return false;
+            }
+            seen[index] = true;
+        }
+        if !load_children(&mut self.children, &children) {
+            return false;
+        }
+        self.rng = rng;
+        self.order = order;
+        self.position = position;
+        self.current = current;
+        true
+    }
+}
+
 // ==================== Utility selector ====================
 
 type ScoreFn<W> = Box<dyn for<'a> Fn(&Context<'a, W>) -> f32 + Send>;

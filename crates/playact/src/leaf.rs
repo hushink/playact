@@ -625,6 +625,405 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for SetValue<W, T> {
     }
 }
 
+/// Leaf that appends a value to an [`EventKey`] queue.
+///
+/// Each tick pushes one clone of `event` and returns `Success`.
+pub struct EmitEvent<W, T: Clone + Send + Sync + 'static> {
+    name: String,
+    key: EventKey<T>,
+    event: T,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Clone + Send + Sync + 'static> EmitEvent<W, T> {
+    /// Creates the leaf for an event key and value.
+    #[must_use]
+    pub fn new(name: impl Into<String>, key: EventKey<T>, event: T) -> Self {
+        Self {
+            name: name.into(),
+            key,
+            event,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The event key used by this leaf.
+    #[must_use]
+    pub fn key(&self) -> &EventKey<T> {
+        &self.key
+    }
+
+    /// The value pushed on each tick.
+    #[must_use]
+    pub fn event(&self) -> &T {
+        &self.event
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for EmitEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        self.key.push(ctx, self.event.clone());
+        Status::Success
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::EmitEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("event"), String::from(self.key.name()))]
+    }
+}
+
+/// Leaf that publishes a value to a [`BroadcastEventKey`] channel.
+///
+/// Each tick publishes one clone of `event` and returns `Success`.
+pub struct PublishBroadcastEvent<W, T: Clone + Send + Sync + 'static> {
+    name: String,
+    key: BroadcastEventKey<T>,
+    event: T,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Clone + Send + Sync + 'static> PublishBroadcastEvent<W, T> {
+    /// Creates the leaf for a broadcast event key and value.
+    #[must_use]
+    pub fn new(name: impl Into<String>, key: BroadcastEventKey<T>, event: T) -> Self {
+        Self {
+            name: name.into(),
+            key,
+            event,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The broadcast event key used by this leaf.
+    #[must_use]
+    pub fn key(&self) -> &BroadcastEventKey<T> {
+        &self.key
+    }
+
+    /// The value published on each tick.
+    #[must_use]
+    pub fn event(&self) -> &T {
+        &self.event
+    }
+}
+
+impl<W, T: Clone + Send + Sync + 'static> Node<W> for PublishBroadcastEvent<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        self.key.publish(ctx, self.event.clone());
+        Status::Success
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::PublishBroadcastEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("event"), String::from(self.key.name()))]
+    }
+}
+
+/// Waits until a typed blackboard key changes.
+///
+/// The first tick arms the node at the key's current version and returns
+/// `Running`. A later tick returns `Success` once [`Blackboard::key_version`]
+/// changes; subsequent ticks re-arm at the new version. While waiting the node
+/// registers an event wake hint, and blackboard mutations notify the board's
+/// wake notifier.
+///
+/// [`Blackboard::key_version`]: crate::Blackboard::key_version
+pub struct WaitForKeyChange<W, T: Send + Sync + 'static> {
+    name: String,
+    key: Key<T>,
+    last_version: Option<u64>,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W, T: Send + Sync + 'static> WaitForKeyChange<W, T> {
+    /// Creates the node for a typed key.
+    #[must_use]
+    pub fn new(key: &Key<T>) -> Self {
+        Self {
+            name: String::from("WaitForKeyChange"),
+            key: *key,
+            last_version: None,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// The watched key.
+    #[must_use]
+    pub fn key(&self) -> &Key<T> {
+        &self.key
+    }
+}
+
+impl<W, T: Send + Sync + 'static> Node<W> for WaitForKeyChange<W, T> {
+    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+        let version = ctx.with_blackboard(|board| board.key_version(&self.key));
+        match self.last_version {
+            Some(previous) if previous != version => {
+                self.last_version = Some(version);
+                Status::Success
+            }
+            Some(_) => {
+                ctx.wake_on_event();
+                Status::Running
+            }
+            None => {
+                self.last_version = Some(version);
+                ctx.wake_on_event();
+                Status::Running
+            }
+        }
+    }
+
+    fn abort(&mut self, _ctx: &mut Context<'_, W>) {
+        self.last_version = None;
+    }
+
+    fn reset(&mut self) {
+        self.last_version = None;
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::WaitForKeyChange
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
+    }
+
+    fn save_own_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&self.last_version))
+    }
+
+    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(last_version) = state::decode::<Option<u64>>(bytes) else {
+            return false;
+        };
+        self.last_version = last_version;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&self.last_version))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        self.load_own_state(bytes)
+    }
+}
+
+/// Severity used by the [`Log`] leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "config",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "snake_case")
+)]
+pub enum LogLevel {
+    /// Debug message.
+    Debug,
+    /// Informational message (default).
+    #[default]
+    Info,
+    /// Warning message.
+    Warn,
+    /// Error message.
+    Error,
+}
+
+impl LogLevel {
+    /// Stable lowercase name used in configuration files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Leaf that emits a diagnostic log message and always returns `Success`.
+///
+/// With the `tracing` feature enabled the message is emitted at the configured
+/// level through `tracing`; otherwise the leaf is a no-op that still exposes
+/// its message in [`Node::details`].
+pub struct Log<W> {
+    name: String,
+    level: LogLevel,
+    message: String,
+    _marker: PhantomData<fn() -> W>,
+}
+
+impl<W> Log<W> {
+    /// Creates an informational log leaf.
+    #[must_use]
+    pub fn new(name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            level: LogLevel::Info,
+            message: message.into(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Overrides the display name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Sets the log level.
+    #[must_use]
+    pub fn with_level(mut self, level: LogLevel) -> Self {
+        self.level = level;
+        self
+    }
+
+    /// The configured log level.
+    #[must_use]
+    pub fn level(&self) -> LogLevel {
+        self.level
+    }
+
+    /// The message emitted on each tick.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl<W> Node<W> for Log<W> {
+    fn tick(&mut self, _ctx: &mut Context<'_, W>) -> Status {
+        #[cfg(feature = "tracing")]
+        match self.level {
+            LogLevel::Debug => tracing::debug!(target: "playact", "{}", self.message),
+            LogLevel::Info => tracing::info!(target: "playact", "{}", self.message),
+            LogLevel::Warn => tracing::warn!(target: "playact", "{}", self.message),
+            LogLevel::Error => tracing::error!(target: "playact", "{}", self.message),
+        }
+        Status::Success
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Log
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("level"), String::from(self.level.as_str())),
+            (String::from("message"), self.message.clone()),
+        ]
+    }
+}
+
+macro_rules! constant_leaf {
+    ($type:ident, $kind:ident, $default_name:literal, $status:expr) => {
+        #[doc = concat!("Leaf that always returns `", stringify!($status), "`.")]
+        pub struct $type<W> {
+            name: String,
+            _marker: PhantomData<fn() -> W>,
+        }
+
+        impl<W> $type<W> {
+            /// Creates the leaf with the default display name.
+            #[must_use]
+            pub fn new() -> Self {
+                Self {
+                    name: String::from($default_name),
+                    _marker: PhantomData,
+                }
+            }
+
+            /// Overrides the display name.
+            #[must_use]
+            pub fn with_name(mut self, name: impl Into<String>) -> Self {
+                self.name = name.into();
+                self
+            }
+        }
+
+        impl<W> Default for $type<W> {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl<W> Node<W> for $type<W> {
+            fn tick(&mut self, _ctx: &mut Context<'_, W>) -> Status {
+                $status
+            }
+
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            fn kind(&self) -> Kind {
+                Kind::$kind
+            }
+        }
+    };
+}
+
+constant_leaf!(Succeed, Succeed, "Succeed", Status::Success);
+constant_leaf!(Fail, Fail, "Fail", Status::Failure);
+constant_leaf!(
+    AlwaysRunning,
+    AlwaysRunning,
+    "AlwaysRunning",
+    Status::Running
+);
+constant_leaf!(Noop, Noop, "Noop", Status::Success);
+
 #[cfg(test)]
 mod tests {
     use crate::blackboard::Blackboard;
