@@ -96,16 +96,23 @@ impl Parse for Node {
 /// ```
 ///
 /// Composite nodes: `sequence`, `reactive_sequence`, `selector`,
-/// `reactive_selector`, `random_selector(seed)`, `parallel(success, failure)`,
-/// `mem_parallel(success, failure)`, `race`.
+/// `reactive_selector`, `random_selector(seed)`, `weighted_random_selector(children, seed)`,
+/// `utility_selector(children)`, `parallel(success, failure)`,
+/// `mem_parallel(success, failure)`, `race`, `switch(name, key, branches)`,
+/// `if_then_else(condition) { then_child, else_child }` (exactly two children).
 ///
 /// Decorator nodes: `inverter`, `always_succeed`, `always_fail`, `repeat(n)`,
-/// `retry(n)`, `until_success`, `until_failure`, `cooldown(duration)`,
-/// `timeout(duration)`, `limiter(n)`, `throttle(window, max)`,
-/// `guard(condition)`; a decorator block must contain exactly one child.
+/// `retry(n)`, `until_success`, `until_failure`, `probability(chance, seed)`,
+/// `cooldown(duration)`, `timeout(duration)`, `limiter(n)`, `throttle(window, max)`,
+/// `guard(condition)`, `while_do(condition)`, `on_change(key)`,
+/// `scoped(name, inputs, outputs)`, `contract(name, required, provided)`,
+/// `identified(id)`; a decorator block must contain exactly one child.
 ///
-/// Leaves: `action(name, closure)`, `condition(name, closure)`, `wait(duration)`,
-/// `set_value(name, key, value)`, `raw(expression)`.
+/// Leaves: `action(name, closure)`, `try_action(name, closure)`,
+/// `async_action(name, closure)`, `condition(name, closure)`, `wait(duration)`,
+/// `wait_until(name, predicate)`, `wait_for_event(key)`,
+/// `wait_for_broadcast_event(key)`, `set_value(name, key, value)`,
+/// `subtree(factory)`, `raw(expression)`.
 ///
 /// Expands to `Result<BehaviorTree<WorldType>, BuildError>`.
 #[proc_macro]
@@ -120,14 +127,11 @@ pub fn bt(input: TokenStream) -> TokenStream {
 /// Derives the `playact::Node` implementation for a custom node.
 ///
 /// The struct must provide an inherent method with the same signature as
-/// `Node::tick`:
-///
-/// > **Warning:** the generated implementation calls the inherent method by
-/// > name. If the inherent `tick` (or an enabled `abort`/`reset`/state method)
-/// > is missing, the call resolves back to the generated trait method and
-/// > recurses until the stack overflows. Rust's `unconditional_recursion` lint
-/// > does not report inside proc-macro expansions, so this cannot be caught at
-/// > compile time today. Keep the inherent method next to the struct.
+/// `Node::tick`. Missing inherent methods (`tick`, or an enabled
+/// `abort`/`reset`/state method) are reported as a compile-time ambiguity error
+/// rather than recursing at runtime: the generated delegations import a helper
+/// trait with the same method names, so only an inherent method resolves
+/// unambiguously.
 ///
 ///
 /// ```ignore
@@ -186,10 +190,30 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
     let kind = node.kind.to_string();
     let node_kind = &node.kind;
     match kind.as_str() {
-        "action" | "condition" | "wait" | "set_value" | "raw" => {
+        "action" | "condition" | "wait" | "set_value" | "raw" | "try_action"
+        | "async_action" | "wait_until" | "wait_for_event" | "wait_for_broadcast_event"
+        | "switch" | "switch_with_default" | "weighted_random_selector" | "utility_selector"
+        | "subtree" => {
             let args = require_args(node)?;
             reject_children(node)?;
             Ok(quote!(.#node_kind(#args)))
+        }
+        "if_then_else" => {
+            let args = require_args(node)?;
+            let children = require_children(node)?;
+            if children.len() != 2 {
+                return Err(syn::Error::new(
+                    node.kind.span(),
+                    "`if_then_else` requires exactly two children (then, else)",
+                ));
+            }
+            let then_call = expand_node(&children[0], path)?;
+            let else_call = expand_node(&children[1], path)?;
+            Ok(quote!(.if_then_else(
+                #args,
+                |__b| __b #then_call,
+                |__b| __b #else_call
+            )))
         }
         "sequence" | "reactive_sequence" | "selector" | "reactive_selector" | "race" => {
             reject_args(node)?;
@@ -212,7 +236,8 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
             let child_call = expand_node(child, path)?;
             Ok(quote!(.#node_kind(|__b| __b #child_call)))
         }
-        "repeat" | "retry" | "cooldown" | "timeout" | "limiter" | "throttle" | "guard" => {
+        "repeat" | "retry" | "cooldown" | "timeout" | "limiter" | "throttle" | "guard"
+        | "probability" | "while_do" | "on_change" | "scoped" | "contract" | "identified" => {
             let args = require_args(node)?;
             let child = require_single_child(node)?;
             let child_call = expand_node(child, path)?;

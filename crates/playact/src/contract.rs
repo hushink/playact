@@ -165,6 +165,19 @@ impl<W> Node<W> for SubtreeContract<W> {
         Kind::Contract
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        let names = |keys: &[&'static dyn KeySpec]| {
+            keys.iter()
+                .map(|key| key.name())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        alloc::vec![
+            (String::from("required"), names(&self.required)),
+            (String::from("provided"), names(&self.provided)),
+        ]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         core::slice::from_ref(&self.child)
     }

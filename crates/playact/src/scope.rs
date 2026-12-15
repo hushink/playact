@@ -263,6 +263,20 @@ impl<W> Node<W> for ScopedSubtree<W> {
         Kind::ScopedSubtree
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        let names = |mappings: &[ScopedMapping]| {
+            mappings
+                .iter()
+                .map(|mapping| mapping.target.name())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        alloc::vec![
+            (String::from("inputs"), names(&self.inputs)),
+            (String::from("outputs"), names(&self.outputs)),
+        ]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         core::slice::from_ref(&self.child)
     }

@@ -98,6 +98,7 @@ impl NodeStats {
 #[derive(Default)]
 struct Inner {
     nodes: BTreeMap<Vec<usize>, NodeStats>,
+    by_id: BTreeMap<NodeId, NodeStats>,
     active: BTreeMap<Vec<usize>, Instant>,
 }
 
@@ -139,14 +140,21 @@ impl StatsTracer {
         self.lock().nodes.get(path).cloned()
     }
 
-    /// Snapshot of the statistics for the given stable identity.
+    /// Snapshot of the statistics for the given stable identity, aggregated
+    /// across event paths.
     #[must_use]
     pub fn node_by_id(&self, id: &NodeId) -> Option<NodeStats> {
+        self.lock().by_id.get(id).cloned()
+    }
+
+    /// Snapshot of all stable-identity aggregations, sorted by ID.
+    #[must_use]
+    pub fn nodes_by_id(&self) -> Vec<(NodeId, NodeStats)> {
         self.lock()
-            .nodes
-            .values()
-            .find(|stats| stats.id.as_ref() == Some(id))
-            .cloned()
+            .by_id
+            .iter()
+            .map(|(id, stats)| (id.clone(), stats.clone()))
+            .collect()
     }
 
     /// Number of nodes tracked so far.
@@ -335,6 +343,7 @@ impl StatsTracer {
     pub fn clear(&self) {
         let mut inner = self.lock();
         inner.nodes.clear();
+        inner.by_id.clear();
         inner.active.clear();
     }
 
@@ -344,6 +353,18 @@ impl StatsTracer {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn ensure_id_entry(inner: &mut Inner, id: Option<&NodeId>, name: &str, kind: Kind) {
+        if let Some(id) = id {
+            let stats = inner
+                .by_id
+                .entry(id.clone())
+                .or_insert_with(|| NodeStats::new(name, kind));
+            stats.id = Some(id.clone());
+            stats.name = String::from(name);
+            stats.kind = kind;
+        }
+    }
+
     fn entry<'a>(
         inner: &'a mut Inner,
         id: Option<&NodeId>,
@@ -351,6 +372,7 @@ impl StatsTracer {
         kind: Kind,
         path: &[usize],
     ) -> &'a mut NodeStats {
+        Self::ensure_id_entry(inner, id, name, kind);
         let stats = inner
             .nodes
             .entry(path.to_vec())
@@ -514,6 +536,11 @@ impl Tracer for StatsTracer {
                     .remove(&path)
                     .map_or(Duration::ZERO, |start| start.elapsed());
                 Self::entry(&mut inner, id, name, kind, &path).record(status, elapsed);
+                if let Some(id) = id
+                    && let Some(stats) = inner.by_id.get_mut(id)
+                {
+                    stats.record(status, elapsed);
+                }
             }
             TraceEvent::Abort {
                 id,
@@ -525,6 +552,11 @@ impl Tracer for StatsTracer {
                 let path = path.to_vec();
                 inner.active.remove(&path);
                 Self::entry(&mut inner, id, name, kind, &path).aborts += 1;
+                if let Some(id) = id
+                    && let Some(stats) = inner.by_id.get_mut(id)
+                {
+                    stats.aborts += 1;
+                }
             }
             TraceEvent::Error {
                 id,
@@ -535,6 +567,11 @@ impl Tracer for StatsTracer {
             } => {
                 let path = path.to_vec();
                 Self::entry(&mut inner, id, name, kind, &path).errors += 1;
+                if let Some(id) = id
+                    && let Some(stats) = inner.by_id.get_mut(id)
+                {
+                    stats.errors += 1;
+                }
             }
         }
     }

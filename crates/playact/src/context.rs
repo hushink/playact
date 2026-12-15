@@ -66,8 +66,11 @@ impl<'a> TraceState<'a> {
         }
     }
 
-    fn scoped() -> Self {
-        Self::new(None)
+    fn tracer_mut<'s>(&'s mut self) -> Option<&'s mut (dyn Tracer + Send)> {
+        match self.tracer.as_mut() {
+            Some(tracer) => Some(&mut **tracer),
+            None => None,
+        }
     }
 }
 
@@ -479,7 +482,7 @@ impl<'a, W> Context<'a, W> {
                     id: self.trace.current_id.as_ref(),
                     name: root.name(),
                     kind,
-                    path: &[],
+                    path: &self.trace.path,
                     time,
                 });
             }
@@ -498,7 +501,7 @@ impl<'a, W> Context<'a, W> {
                     id: self.trace.current_id.as_ref(),
                     name: root.name(),
                     kind,
-                    path: &[],
+                    path: &self.trace.path,
                     status,
                     time,
                 });
@@ -511,19 +514,45 @@ impl<'a, W> Context<'a, W> {
         status
     }
 
-    /// Create a child context for service nodes that emits no Tracer events.
-    ///
-    /// Services share the world / blackboard / time with the main tree, but
-    /// service subtrees do not enter the main tree's event path; callers should
-    /// drop the returned context as soon as one service tick ends.
+    /// Create a child context for service nodes (service index 0).
+    #[cfg(test)]
     pub(crate) fn service_context(&mut self) -> Context<'_, W> {
-        let step_budget = self.step_budget.borrow_mut();
-        let wake = self.wake.borrow_mut();
+        self.service_context_for(0)
+    }
+
+    /// Create a child context for the service at `service_index`.
+    ///
+    /// Services share the world / blackboard / time with the main tree. Service
+    /// events use paths prefixed with [`crate::trace::SERVICE_PATH_PREFIX`] and
+    /// the service index, and callers should drop the returned context as soon
+    /// as one service tick ends.
+    pub(crate) fn service_context_for<'b>(
+        &'b mut self,
+        service_index: usize,
+    ) -> Context<'b, W>
+    where
+        'a: 'b,
+    {
+        let Self {
+            world,
+            blackboard,
+            time,
+            trace,
+            step_budget,
+            wake,
+        } = self;
+        let step_budget = step_budget.borrow_mut();
+        let wake = wake.borrow_mut();
+        let tracer: Option<&'b mut (dyn Tracer + Send)> = trace.tracer_mut();
+        let mut child_trace = TraceState::new(tracer);
+        child_trace
+            .path
+            .extend([crate::trace::SERVICE_PATH_PREFIX, service_index]);
         Context {
-            world: &mut *self.world,
-            blackboard: &mut *self.blackboard,
-            time: self.time,
-            trace: TraceState::new(None),
+            world: &mut **world,
+            blackboard: &mut **blackboard,
+            time: *time,
+            trace: child_trace,
             step_budget: StepBudget::Borrowed(step_budget),
             wake: WakeState::Borrowed(wake),
         }
@@ -532,14 +561,31 @@ impl<'a, W> Context<'a, W> {
     pub(crate) fn scoped_context<'b>(
         &'b mut self,
         blackboard: &'b mut Blackboard,
-    ) -> Context<'b, W> {
-        let step_budget = self.step_budget.borrow_mut();
-        let wake = self.wake.borrow_mut();
+    ) -> Context<'b, W>
+    where
+        'a: 'b,
+    {
+        let Self {
+            world,
+            time,
+            trace,
+            step_budget,
+            wake,
+            ..
+        } = self;
+        let parent_path = trace.path.clone();
+        let parent_id = trace.current_id.clone();
+        let step_budget = step_budget.borrow_mut();
+        let wake = wake.borrow_mut();
+        let tracer: Option<&'b mut (dyn Tracer + Send)> = trace.tracer_mut();
+        let mut child_trace = TraceState::new(tracer);
+        child_trace.path = parent_path;
+        child_trace.current_id = parent_id;
         Context {
-            world: &mut *self.world,
+            world: &mut **world,
             blackboard,
-            time: self.time,
-            trace: TraceState::scoped(),
+            time: *time,
+            trace: child_trace,
             step_budget: StepBudget::Borrowed(step_budget),
             wake: WakeState::Borrowed(wake),
         }

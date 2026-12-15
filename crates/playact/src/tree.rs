@@ -322,8 +322,8 @@ impl<W> BehaviorTree<W> {
                 if !service_timings[index].due(now) {
                     continue;
                 }
-                let mut service_ctx = ctx.service_context();
-                let service_status_value = service.tick(&mut service_ctx);
+                let mut service_ctx = ctx.service_context_for(index);
+                let service_status_value = service_ctx.tick_root(service);
                 service_status[index] = Some(service_status_value);
                 service_timings[index].mark_run(now);
             }
@@ -394,8 +394,8 @@ impl<W> BehaviorTree<W> {
                 if !service_timings[index].due(now) {
                     continue;
                 }
-                let mut service_ctx = ctx.service_context();
-                let service_status_value = service.tick(&mut service_ctx);
+                let mut service_ctx = ctx.service_context_for(index);
+                let service_status_value = service_ctx.tick_root(service);
                 service_status[index] = Some(service_status_value);
                 service_timings[index].mark_run(now);
             }
@@ -490,9 +490,10 @@ impl<W> BehaviorTree<W> {
                 abort_terminal_children(root, &mut ctx);
             }
 
-            for (service, status) in services.iter_mut().zip(service_status.iter()) {
-                let mut service_ctx = ctx.service_context();
-                if *status == Some(Status::Running) {
+            for (index, service) in services.iter_mut().enumerate() {
+                let running = service_status[index] == Some(Status::Running);
+                let mut service_ctx = ctx.service_context_for(index);
+                if running {
                     service.abort(&mut service_ctx);
                 }
                 service.reset();
@@ -541,9 +542,10 @@ impl<W> BehaviorTree<W> {
                 abort_terminal_children(root, &mut ctx);
             }
 
-            for (service, status) in services.iter_mut().zip(service_status.iter()) {
-                let mut service_ctx = ctx.service_context();
-                if *status == Some(Status::Running) {
+            for (index, service) in services.iter_mut().enumerate() {
+                let running = service_status[index] == Some(Status::Running);
+                let mut service_ctx = ctx.service_context_for(index);
+                if running {
                     service.abort(&mut service_ctx);
                 }
                 service.reset();
@@ -804,8 +806,8 @@ impl<W> Node<W> for BehaviorTree<W> {
             if !self.service_timings[index].due(now) {
                 continue;
             }
-            let mut service_ctx = ctx.service_context();
-            let status = self.services[index].tick(&mut service_ctx);
+            let mut service_ctx = ctx.service_context_for(index);
+            let status = service_ctx.tick_root(&mut self.services[index]);
             self.service_status[index] = Some(status);
             self.service_timings[index].mark_run(now);
         }
@@ -820,7 +822,7 @@ impl<W> Node<W> for BehaviorTree<W> {
 
         for index in 0..self.services.len() {
             let running = self.service_status.get(index) == Some(&Some(Status::Running));
-            let mut service_ctx = ctx.service_context();
+            let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
             }
@@ -836,7 +838,7 @@ impl<W> Node<W> for BehaviorTree<W> {
     fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
         for index in 0..self.services.len() {
             let running = self.service_status.get(index) == Some(&Some(Status::Running));
-            let mut service_ctx = ctx.service_context();
+            let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
             }
@@ -1099,6 +1101,8 @@ pub struct TreeDescription {
     pub id: Option<NodeId>,
     /// The node kind label.
     pub kind: Kind,
+    /// Key/value parameters reported by the node (timings, limits, keys, ...).
+    pub details: Vec<(String, String)>,
     /// Descriptions of the child nodes.
     pub children: Vec<TreeDescription>,
 }
@@ -1109,6 +1113,7 @@ impl TreeDescription {
             name: node.name().to_string(),
             id: node.id().cloned(),
             kind: node.kind(),
+            details: node.details(),
             children: node
                 .children()
                 .iter()
@@ -1297,6 +1302,10 @@ impl<W> Node<W> for Named<W> {
 
     fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
         core::slice::from_mut(&mut self.child)
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        self.child.details()
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {

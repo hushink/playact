@@ -153,6 +153,13 @@ where
     fn kind(&self) -> Kind {
         Kind::Compare
     }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("key"), String::from(self.key.name())),
+            (String::from("op"), String::from(self.op.as_str())),
+        ]
+    }
 }
 
 #[cfg(test)]

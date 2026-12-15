@@ -71,6 +71,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, T
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::blackboard::BlackboardEntry;
 use crate::diff::{DiffHistory, TreeDiff};
 use crate::node::Kind;
 use crate::reload::ReloadReport;
@@ -199,11 +200,13 @@ impl<'a, W> Inspector<'a, W> {
             (None, None) => None,
         };
 
+        let blackboard = self.tree.blackboard().entries();
         render_report(
             &title,
             self.tree.name(),
             &description,
             &services,
+            &blackboard,
             stats.as_ref(),
             ReportExtras {
                 diff,
@@ -965,6 +968,7 @@ fn render_report(
     tree_name: &str,
     root: &TreeDescription,
     services: &[TreeDescription],
+    blackboard: &[BlackboardEntry],
     stats: Option<&BTreeMap<Vec<usize>, NodeStats>>,
     extras: ReportExtras<'_>,
     refresh_seconds: u64,
@@ -1066,6 +1070,29 @@ fn render_report(
             render_tree_node(&mut out, service, stats, &mut path, false);
         }
         out.push_str("</ul>\n</div>\n");
+    }
+    out.push_str("</section>\n");
+
+    out.push_str("<section>\n<h2>Blackboard</h2>\n");
+    if blackboard.is_empty() {
+        out.push_str("<p class=\"muted\">Blackboard is empty.</p>\n");
+    } else {
+        out.push_str(
+            "<div class=\"panel table-wrap\"><table>\n<thead><tr>\
+             <th>Key</th><th>Type</th><th>Value</th></tr></thead>\n<tbody>\n",
+        );
+        for entry in blackboard {
+            let value = entry.value.as_deref().unwrap_or("no formatter");
+            let _ = writeln!(
+                out,
+                "<tr><td><code>{}</code></td><td><code>{}</code></td>\
+                 <td><code>{}</code></td></tr>",
+                escape_html(entry.key),
+                escape_html(entry.type_name),
+                escape_html(value)
+            );
+        }
+        out.push_str("</tbody>\n</table></div>\n");
     }
     out.push_str("</section>\n");
 
@@ -1452,6 +1479,18 @@ fn write_node_header(
             escape_html(id.as_str())
         );
     }
+    if !node.details.is_empty() {
+        out.push_str("<span class=\"details\">");
+        for (key, value) in &node.details {
+            let _ = write!(
+                out,
+                "<code>{}=\"{}\"</code> ",
+                escape_html(key),
+                escape_html(value)
+            );
+        }
+        out.push_str("</span>");
+    }
     if let Some(stats) = stats {
         let _ = write!(
             out,
@@ -1756,6 +1795,14 @@ details > summary::-webkit-details-marker { display: none; }
   color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.details {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 12px;
+}
+.details code {
+  margin-right: 4px;
 }
 .status {
   padding: 1px 8px;

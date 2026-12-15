@@ -6,6 +6,8 @@
 //! by `Key<T>`.
 
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId, type_name};
@@ -91,7 +93,23 @@ type Listener = Box<dyn FnMut(&BlackboardChange) + Send>;
 
 struct Slot {
     key: SlotKey,
+    type_name: &'static str,
     value: Box<dyn Any + Send>,
+}
+
+fn format_debug<T: fmt::Debug + 'static>(value: &dyn Any) -> Option<String> {
+    value.downcast_ref::<T>().map(|value| format!("{value:?}"))
+}
+
+/// A read-only snapshot of one blackboard slot for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlackboardEntry {
+    /// Key name.
+    pub key: &'static str,
+    /// Rust type name of the stored value's type.
+    pub type_name: &'static str,
+    /// Debug-formatted value, or `None` when no formatter is registered.
+    pub value: Option<String>,
 }
 
 fn same_slot(left: SlotKey, right: SlotKey) -> bool {
@@ -146,6 +164,7 @@ pub struct Blackboard {
     slot_versions: Vec<(SlotKey, u64)>,
     clear_revision: u64,
     wake_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    debug_formatters: Vec<(TypeId, fn(&dyn Any) -> Option<String>)>,
 }
 
 impl Blackboard {
@@ -249,6 +268,7 @@ impl Blackboard {
         } else {
             self.slots.push(Slot {
                 key: slot,
+                type_name: type_name::<T>(),
                 value: Box::new(value),
             });
             None
@@ -300,6 +320,7 @@ impl Blackboard {
             None => {
                 self.slots.push(Slot {
                     key: slot,
+                    type_name: type_name::<T>(),
                     value: Box::new(f()),
                 });
                 self.bump(slot);
@@ -359,6 +380,77 @@ impl Blackboard {
         self.clear_revision = self.revision;
         self.slot_versions.clear();
         self.notify(&BlackboardChange::Cleared);
+    }
+
+    /// Registers a `Debug` formatter for values of type `T`.
+    ///
+    /// Used by [`Blackboard::entries`] (and the inspector) to display custom
+    /// blackboard values. Common primitive types, strings, and `Duration` are
+    /// formatted automatically.
+    pub fn register_debug<T: fmt::Debug + Send + 'static>(&mut self) {
+        let type_id = TypeId::of::<T>();
+        if !self
+            .debug_formatters
+            .iter()
+            .any(|(registered, _)| *registered == type_id)
+        {
+            self.debug_formatters
+                .push((type_id, format_debug::<T>));
+        }
+    }
+
+    /// Returns diagnostic snapshots of every slot in insertion order.
+    ///
+    /// Values of common primitive/string types and types registered with
+    /// [`Blackboard::register_debug`] are formatted; other values have
+    /// `value: None` while still reporting their key and type name.
+    #[must_use]
+    pub fn entries(&self) -> Vec<BlackboardEntry> {
+        self.slots
+            .iter()
+            .map(|slot| BlackboardEntry {
+                key: slot.key.0,
+                type_name: slot.type_name,
+                value: self.format_slot_value(&*slot.value, slot.key.1),
+            })
+            .collect()
+    }
+
+    fn format_slot_value(&self, value: &dyn Any, type_id: TypeId) -> Option<String> {
+        for (registered, formatter) in &self.debug_formatters {
+            if *registered == type_id {
+                return formatter(value);
+            }
+        }
+        if let Some(value) = value.downcast_ref::<bool>() {
+            return Some(format!("{value}"));
+        }
+        macro_rules! format_int {
+            ($($ty:ty),* $(,)?) => {
+                $(
+                    if let Some(value) = value.downcast_ref::<$ty>() {
+                        return Some(format!("{value}"));
+                    }
+                )*
+            };
+        }
+        format_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+        if let Some(value) = value.downcast_ref::<f32>() {
+            return Some(format!("{value}"));
+        }
+        if let Some(value) = value.downcast_ref::<f64>() {
+            return Some(format!("{value}"));
+        }
+        if let Some(value) = value.downcast_ref::<String>() {
+            return Some(format!("{value:?}"));
+        }
+        if let Some(value) = value.downcast_ref::<&'static str>() {
+            return Some(format!("{value:?}"));
+        }
+        if let Some(value) = value.downcast_ref::<core::time::Duration>() {
+            return Some(format!("{value:?}"));
+        }
+        None
     }
 
     /// Installs (or removes) a callback invoked when an event is published.

@@ -383,6 +383,10 @@ impl<W> Node<W> for IdentifiedNode<W> {
         self.inner.children_mut()
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        self.inner.details()
+    }
+
     fn save_own_state(&self) -> Option<Vec<u8>> {
         self.inner.save_own_state()
     }
@@ -495,6 +499,15 @@ pub trait Node<W>: Send {
     /// [`NodeIdSnapshot`]: crate::NodeIdSnapshot
     fn children_mut(&mut self) -> &mut [BoxedNode<W>] {
         &mut []
+    }
+
+    /// Key/value parameters for debugging and inspection.
+    ///
+    /// Built-in nodes report their timing, limits, keys, and thresholds so
+    /// `describe()` and the inspector can display them. The default is empty;
+    /// wrapper nodes that hide an inner node should forward this method.
+    fn details(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// Export only this node's own state, excluding child state.

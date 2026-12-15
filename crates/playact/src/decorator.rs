@@ -363,6 +363,13 @@ impl<W> Node<W> for Repeat<W> {
         Kind::Repeat
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("times"),
+            alloc::format!("{}", self.times.get())
+        )]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         single_child(&self.child)
     }
@@ -491,6 +498,13 @@ impl<W> Node<W> for Retry<W> {
 
     fn kind(&self) -> Kind {
         Kind::Retry
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("max_attempts"),
+            alloc::format!("{}", self.max_attempts.get())
+        )]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -855,6 +869,13 @@ impl<W> Node<W> for Probability<W> {
         Kind::Probability
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (String::from("chance"), alloc::format!("{}", self.chance)),
+            (String::from("seed"), alloc::format!("{}", self.seed)),
+        ]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         single_child(&self.child)
     }
@@ -1093,6 +1114,13 @@ impl<W> Node<W> for Cooldown<W> {
         Kind::Cooldown
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("duration_ms"),
+            alloc::format!("{}", self.duration.as_millis())
+        )]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         single_child(&self.child)
     }
@@ -1222,6 +1250,13 @@ impl<W> Node<W> for Timeout<W> {
         Kind::Timeout
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("duration_ms"),
+            alloc::format!("{}", self.duration.as_millis())
+        )]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         single_child(&self.child)
     }
@@ -1330,6 +1365,13 @@ impl<W> Node<W> for Limiter<W> {
 
     fn kind(&self) -> Kind {
         Kind::Limiter
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("max"),
+            alloc::format!("{}", self.max.get())
+        )]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1582,6 +1624,16 @@ impl<W> Node<W> for Throttle<W> {
         Kind::Throttle
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (
+                String::from("window_ms"),
+                alloc::format!("{}", self.window.as_millis())
+            ),
+            (String::from("max"), alloc::format!("{}", self.max.get())),
+        ]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         single_child(&self.child)
     }
@@ -1722,6 +1774,13 @@ impl<W, T: Send + 'static> Node<W> for OnChange<W, T> {
 
     fn kind(&self) -> Kind {
         Kind::OnChange
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("key"),
+            String::from(self.key.name())
+        )]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {

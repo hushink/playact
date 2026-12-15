@@ -404,6 +404,13 @@ where
         Kind::SubtreeSlot
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("key"),
+            String::from(self.key.name())
+        )]
+    }
+
     fn reseed_self(&mut self, seed: u64) {
         self.reseed_seed = Some(seed);
         let derived = crate::random::derive_seed(seed, 0);

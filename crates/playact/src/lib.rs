@@ -95,6 +95,47 @@ extern crate alloc;
 #[doc(hidden)]
 pub mod __private {
     pub use alloc::vec::Vec;
+
+    /// Helper trait that makes missing inherent `BtNode` methods a compile
+    /// error instead of an infinite recursion.
+    ///
+    /// Generated `Node` delegations import this trait anonymously; an inherent
+    /// method always wins over trait methods, while a missing inherent method
+    /// becomes ambiguous with the trait method and fails to compile.
+    pub trait RequireInherentNodeMethods<W> {
+        /// Placeholder tick.
+        fn tick(&mut self, _ctx: &mut crate::Context<'_, W>) -> crate::Status {
+            crate::Status::Failure
+        }
+
+        /// Placeholder abort.
+        fn abort(&mut self, _ctx: &mut crate::Context<'_, W>) {}
+
+        /// Placeholder reset.
+        fn reset(&mut self) {}
+
+        /// Placeholder own-state save.
+        fn save_own_state(&self) -> Option<Vec<u8>> {
+            None
+        }
+
+        /// Placeholder own-state load.
+        fn load_own_state(&mut self, _state: &[u8]) -> bool {
+            false
+        }
+
+        /// Placeholder state save.
+        fn save_state(&self) -> Option<Vec<u8>> {
+            None
+        }
+
+        /// Placeholder state load.
+        fn load_state(&mut self, _state: &[u8]) -> bool {
+            false
+        }
+    }
+
+    impl<W, T: ?Sized> RequireInherentNodeMethods<W> for T {}
 }
 
 #[cfg(feature = "std")]
@@ -215,7 +256,7 @@ pub use subtree::{SubtreeFactory, SubtreeSlot};
 #[cfg(feature = "test-util")]
 pub use testing::TestDriver;
 pub use time::Time;
-pub use trace::{AbortReason, MultiTracer, TraceEvent, Tracer};
+pub use trace::{AbortReason, MultiTracer, SampledTracer, TraceEvent, Tracer};
 pub use tree::{BehaviorTree, NodePath, TreeDescription};
 #[cfg(feature = "std")]
 pub use wake::WakeSignal;
@@ -225,6 +266,20 @@ pub use trace::TracingTracer;
 
 #[cfg(feature = "macros")]
 pub use playact_macros::{BtNode, bt};
+
+/// Compile-fail regression test: a `#[derive(BtNode)]` struct without an
+/// inherent `tick` method must fail to compile rather than recurse at runtime.
+///
+/// ```compile_fail
+/// use playact::BtNode;
+///
+/// #[derive(BtNode)]
+/// #[bt(world = ())]
+/// struct MissingTick;
+/// ```
+#[cfg(feature = "macros")]
+#[doc(hidden)]
+pub struct _DeriveCompileFailTest;
 
 /// Centralized imports of common types and macros.
 pub mod prelude {
@@ -241,7 +296,7 @@ pub mod prelude {
         Cooldown, DEFAULT_STEP_BUDGET, DiffEntry, DiffHistory, DiffNode, EventKey, EventQueue,
         Guard, IdentifiedNode, IfThenElse, Inverter, Key, KeySpec, Kind, Limiter,
         MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode, MultiTracer, NODE_ID_SNAPSHOT_VERSION,
-        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race, TickSchedule, TickScheduler,
+        Node, NodeId, NodeIdSnapshot, NodeIdSnapshotError, NodePath, OnChange, Parallel, Probability, Race, SampledTracer, TickSchedule, TickScheduler,
         RandomSelector, ReactiveSelector, ReactiveSequence, ReloadReport, RenamedNode, Repeat,
         RestoreError, Retry, SNAPSHOT_VERSION, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
         SetValue, Status, SubtreeContract, SubtreeFactory, SubtreeSlot, Switch, Threshold,

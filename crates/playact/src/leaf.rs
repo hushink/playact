@@ -268,6 +268,13 @@ impl<W> Node<W> for Wait<W> {
         Kind::Wait
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("duration_ms"),
+            alloc::format!("{}", self.duration.as_millis())
+        )]
+    }
+
     fn save_own_state(&self) -> Option<Vec<u8>> {
         Some(state::encode(&self.start))
     }
@@ -392,6 +399,13 @@ impl<W, T: Send + 'static> Node<W> for WaitForEvent<W, T> {
     fn kind(&self) -> Kind {
         Kind::WaitForEvent
     }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("event"),
+            String::from(self.key.name())
+        )]
+    }
 }
 
 /// Wait for the next event on a broadcast event channel.
@@ -465,6 +479,13 @@ impl<W, T: Clone + Send + 'static> Node<W> for WaitForBroadcastEvent<W, T> {
 
     fn kind(&self) -> Kind {
         Kind::WaitForBroadcastEvent
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("event"),
+            String::from(self.key.name())
+        )]
     }
 }
 
@@ -601,6 +622,13 @@ impl<W, T: Clone + Send + 'static> Node<W> for SetValue<W, T> {
 
     fn kind(&self) -> Kind {
         Kind::SetValue
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("key"),
+            String::from(self.key.name())
+        )]
     }
 }
 

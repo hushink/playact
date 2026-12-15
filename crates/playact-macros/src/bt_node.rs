@@ -109,6 +109,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let abort_method = attrs.abort.then(|| {
         quote! {
             fn abort(&mut self, ctx: &mut #path::Context<'_, #world>) {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::abort(self, ctx);
             }
         }
@@ -116,6 +117,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let reset_method = attrs.reset.then(|| {
         quote! {
             fn reset(&mut self) {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::reset(self);
             }
         }
@@ -123,10 +125,12 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let own_state_methods = attrs.own_state.then(|| {
         quote! {
             fn save_own_state(&self) -> Option<#path::__private::Vec<u8>> {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::save_own_state(self)
             }
 
             fn load_own_state(&mut self, state: &[u8]) -> bool {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::load_own_state(self, state)
             }
         }
@@ -134,10 +138,12 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let state_methods = attrs.state.then(|| {
         quote! {
             fn save_state(&self) -> Option<#path::__private::Vec<u8>> {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::save_state(self)
             }
 
             fn load_state(&mut self, state: &[u8]) -> bool {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::load_state(self, state)
             }
         }
@@ -149,6 +155,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         impl #impl_generics #path::Node<#world> for #ident #ty_generics #where_clause {
             fn tick(&mut self, ctx: &mut #path::Context<'_, #world>) -> #path::Status {
+                use #path::__private::RequireInherentNodeMethods as _;
                 Self::tick(self, ctx)
             }
 

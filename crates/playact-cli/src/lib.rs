@@ -30,6 +30,8 @@ mod format;
 mod graph;
 mod lint;
 mod migrate;
+mod replay;
+mod run;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -64,6 +66,8 @@ Commands:
   check    Validate configurations and verify canonical formatting
   migrate  Apply declarative version migrations from a manifest
   diff     Compare two configurations and their include file sets
+  run      Build a pure configuration tree and tick it with a virtual clock
+  replay   Compare two recorded trace files
 
 Run `playact <COMMAND> --help` for command options.";
 
@@ -170,7 +174,7 @@ a file field. Include file sets are resolved against --include-base, or each
 input's parent when the option is omitted. Exits nonzero when differences are
 found. --json prints a machine-readable report.";
 
-enum Outcome {
+pub(crate) enum Outcome {
     Success,
     Invalid,
 }
@@ -195,6 +199,8 @@ pub fn main_entry() -> ExitCode {
         Some("check") => run_check(arguments),
         Some("migrate") => run_migrate(arguments),
         Some("diff") => run_diff(arguments),
+        Some("run") => run::run_command(arguments),
+        Some("replay") => replay::replay_command(arguments),
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -1723,7 +1729,7 @@ fn load_schema(path: Option<&Path>) -> Result<Value, Box<dyn Error>> {
     }
 }
 
-fn next_path(
+pub(crate) fn next_path(
     arguments: &mut impl Iterator<Item = OsString>,
     option: &str,
 ) -> Result<PathBuf, Box<dyn Error>> {

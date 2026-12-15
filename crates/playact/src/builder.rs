@@ -16,10 +16,11 @@ use crate::blackboard::Key;
 use crate::compare::{Compare, CompareOp};
 use crate::composite::{
     IfThenElse, MemParallel, Parallel, Race, RandomSelector, ReactiveSelector, ReactiveSequence,
-    Selector, Sequence, Threshold, UtilityChild, UtilitySelector, WeightedChild,
+    Selector, Sequence, Switch, Threshold, UtilityChild, UtilitySelector, WeightedChild,
     WeightedRandomSelector,
 };
 use crate::context::Context;
+use crate::contract::{KeySpec, SubtreeContract};
 use crate::decorator::{
     AlwaysFail, AlwaysSucceed, Cooldown, Guard, Inverter, Limiter, OnChange, Probability, Repeat,
     Retry, Throttle, Timeout, UntilFailure, UntilSuccess, While,
@@ -511,6 +512,48 @@ where
             .set_error(error)
     }
 
+    /// Appends a switch node selecting among pre-built branches by a typed
+    /// blackboard key.
+    ///
+    /// Duplicate branch values are reported as [`BuildError::DuplicateSwitchKey`].
+    pub fn switch<K>(
+        self,
+        name: impl Into<String>,
+        key: &Key<K>,
+        branches: Vec<(K, BoxedNode<W>)>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        K: Clone + PartialEq + Send + 'static,
+    {
+        match Switch::try_new(name, key, branches) {
+            Ok(node) => self.push_node(Box::new(node)),
+            Err(error) => {
+                let placeholder = Switch::new("Switch", key, Vec::new());
+                self.push_node(Box::new(placeholder)).set_error(Some(error))
+            }
+        }
+    }
+
+    /// Like [`BehaviorTreeBuilder::switch`], with a default branch.
+    pub fn switch_with_default<K>(
+        self,
+        name: impl Into<String>,
+        key: &Key<K>,
+        branches: Vec<(K, BoxedNode<W>)>,
+        default: BoxedNode<W>,
+    ) -> BehaviorTreeBuilder<W, S::Next>
+    where
+        K: Clone + PartialEq + Send + 'static,
+    {
+        match Switch::try_new(name, key, branches) {
+            Ok(node) => self.push_node(Box::new(node.with_default(default))),
+            Err(error) => {
+                let placeholder = Switch::new("Switch", key, Vec::new());
+                self.push_node(Box::new(placeholder)).set_error(Some(error))
+            }
+        }
+    }
+
     /// Opens a race node: the first child to return a terminal status wins.
     pub fn race<S2>(
         self,
@@ -699,6 +742,37 @@ where
         self.decorator(f, move |child| {
             Box::new(OnChange::new("OnChange", &key, child))
         })
+    }
+
+    /// Wraps a subtree in a contract: required keys must exist before each
+    /// activation, and provided keys are cleared on activation/abort.
+    pub fn contract<const N: usize, const M: usize>(
+        self,
+        name: impl Into<String>,
+        required: [&'static dyn KeySpec; N],
+        provided: [&'static dyn KeySpec; M],
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        self.decorator(f, move |child| {
+            let mut node = SubtreeContract::new(name, child);
+            for key in required {
+                node = node.require(key);
+            }
+            for key in provided {
+                node = node.provide(key);
+            }
+            Box::new(node)
+        })
+    }
+
+    /// Wraps a child branch and assigns it a stable [`NodeId`].
+    pub fn identified(
+        self,
+        id: impl Into<NodeId>,
+        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
+    ) -> BehaviorTreeBuilder<W, S::Next> {
+        let id = id.into();
+        self.decorator(f, move |child| Box::new(IdentifiedNode::new(id, child)))
     }
 
     /// Wraps a subtree in a private blackboard.

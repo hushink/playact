@@ -36,6 +36,14 @@ impl Threshold {
     }
 }
 
+fn threshold_label(threshold: Threshold) -> String {
+    match threshold {
+        Threshold::All => String::from("all"),
+        Threshold::Any => String::from("any"),
+        Threshold::AtLeast(n) => alloc::format!("at_least:{}", n.get()),
+    }
+}
+
 // ==================== Memory-based sequence ====================
 
 /// Memory-based sequence node.
@@ -793,6 +801,10 @@ impl<W> Node<W> for RandomSelector<W> {
         Kind::RandomSelector
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("seed"), alloc::format!("{}", self.seed))]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         &self.children
     }
@@ -1103,6 +1115,19 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
         Kind::WeightedRandomSelector
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        let weights = self
+            .weights
+            .iter()
+            .map(|weight| alloc::format!("{weight}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        alloc::vec![
+            (String::from("seed"), alloc::format!("{}", self.seed)),
+            (String::from("weights"), weights),
+        ]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         &self.children
     }
@@ -1361,6 +1386,13 @@ impl<W> Node<W> for UtilitySelector<W> {
 
     fn kind(&self) -> Kind {
         Kind::UtilitySelector
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(
+            String::from("hysteresis"),
+            alloc::format!("{}", self.hysteresis)
+        )]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -1696,6 +1728,10 @@ where
         Kind::Switch
     }
 
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![(String::from("key"), String::from(self.key.name()))]
+    }
+
     fn children(&self) -> &[BoxedNode<W>] {
         &self.children
     }
@@ -1884,6 +1920,19 @@ impl<W> Node<W> for Parallel<W> {
 
     fn kind(&self) -> Kind {
         Kind::Parallel
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (
+                String::from("success"),
+                threshold_label(self.success)
+            ),
+            (
+                String::from("failure"),
+                threshold_label(self.failure)
+            ),
+        ]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
@@ -2112,6 +2161,19 @@ impl<W> Node<W> for MemParallel<W> {
 
     fn kind(&self) -> Kind {
         Kind::MemParallel
+    }
+
+    fn details(&self) -> Vec<(String, String)> {
+        alloc::vec![
+            (
+                String::from("success"),
+                threshold_label(self.success)
+            ),
+            (
+                String::from("failure"),
+                threshold_label(self.failure)
+            ),
+        ]
     }
 
     fn children(&self) -> &[BoxedNode<W>] {
