@@ -67,6 +67,13 @@ release branches.
     `async_sequence` / `async_fallback` / `async_parallel` with typed task
     params; `WaitForAnyBroadcastEvent`; closure-driven `EmitCommandWith`; and
     expression builtins `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `round`.
+  - Async completion wake integration: `Blackboard::wake_notifier` /
+    `Context::wake_notifier`, `AsyncTask::is_event_driven`,
+    `ThreadTask::spawn_with_wake` / `spawn_in_with_wake`, and Tokio
+    `spawn_with_wake` / `spawn_on_with_wake`; event-driven task wake hints flow
+    through `AsyncAction` and async composites. Real-node `EntryAction` /
+    `ExitAction` hooks now emit trace events using
+    `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`.
 - **Dynamicity, state, and replay**
   - `SubtreeSlot` caches inactive subtrees and snapshots its active key, state,
     and child state (built-in key codec plus `with_key_codec`).

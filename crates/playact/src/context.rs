@@ -427,6 +427,20 @@ impl<'a, W> Context<'a, W> {
         self.wake.tracker_mut().request_poll();
     }
 
+    /// Returns a clone of the blackboard's installed wake notifier, if any.
+    ///
+    /// Async task start closures can capture this notifier and call it from a
+    /// worker thread when the task finishes, so an event-driven driver wakes
+    /// without polling. Works on both local and shared blackboards.
+    #[must_use]
+    pub fn wake_notifier(&self) -> Option<alloc::sync::Arc<dyn Fn() + Send + Sync>> {
+        match &self.board {
+            BoardAccess::Local(board) => board.wake_notifier(),
+            #[cfg(feature = "std")]
+            BoardAccess::Shared(shared) => shared.with(|board| board.wake_notifier()),
+        }
+    }
+
     /// Registers an absolute deadline at which this node can next advance.
     ///
     /// Typical time-based leaves such as `Wait` call this while returning
@@ -480,6 +494,14 @@ impl<'a, W> Context<'a, W> {
     /// Custom composites should use it too, otherwise that subtree will not
     /// appear in the Tracer path.
     pub fn tick_child(&mut self, index: usize, child: &mut BoxedNode<W>) -> Status {
+        self.tick_indexed_child(index, child)
+    }
+
+    pub(crate) fn tick_hook(&mut self, slot: usize, child: &mut BoxedNode<W>) -> Status {
+        self.tick_indexed_child(slot, child)
+    }
+
+    fn tick_indexed_child(&mut self, index: usize, child: &mut BoxedNode<W>) -> Status {
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {
@@ -535,6 +557,19 @@ impl<'a, W> Context<'a, W> {
     /// Built-in composite/decorator nodes use it for preemption, timeouts, and
     /// when a Parallel finishes.
     pub fn abort_child(&mut self, index: usize, child: &mut BoxedNode<W>, reason: AbortReason) {
+        self.abort_indexed_child(index, child, reason);
+    }
+
+    pub(crate) fn abort_hook(
+        &mut self,
+        slot: usize,
+        child: &mut BoxedNode<W>,
+        reason: AbortReason,
+    ) {
+        self.abort_indexed_child(slot, child, reason);
+    }
+
+    fn abort_indexed_child(&mut self, index: usize, child: &mut BoxedNode<W>, reason: AbortReason) {
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {

@@ -150,6 +150,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("guard")
 | `blackboard_ref() -> &Blackboard` | 只读类型化状态 |
 | `time() -> Time` | 当前虚拟时间与帧间隔 |
 | `report_error(name, kind, error)` | 发出 `TraceEvent::Error` 并计数错误 |
+| `wake_notifier()` | 获取已安装的黑板唤醒通知器副本，供异步任务完成时通知驱动器 |
 | `tick_child(index, child)` | 自定义组合：带正确 trace 地 tick 子节点 |
 | `abort_child(index, child, reason)` | 自定义组合：带原因 abort 子节点 |
 
@@ -583,11 +584,13 @@ for command in tree
 
 | 类型 | 用途 |
 |---|---|
-| `AsyncTask` trait | 实现 `poll() -> Status` 与 `cancel()` |
+| `AsyncTask` trait | 实现 `poll() -> Status`、`cancel()`，可选实现 `is_event_driven()` |
 | `ThreadTask::spawn(FnOnce(CancellationToken) -> Status)` | 在线程中做阻塞文件/网络工作 |
+| `ThreadTask::spawn_with_wake(work, wake)` | 同上，并在完成时调用 `Context::wake_notifier()` |
 | `CancellationToken` | 协作式取消标志 |
 | `TokioTask::spawn(future)` | 在当前 Tokio runtime 上启动 |
 | `TokioTask::spawn_on(&handle, future)` | 指定 runtime handle |
+| `TokioTask::spawn_with_wake(future, wake)` | Tokio 任务完成时通知 wake notifier |
 | `AsyncAction::new(name, start)` | 叶子包装；`start` 返回任务 |
 | `AsyncTaskStarter::new(start)` | 供异步组合节点使用的任务启动器 |
 | `AsyncSequence` | 顺序运行任务启动器；一步失败即停止 |
@@ -597,6 +600,14 @@ for command in tree
 Builder 方法 `.async_sequence`、`.async_fallback` 与 `.async_parallel` 接收
 `Vec<AsyncTaskStarter<W>>`。每个任务按需创建、每帧轮询一次，在 abort/reset 时取消；
 任务实现 `AsyncTask::save_state` / `load_state` 时会参与快照恢复。
+
+当 `AsyncTask::is_event_driven()` 返回 `true` 时，`AsyncAction`（以及所有运行中任务
+都是事件驱动的异步组合）会登记事件唤醒 hint，而不是强制立即轮询。
+`ThreadTask::spawn_with_wake` 与 `TokioTask::spawn_with_wake` 会在工作完成时调用捕获的
+`Context::wake_notifier()`；返回 `false`（默认）的任务保持轮询语义。
+
+由真实节点构建的 entry/exit 钩子节点也会像普通子节点一样产生追踪事件，其路径以
+`trace::ENTRY_HOOK_PATH_INDEX` 或 `trace::EXIT_HOOK_PATH_INDEX` 结尾，与包装的子节点区分。
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("remote")
@@ -1348,6 +1359,8 @@ shared.tick(&mut goblin_b, &mut world, time);
   `WakeSignal` 可安装到黑板上让事件通知驱动器；`WakeDriver` 把 hint 与
   `WakeSignal::wait_for_change` 结合，避免 tick 间丢失通知。
   `Wait`、`WaitForEvent`、`WaitForBroadcastEvent` 会登记各自等待类型；
+  事件驱动的 `AsyncTask` 可配合 `Context::wake_notifier()` 与
+  `ThreadTask::spawn_with_wake` / `TokioTask::spawn_with_wake`，使异步完成唤醒驱动器。
   返回 `Running` 的自定义节点默认需要立即轮询，除非调用
   `Context::wake_at` 或 `Context::wake_on_event`。
 
@@ -1394,7 +1407,7 @@ shared.tick(&mut goblin_b, &mut world, time);
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`NodeIdSnapshot`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |
-| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
+| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`SERVICE_PATH_PREFIX`、`ENTRY_HOOK_PATH_INDEX`、`EXIT_HOOK_PATH_INDEX`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`、`InspectorServer` |
 | `config` | `TreeSpec`、`NodeRegistry`、`FsIncludeResolver`、`ConfigMigrator`、`ValidationLimits` |

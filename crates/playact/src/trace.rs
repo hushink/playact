@@ -54,6 +54,12 @@ impl fmt::Display for AbortReason {
 /// children append their child indices after that.
 pub const SERVICE_PATH_PREFIX: usize = usize::MAX;
 
+/// Path segment used for an `EntryAction` hook node in trace events.
+pub const ENTRY_HOOK_PATH_INDEX: usize = usize::MAX - 1;
+
+/// Path segment used for an `ExitAction` hook node in trace events.
+pub const EXIT_HOOK_PATH_INDEX: usize = usize::MAX - 2;
+
 /// A node-level trace event.
 ///
 /// `path` is the child-index path from the root to the current node: the root is

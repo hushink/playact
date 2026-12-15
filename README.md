@@ -102,7 +102,7 @@ Use `default-features = false` for the `no_std + alloc` core. MSRV is **Rust
 | Runtime control | `WakeHint`/`WakeSignal`/`WakeDriver` event-driven ticking, deterministic reseeding, `TickSchedule`/`TickScheduler` LOD scheduling, `ParallelRunner` parallel independent trees |
 | Shared state | `SharedBlackboard` across trees and threads; `ParallelRunner` for independent trees |
 | Configuration | `TreeSpec` + `NodeRegistry`, JSON/TOML/YAML/RON, typed params, includes, key aliases, declarative comparisons/expressions (with numeric builtins), async task registration, subtree ports, application-supplied and declarative version migrations, registry-aware JSON Schema with descriptions, params, and key values, Markdown node catalogs, validation, hot reload, remote loading |
-| Async | Runtime-agnostic `AsyncTask`, `AsyncSequence`/`AsyncFallback`/`AsyncParallel`, `ThreadTask`, optional `TokioTask`, in-flight task state snapshots |
+| Async | Runtime-agnostic `AsyncTask`, `AsyncSequence`/`AsyncFallback`/`AsyncParallel`, `ThreadTask`, optional `TokioTask`, in-flight task state snapshots, event-driven completion wakeups |
 | Portability | `no_std + alloc` core; optional integrations gated by features |
 | Developer experience | `bt!` DSL covering all built-in nodes, `BtNode` derive with compile-time checks, runnable examples, CLI `run`/`replay` tooling, benchmarks, deterministic performance gates and stress tests |
 

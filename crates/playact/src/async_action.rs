@@ -126,6 +126,16 @@ pub trait AsyncTask: Send {
     fn load_state(&mut self, _state: &[u8]) -> bool {
         false
     }
+
+    /// Whether this task notifies the blackboard wake notifier when it
+    /// completes while a tick is waiting.
+    ///
+    /// Returning `true` lets [`AsyncAction`] and async composites register an
+    /// event wake hint instead of forcing immediate polling. Tasks that return
+    /// `false` (the default) keep polling behavior.
+    fn is_event_driven(&self) -> bool {
+        false
+    }
 }
 
 /// A cooperative cancellation signal.
@@ -225,6 +235,7 @@ impl CancellationToken {
 pub struct ThreadTask {
     result: Receiver<Status>,
     cancel: CancellationToken,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ThreadTask {
@@ -236,7 +247,22 @@ impl ThreadTask {
     where
         F: FnOnce(CancellationToken) -> Status + Send + 'static,
     {
-        Self::spawn_in(global_pool(), work)
+        Self::spawn_in_with_wake(global_pool(), work, None)
+    }
+
+    /// Submits `work` to the process-wide default [`ThreadPool`] and notifies
+    /// `wake` when the worker finishes.
+    ///
+    /// Capture `wake` from [`Context::wake_notifier`] inside an async action
+    /// start closure so the driver can sleep until the task completes. When
+    /// `wake` is `Some`, the task reports
+    /// [`AsyncTask::is_event_driven`] as `true`.
+    #[must_use]
+    pub fn spawn_with_wake<F>(work: F, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Status + Send + 'static,
+    {
+        Self::spawn_in_with_wake(global_pool(), work, wake)
     }
 
     /// Submits `work` to `pool`.
@@ -248,21 +274,39 @@ impl ThreadTask {
     where
         F: FnOnce(CancellationToken) -> Status + Send + 'static,
     {
+        Self::spawn_in_with_wake(pool, work, None)
+    }
+
+    /// Submits `work` to `pool` and notifies `wake` when the worker finishes.
+    #[must_use]
+    pub fn spawn_in_with_wake<F>(
+        pool: &ThreadPool,
+        work: F,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Status + Send + 'static,
+    {
         let (sender, receiver) = mpsc::channel();
         let cancel = CancellationToken::new();
         let token = cancel.clone();
+        let job_wake = wake.clone();
         let job: Job = Box::new(move || {
-            if token.is_cancelled() {
-                let _ = sender.send(Status::Failure);
-                return;
-            }
-            let status = work(token);
+            let status = if token.is_cancelled() {
+                Status::Failure
+            } else {
+                work(token)
+            };
             let _ = sender.send(status);
+            if let Some(wake) = &job_wake {
+                wake();
+            }
         });
         let _ = pool.sender.try_send(job);
         Self {
             result: receiver,
             cancel,
+            wake,
         }
     }
 }
@@ -278,6 +322,10 @@ impl AsyncTask for ThreadTask {
 
     fn cancel(&mut self) {
         self.cancel.cancel();
+    }
+
+    fn is_event_driven(&self) -> bool {
+        self.wake.is_some()
     }
 }
 
@@ -300,6 +348,7 @@ impl Drop for ThreadTask {
 pub struct TokioTask {
     result: tokio::sync::oneshot::Receiver<Status>,
     handle: Option<tokio::task::JoinHandle<()>>,
+    event_driven: bool,
 }
 
 #[cfg(feature = "tokio")]
@@ -316,21 +365,51 @@ impl TokioTask {
         }
     }
 
+    /// Spawns on the current Tokio runtime and notifies `wake` on completion.
+    #[must_use]
+    pub fn spawn_with_wake<F>(future: F, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self
+    where
+        F: core::future::Future<Output = Status> + Send + 'static,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Self::spawn_on_with_wake(&handle, future, wake),
+            Err(_) => Self::failed(),
+        }
+    }
+
     /// Spawns on the given runtime handle; the runtime must still be alive.
     #[must_use]
     pub fn spawn_on<F>(handle: &tokio::runtime::Handle, future: F) -> Self
     where
         F: core::future::Future<Output = Status> + Send + 'static,
     {
+        Self::spawn_on_with_wake(handle, future, None)
+    }
+
+    /// Spawns on the given runtime handle and notifies `wake` on completion.
+    #[must_use]
+    pub fn spawn_on_with_wake<F>(
+        handle: &tokio::runtime::Handle,
+        future: F,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self
+    where
+        F: core::future::Future<Output = Status> + Send + 'static,
+    {
+        let event_driven = wake.is_some();
         let (sender, result) = tokio::sync::oneshot::channel();
         let join = handle.spawn(async move {
             let status = future.await;
             let _ = sender.send(status);
+            if let Some(wake) = wake {
+                wake();
+            }
         });
 
         Self {
             result,
             handle: Some(join),
+            event_driven,
         }
     }
 
@@ -340,6 +419,7 @@ impl TokioTask {
         Self {
             result,
             handle: None,
+            event_driven: false,
         }
     }
 }
@@ -358,6 +438,10 @@ impl AsyncTask for TokioTask {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+
+    fn is_event_driven(&self) -> bool {
+        self.event_driven
     }
 }
 
@@ -491,6 +575,14 @@ impl<W> Node<W> for AsyncAction<W> {
             None => Status::Failure,
         };
 
+        if status.is_running()
+            && self
+                .task
+                .as_ref()
+                .is_some_and(|task| task.is_event_driven())
+        {
+            ctx.wake_on_event();
+        }
         if status.is_terminal() {
             self.task = None;
         }
@@ -660,7 +752,16 @@ impl<W> Node<W> for AsyncSequence<W> {
                 None => return Status::Failure,
             };
             match status {
-                Status::Running => return Status::Running,
+                Status::Running => {
+                    if self
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.is_event_driven())
+                    {
+                        ctx.wake_on_event();
+                    }
+                    return Status::Running;
+                }
                 Status::Success => {
                     self.task = None;
                     self.current += 1;
@@ -829,7 +930,16 @@ impl<W> Node<W> for AsyncFallback<W> {
                 None => return Status::Failure,
             };
             match status {
-                Status::Running => return Status::Running,
+                Status::Running => {
+                    if self
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.is_event_driven())
+                    {
+                        ctx.wake_on_event();
+                    }
+                    return Status::Running;
+                }
                 Status::Success => {
                     self.task = None;
                     self.current = 0;
@@ -1005,6 +1115,14 @@ impl<W> Node<W> for AsyncParallel<W> {
             self.completed.fill(false);
             Status::Success
         } else {
+            if self
+                .tasks
+                .iter()
+                .flatten()
+                .all(|task| task.is_event_driven())
+            {
+                ctx.wake_on_event();
+            }
             Status::Running
         }
     }

@@ -161,6 +161,7 @@ blackboard, time, and child-helpers.
 | `blackboard_ref() -> &Blackboard` | read-only typed state |
 | `time() -> Time` | current virtual time and frame delta |
 | `report_error(name, kind, error)` | emit a `TraceEvent::Error` and count an error |
+| `wake_notifier()` | clone of the installed blackboard wake notifier for async task completion |
 | `tick_child(index, child)` | parent composites: tick a child with correct tracing |
 | `abort_child(index, child, reason)` | parent composites: abort a child with a reason |
 
@@ -611,11 +612,13 @@ it on abort/reset/drop. `tick` never blocks.
 
 | Type | Use |
 |---|---|
-| `AsyncTask` trait | implement `poll() -> Status` and `cancel()` |
+| `AsyncTask` trait | implement `poll() -> Status`, `cancel()`, and optionally `is_event_driven()` |
 | `ThreadTask::spawn(FnOnce(CancellationToken) -> Status)` | blocking file/network work on a thread |
+| `ThreadTask::spawn_with_wake(work, wake)` | same, notifying a `Context::wake_notifier()` on completion |
 | `CancellationToken` | cooperative cancellation flag |
 | `TokioTask::spawn(future)` | spawn on the current Tokio runtime |
 | `TokioTask::spawn_on(&handle, future)` | explicit runtime handle |
+| `TokioTask::spawn_with_wake(future, wake)` | Tokio task notifying a wake notifier on completion |
 | `AsyncAction::new(name, start)` | leaf wrapper; `start` returns a task |
 | `AsyncTaskStarter::new(start)` | task starter used by async composites |
 | `AsyncSequence` | runs task starters in order; a failure stops the sequence |
@@ -626,6 +629,16 @@ Builder helpers `.async_sequence`, `.async_fallback`, and `.async_parallel` take
 `Vec<AsyncTaskStarter<W>>`. Each task is created on demand, polled once per
 tick, cancelled on abort/reset, and participates in snapshots when its
 `AsyncTask::save_state` / `load_state` are implemented.
+
+A task whose `AsyncTask::is_event_driven()` returns `true` lets `AsyncAction`
+(and async composites when every still-running task is event-driven) register an
+event wake hint instead of forcing immediate polling. `ThreadTask::spawn_with_wake`
+and `TokioTask::spawn_with_wake` notify the captured `Context::wake_notifier()`
+when the work completes. Tasks returning `false` (the default) keep polling.
+
+Entry/exit hook nodes built from real nodes are traced like ordinary children;
+their trace paths end with `trace::ENTRY_HOOK_PATH_INDEX` or
+`trace::EXIT_HOOK_PATH_INDEX` so they stay distinct from the wrapped child.
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("remote")
@@ -1425,8 +1438,10 @@ changing the synchronous `Node::tick` contract.
   events notify a driver; `WakeDriver` combines the hint with
   `WakeSignal::wait_for_change` to avoid lost notifications between ticks.
   `Wait`, `WaitForEvent`, and `WaitForBroadcastEvent` register their hints;
-  custom `Running` nodes default to immediate polling unless they call
-  `Context::wake_at` or `Context::wake_on_event`.
+  event-driven `AsyncTask` implementations can use `Context::wake_notifier()`
+  with `ThreadTask::spawn_with_wake` / `TokioTask::spawn_with_wake` so async
+  completion wakes the driver. Custom `Running` nodes default to immediate
+  polling unless they call `Context::wake_at` or `Context::wake_on_event`.
 
 ### Snapshots, checkpoints, and scenarios
 
@@ -1475,7 +1490,7 @@ changing the synchronous `Node::tick` contract.
 | `subtree` / `contract` / `scope` | `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`, `TickScheduler`, `ParallelRunner`, `WakeSignal`, `WakeDriver`, `WakeHint`, `derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`, `NodeIdSnapshot`, `BlackboardCodec`, `Checkpoint`, `TraceRecorder`, `Scenario`, `ReplayMismatch` |
-| `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `StatsTracer`, `AsyncStatsTracer`, `AsyncStatsHandle`, `SampledTracer`, `TreeDiff`, `DiffHistory` |
+| `trace` / `stats` / `diff` | `Tracer`, `TraceEvent`, `SERVICE_PATH_PREFIX`, `ENTRY_HOOK_PATH_INDEX`, `EXIT_HOOK_PATH_INDEX`, `StatsTracer`, `AsyncStatsTracer`, `AsyncStatsHandle`, `SampledTracer`, `TreeDiff`, `DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`, `InspectorServer` |
 | `config` | `TreeSpec`, `NodeRegistry`, `FsIncludeResolver`, `ConfigMigrator`, `ValidationLimits` |

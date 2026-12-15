@@ -96,7 +96,7 @@ playact = { version = "0.4", features = ["config", "hot-reload", "macros"] }
 | 运行时控制 | `WakeHint`/`WakeSignal`/`WakeDriver` 事件驱动 tick、确定性 reseed、`TickSchedule`/`TickScheduler` LOD 调度、`ParallelRunner` 并行独立树 |
 | 共享状态 | 跨树/线程 `SharedBlackboard`；独立树使用 `ParallelRunner` |
 | 配置 | `TreeSpec` + `NodeRegistry`、JSON/TOML/YAML/RON、typed 参数、include、key 别名、声明式比较/表达式（含数值内置函数）、异步任务注册、子树端口、应用提供与声明式版本迁移、注册表感知 JSON Schema（含描述、参数与 key 值）、Markdown 节点目录、校验、热重载、远程加载 |
-| 异步 | 运行时无关 `AsyncTask`、`AsyncSequence`/`AsyncFallback`/`AsyncParallel`、`ThreadTask`、可选 `TokioTask`、运行中任务状态快照 |
+| 异步 | 运行时无关 `AsyncTask`、`AsyncSequence`/`AsyncFallback`/`AsyncParallel`、`ThreadTask`、可选 `TokioTask`、运行中任务状态快照、事件驱动完成唤醒 |
 | 可移植性 | `no_std + alloc` 核心；可选集成按 feature 门控 |
 | 开发体验 | 覆盖全部内置节点的 `bt!` DSL、带编译期检查的 `BtNode` derive、可运行示例、CLI `run`/`replay` 工具、基准、确定性性能门禁与压力测试 |
 

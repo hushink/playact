@@ -13,7 +13,7 @@ use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
 use crate::time::Time;
-use crate::trace::AbortReason;
+use crate::trace::{AbortReason, ENTRY_HOOK_PATH_INDEX, EXIT_HOOK_PATH_INDEX};
 
 fn single_child<W>(child: &BoxedNode<W>) -> &[BoxedNode<W>] {
     core::slice::from_ref(child)
@@ -2742,16 +2742,19 @@ enum ActionHook<W> {
 }
 
 impl<W> ActionHook<W> {
-    fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
+    fn tick(&mut self, ctx: &mut Context<'_, W>, slot: usize) -> Status {
         match self {
-            Self::Closure(entry) => entry(ctx),
-            Self::Node(node) => node.tick(ctx),
+            Self::Closure(entry) => {
+                let _ = slot;
+                entry(ctx)
+            }
+            Self::Node(node) => ctx.tick_hook(slot, node),
         }
     }
 
-    fn abort(&mut self, ctx: &mut Context<'_, W>) {
+    fn abort(&mut self, ctx: &mut Context<'_, W>, slot: usize) {
         if let Self::Node(node) = self {
-            node.abort(ctx);
+            ctx.abort_hook(slot, node, AbortReason::Preempted);
         }
     }
 
@@ -2839,7 +2842,7 @@ impl<W> Node<W> for EntryAction<W> {
             self.child_running = false;
         }
         if !self.entry_done {
-            match self.entry.tick(ctx) {
+            match self.entry.tick(ctx, ENTRY_HOOK_PATH_INDEX) {
                 Status::Failure => {
                     self.active = false;
                     self.entry.reset();
@@ -2865,7 +2868,7 @@ impl<W> Node<W> for EntryAction<W> {
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
         if self.active && !self.entry_done {
-            self.entry.abort(ctx);
+            self.entry.abort(ctx, ENTRY_HOOK_PATH_INDEX);
             self.entry.reset();
         }
         if self.child_running {
@@ -3014,7 +3017,7 @@ impl<W> ExitAction<W> {
     }
 
     fn run_exit(&mut self, ctx: &mut Context<'_, W>) {
-        let _ = self.exit.tick(ctx);
+        let _ = self.exit.tick(ctx, EXIT_HOOK_PATH_INDEX);
         self.exit.reset();
     }
 }

@@ -471,6 +471,16 @@ impl Blackboard {
         self.wake_notifier = notifier;
     }
 
+    /// Returns a clone of the installed wake notifier, if any.
+    ///
+    /// Async tasks can capture the notifier with [`crate::Context::wake_notifier`]
+    /// and call it from a worker thread when work completes, allowing an
+    /// event-driven driver to wake without polling.
+    #[must_use]
+    pub fn wake_notifier(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wake_notifier.clone()
+    }
+
     /// Invokes the installed wake notifier, if any.
     pub fn notify_wake(&self) {
         if let Some(notifier) = &self.wake_notifier {
