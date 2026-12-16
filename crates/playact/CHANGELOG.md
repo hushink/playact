@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/hushink/playact/compare/playact-v0.5.0...playact-v0.6.0) - 2026-12-16
+
+### Added
+
+- [**breaking**] add Status::Skipped and BehaviorTree.CPP preconditions
+
+### Fixed
+
+- *(test)* gate config-only on_start hook test
+- *(ci)* handle platform-specific symlink and watcher races
+- address second-round repository audit findings
+- address repository audit findings
+- address second-round review findings across engine and CLI
+- address review findings for skipped semantics and preconditions
+
+### Other
+
+- add skip and guard usage examples
+
 ### Added
 
 - *(status)* add `Status::Skipped`, `is_skipped()`, `is_completed()`, and mark `Status` non-exhaustive
