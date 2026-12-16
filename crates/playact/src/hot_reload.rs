@@ -170,6 +170,15 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn read_config_text(
     path: &Path,
     limit: usize,
@@ -240,6 +249,7 @@ pub struct TreeWatcher<W: 'static> {
     resolver: Option<Box<dyn IncludeResolver>>,
     watched_includes: Vec<WatchedInclude>,
     root_stamp: Option<FileStamp>,
+    root_fingerprint: u64,
     _watcher: RecommendedWatcher,
     events: Receiver<notify::Result<Event>>,
     debounce: Duration,
@@ -325,6 +335,7 @@ impl<W: 'static> TreeWatcher<W> {
     ) -> Result<Self, HotReloadError> {
         let path = path.into();
         let (text, root_stamp) = read_config_text(&path, DEFAULT_MAX_CONFIG_BYTES)?;
+        let root_fingerprint = content_fingerprint(text.as_bytes());
         let spec = parser.as_ref()(&text)?;
         let tree = match resolver.as_deref() {
             Some(resolver) => {
@@ -362,6 +373,7 @@ impl<W: 'static> TreeWatcher<W> {
             resolver,
             watched_includes,
             root_stamp,
+            root_fingerprint,
             _watcher: watcher,
             events,
             debounce: Duration::from_millis(200),
@@ -669,6 +681,7 @@ impl<W: 'static> TreeWatcher<W> {
                 }
             };
             self.root_stamp = stamp;
+            self.root_fingerprint = content_fingerprint(text.as_bytes());
             match self.parser.as_ref()(&text) {
                 Ok(spec) => return Ok(spec),
                 Err(error) if Instant::now() >= deadline => return Err(error.into()),
@@ -763,7 +776,31 @@ impl<W: 'static> TreeWatcher<W> {
     }
 
     fn files_changed(&self) -> bool {
-        file_stamp(&self.path) != self.root_stamp || self.includes_changed()
+        if file_stamp(&self.path) != self.root_stamp {
+            return true;
+        }
+        self.root_content_changed() || self.includes_changed()
+    }
+
+    fn root_content_changed(&self) -> bool {
+        let Some(stamp) = self.root_stamp else {
+            return false;
+        };
+        let Some(modified) = stamp.modified else {
+            return false;
+        };
+        let now = SystemTime::now();
+        let recent = now
+            .duration_since(modified)
+            .is_ok_and(|age| age <= Duration::from_secs(2))
+            || modified.duration_since(now).is_ok();
+        if !recent {
+            return false;
+        }
+        match fs::read(&self.path) {
+            Ok(bytes) => content_fingerprint(&bytes) != self.root_fingerprint,
+            Err(_) => true,
+        }
     }
 
     fn is_relevant(&self, event: &Event) -> bool {

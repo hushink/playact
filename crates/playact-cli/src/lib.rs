@@ -638,6 +638,9 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     let mut failed = false;
 
     for path in &files {
+        if let Err(error) = reject_symlink_components(path, &path.display().to_string()) {
+            return Err(error.into());
+        }
         add_target(&mut targets, path);
         let report = lint::lint_file(&schema, path, include_base.as_deref());
         if !report.valid {
@@ -764,13 +767,28 @@ pub(crate) fn reject_symlink_components(path: &Path, display: &str) -> Result<()
     use std::path::Component;
 
     let mut current = PathBuf::new();
+    // A symlink directly at the filesystem root (for example macOS `/var` and
+    // `/tmp`) is a system-managed alias rather than a user-controlled path
+    // component. Only trusted/admin users can create those entries.
+    let mut at_root = false;
     for component in path.components() {
         match component {
-            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-            Component::RootDir => current.push(Component::RootDir.as_os_str()),
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                at_root = true;
+            }
+            Component::RootDir => {
+                current.push(Component::RootDir.as_os_str());
+                at_root = true;
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::Normal(_) => {
                 current.push(component.as_os_str());
+                let is_root_entry = at_root && matches!(component, Component::Normal(_));
+                at_root = false;
+                if is_root_entry {
+                    continue;
+                }
                 match fs::symlink_metadata(&current) {
                     Ok(metadata) if metadata.file_type().is_symlink() => {
                         return Err(format!(

@@ -509,37 +509,53 @@ impl InspectorServer {
 
         let started = Instant::now();
         let poll_deadline = started + POLL_TIME_BUDGET;
+        #[cfg(target_os = "macos")]
+        let mut accept_grace: Option<Instant> = None;
         let mut served = 0;
         while served < MAX_CONNECTIONS_PER_POLL {
             if Instant::now() >= poll_deadline {
                 break;
             }
-            match self.listener.accept() {
-                Ok((mut stream, peer)) => {
-                    if self.rate_limit.check(peer.ip()) {
-                        // Drain the request head before closing; closing with
-                        // unread data can send an RST that hides the 429.
-                        let _ = stream.set_nonblocking(false);
-                        let _ = read_request_head(&mut stream, head_deadline(poll_deadline));
-                        let _ = write_response(
-                            &mut stream,
-                            "429 Too Many Requests",
-                            "text/plain; charset=utf-8",
-                            "rate limit exceeded\n",
-                            false,
-                            false,
-                            poll_deadline,
-                        );
-                    } else {
-                        let _ =
-                            self.handle(stream, tree, stats, diff, history, report, poll_deadline);
+            let accepted = loop {
+                match self.listener.accept() {
+                    Ok(accepted) => break Some(accepted),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let grace = *accept_grace
+                                .get_or_insert_with(|| Instant::now() + Duration::from_millis(10));
+                            if served == 0 && Instant::now() < grace {
+                                std::thread::sleep(Duration::from_millis(1));
+                                continue;
+                            }
+                        }
+                        break None;
                     }
-                    served += 1;
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+            };
+            let Some((mut stream, peer)) = accepted else {
+                break;
+            };
+            if self.rate_limit.check(peer.ip()) {
+                // Drain the request head before closing; closing with
+                // unread data can send an RST that hides the 429.
+                let _ = stream.set_nonblocking(false);
+                let _ = read_request_head(&mut stream, head_deadline(poll_deadline));
+                let _ = write_response(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    "text/plain; charset=utf-8",
+                    "rate limit exceeded\n",
+                    false,
+                    false,
+                    poll_deadline,
+                );
+            } else {
+                let _ = self.handle(stream, tree, stats, diff, history, report, poll_deadline);
             }
+            served += 1;
         }
         Ok(served)
     }
