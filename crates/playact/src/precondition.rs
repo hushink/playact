@@ -617,7 +617,7 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "config"))]
 mod tests {
     use super::*;
     use std::sync::Arc;
