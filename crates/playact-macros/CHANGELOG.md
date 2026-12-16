@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/hushink/playact/compare/playact-macros-v0.5.0...playact-macros-v0.6.0) - 2026-12-16
+
+### Added
+
+- [**breaking**] add Status::Skipped and BehaviorTree.CPP preconditions
+
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-macros-v0.4.0...playact-macros-v0.5.0) - 2026-12-15
 
 ### Added
