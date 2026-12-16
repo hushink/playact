@@ -208,7 +208,7 @@ impl CancellationToken {
     ///
     /// Returns `true` when the token is cancelled, `false` on timeout.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = std::time::Instant::now().checked_add(timeout);
         let mut cancelled = self
             .inner
             .cancelled
@@ -218,16 +218,24 @@ impl CancellationToken {
             if *cancelled {
                 return true;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return false;
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, _) = self
+                    .inner
+                    .wake
+                    .wait_timeout(cancelled, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cancelled = next;
+            } else {
+                cancelled = self
+                    .inner
+                    .wake
+                    .wait(cancelled)
+                    .unwrap_or_else(|poison| poison.into_inner());
             }
-            let (next, _) = self
-                .inner
-                .wake
-                .wait_timeout(cancelled, remaining)
-                .unwrap_or_else(|poison| poison.into_inner());
-            cancelled = next;
         }
     }
 }

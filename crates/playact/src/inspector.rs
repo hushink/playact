@@ -833,14 +833,19 @@ fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
+    const BLOCK: usize = 64;
     let left = left.as_bytes();
     let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0_u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
+    let mut difference = left.len() ^ right.len();
+    let blocks = left.len().max(right.len()).div_ceil(BLOCK);
+    for block in 0..blocks {
+        let start = block * BLOCK;
+        for offset in 0..BLOCK {
+            let index = start + offset;
+            let left_byte = left.get(index).copied().unwrap_or(0);
+            let right_byte = right.get(index).copied().unwrap_or(0);
+            difference |= usize::from(left_byte ^ right_byte);
+        }
     }
     difference == 0
 }
@@ -1926,6 +1931,16 @@ mod tests {
             })
             .build()
             .expect("tree")
+    }
+
+    #[test]
+    fn constant_time_eq_compares_equal_and_different_lengths() {
+        assert!(constant_time_eq("token", "token"));
+        assert!(!constant_time_eq("token", "toke"));
+        assert!(!constant_time_eq("token", "tokens"));
+        assert!(!constant_time_eq("", "x"));
+        assert!(!constant_time_eq("x", ""));
+        assert!(constant_time_eq("", ""));
     }
 
     #[test]

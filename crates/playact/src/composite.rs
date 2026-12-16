@@ -1254,18 +1254,8 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
         else {
             return false;
         };
-        if current.is_some_and(|index| index >= self.children.len())
-            || position > order.len()
-            || (current.is_some() && order.is_empty())
-        {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
         self.rng = rng;
         self.order = order;
@@ -1291,19 +1281,8 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
             return false;
         };
 
-        if current.is_some_and(|index| index >= self.children.len())
-            || position > order.len()
-            || (current.is_some() && order.is_empty())
-        {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
 
         if !load_children(&mut self.children, &children) {
@@ -1590,6 +1569,32 @@ fn valid_random_state(
     }
 }
 
+fn valid_weighted_random_state(
+    order: &[usize],
+    position: usize,
+    current: Option<usize>,
+    weights: &[u32],
+) -> bool {
+    if order.is_empty() {
+        return position == 0 && current.is_none();
+    }
+    let positive = weights.iter().filter(|&&weight| weight > 0).count();
+    if order.len() != positive || position == 0 || position > order.len() {
+        return false;
+    }
+    let mut seen = alloc::vec![false; weights.len()];
+    for &index in order {
+        if index >= weights.len() || weights[index] == 0 || seen[index] {
+            return false;
+        }
+        seen[index] = true;
+    }
+    match current {
+        Some(index) => order[position - 1] == index,
+        None => false,
+    }
+}
+
 /// Weighted random sequence with a deterministic seed.
 ///
 /// Weighted sampling without replacement produces the order for one activation;
@@ -1822,15 +1827,8 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
         else {
             return false;
         };
-        if !valid_random_state(&order, position, current, self.children.len()) {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
         self.rng = rng;
         self.order = order;
@@ -1860,15 +1858,8 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
         )>(bytes) else {
             return false;
         };
-        if !valid_random_state(&order, position, current, self.children.len()) {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
         if !load_children(&mut self.children, &children) {
             return false;

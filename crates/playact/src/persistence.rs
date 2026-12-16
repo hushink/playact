@@ -26,6 +26,10 @@ pub const BLACKBOARD_SNAPSHOT_VERSION: u32 = 2;
 
 const LEGACY_BLACKBOARD_SNAPSHOT_VERSION: u32 = 1;
 
+/// Largest restored revision/version value accepted. Leaving headroom ensures
+/// ordinary mutations can always increment the revision without overflow.
+const MAX_RESTORED_VERSION: u64 = u64::MAX / 2;
+
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
@@ -205,6 +209,26 @@ impl BlackboardCodec {
                 return Err(BlackboardCodecError::UnknownKey(name.clone()));
             }
         }
+        if payload.revision > MAX_RESTORED_VERSION {
+            return Err(BlackboardCodecError::VersionOutOfRange {
+                field: "revision",
+                value: payload.revision,
+            });
+        }
+        if payload.clear_revision > MAX_RESTORED_VERSION {
+            return Err(BlackboardCodecError::VersionOutOfRange {
+                field: "clear_revision",
+                value: payload.clear_revision,
+            });
+        }
+        for version in payload.versions.values() {
+            if *version > MAX_RESTORED_VERSION {
+                return Err(BlackboardCodecError::VersionOutOfRange {
+                    field: "version",
+                    value: *version,
+                });
+            }
+        }
 
         for (name, value) in &payload.values {
             let Some(codec) = self.keys.get(name.as_str()) else {
@@ -355,6 +379,13 @@ pub enum BlackboardCodecError {
         /// Version supported by this build.
         supported: u32,
     },
+    /// A restored revision or key version is too large to increment safely.
+    VersionOutOfRange {
+        /// Metadata field name (`revision`, `clear_revision`, or `version`).
+        field: &'static str,
+        /// Rejected value.
+        value: u64,
+    },
     /// Top-level JSON serialization failed.
     Serialize(serde_json::Error),
     /// Top-level JSON deserialization failed.
@@ -384,6 +415,12 @@ impl fmt::Display for BlackboardCodecError {
                 f,
                 "unsupported blackboard snapshot version {found}; supported is {supported}"
             ),
+            Self::VersionOutOfRange { field, value } => {
+                write!(
+                    f,
+                    "blackboard snapshot `{field}` value {value} is too large"
+                )
+            }
             Self::Serialize(error) => write!(f, "could not serialize blackboard snapshot: {error}"),
             Self::Deserialize(error) => {
                 write!(f, "could not deserialize blackboard snapshot: {error}")
@@ -404,6 +441,7 @@ impl Error for BlackboardCodecError {
             Self::Serialize(error) | Self::Deserialize(error) => Some(error),
             Self::Encode { source, .. } | Self::Decode { source, .. } => Some(source),
             Self::DuplicateKey(_) | Self::UnknownKey(_) | Self::UnsupportedVersion { .. } => None,
+            Self::VersionOutOfRange { .. } => None,
         }
     }
 }

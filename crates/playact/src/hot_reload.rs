@@ -203,12 +203,19 @@ fn collect_watched_includes(resolver: &dyn IncludeResolver) -> Vec<WatchedInclud
     resolver
         .watched_files()
         .into_iter()
-        .map(|file| WatchedInclude {
-            stamp: Some(FileStamp {
-                modified: file.modified,
-                len: file.len,
-            }),
-            path: file.path,
+        .map(|file| {
+            let stamp = if file.modified.is_none() && file.len == 0 {
+                None
+            } else {
+                Some(FileStamp {
+                    modified: file.modified,
+                    len: file.len,
+                })
+            };
+            WatchedInclude {
+                stamp,
+                path: file.path,
+            }
         })
         .collect()
 }
@@ -688,6 +695,19 @@ impl<W: 'static> TreeWatcher<W> {
         } else {
             for include in &mut self.watched_includes {
                 include.stamp = file_stamp(&include.path);
+            }
+            if let Some(resolver) = self.resolver.as_deref() {
+                for include in collect_watched_includes(resolver) {
+                    if let Some(existing) = self
+                        .watched_includes
+                        .iter_mut()
+                        .find(|existing| existing.path == include.path)
+                    {
+                        existing.stamp = include.stamp;
+                    } else {
+                        self.watched_includes.push(include);
+                    }
+                }
             }
         }
         result

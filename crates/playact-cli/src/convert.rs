@@ -267,6 +267,7 @@ fn rewrite_includes(
 }
 
 pub(crate) fn prepare_output(output_dir: &Path) -> Result<bool, String> {
+    crate::reject_symlink_components(output_dir, &display_path(output_dir))?;
     if output_dir.exists() {
         if !output_dir.is_dir() {
             return Err(format!(

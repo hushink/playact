@@ -213,7 +213,7 @@ pub fn main_entry() -> ExitCode {
         Ok(Outcome::Success) => ExitCode::SUCCESS,
         Ok(Outcome::Invalid) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("playact: {error}");
+            eprintln!("playact: {}", sanitize_output(&error.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -437,9 +437,9 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         println!(
             "converted {} file(s) from {} to {} (root {})",
             outcome.files,
-            lint::display_path(input),
-            lint::display_path(output),
-            lint::display_path(&outcome.root),
+            sanitize_output(&lint::display_path(input)),
+            sanitize_output(&lint::display_path(output)),
+            sanitize_output(&lint::display_path(&outcome.root)),
         );
         return Ok(Outcome::Success);
     }
@@ -455,7 +455,11 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     }
     ensure_output_not_protected(output, &protected)?;
     write_output(Some(&paths[1]), &output_bytes)?;
-    println!("converted {} -> {}", paths[0].display(), paths[1].display());
+    println!(
+        "converted {} -> {}",
+        sanitize_output(&paths[0].display().to_string()),
+        sanitize_output(&paths[1].display().to_string())
+    );
     Ok(Outcome::Success)
 }
 
@@ -511,8 +515,8 @@ fn run_bundle(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     println!(
         "bundled {} file(s) into {} (root: {})",
         outcome.files,
-        output.display(),
-        outcome.root.display()
+        sanitize_output(&output.display().to_string()),
+        sanitize_output(&outcome.root.display().to_string())
     );
     Ok(Outcome::Success)
 }
@@ -656,7 +660,10 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             Ok(Some(item)) => pending.push(item),
             Ok(None) => {}
             Err(error) => {
-                eprintln!("playact: {}: {error}", path.display());
+                eprintln!(
+                    "playact: {}",
+                    sanitize_output(&format!("{}: {error}", path.display()))
+                );
                 failed = true;
             }
         }
@@ -667,7 +674,7 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
 
     if check {
         for item in &pending {
-            eprintln!("would reformat {}", item.display);
+            eprintln!("would reformat {}", sanitize_output(&item.display));
         }
         if !pending.is_empty() {
             eprintln!("{} file(s) would be reformatted", pending.len());
@@ -681,7 +688,7 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
 
     apply_writes(&pending)?;
     for item in &pending {
-        println!("formatted {}", item.display);
+        println!("formatted {}", sanitize_output(&item.display));
     }
     if pending.len() > 1 {
         println!("formatted {} file(s)", pending.len());
@@ -1035,10 +1042,13 @@ fn print_format_findings(findings: &[FormatFinding]) {
     let mut would_reformat = 0;
     for finding in findings {
         match &finding.error {
-            Some(error) => eprintln!("playact: {}: {error}", finding.file),
+            Some(error) => eprintln!(
+                "playact: {}",
+                sanitize_output(&format!("{}: {error}", finding.file))
+            ),
             None => {
                 would_reformat += 1;
-                eprintln!("would reformat {}", finding.file);
+                eprintln!("would reformat {}", sanitize_output(&finding.file));
             }
         }
     }
@@ -1206,7 +1216,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             let files = write_schema_directory(directory)?;
             println!(
                 "wrote {files} schema files to {}",
-                lint::display_path(directory)
+                sanitize_output(&lint::display_path(directory))
             );
             return Ok(Outcome::Success);
         }
@@ -1223,7 +1233,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         write_output(Some(&init_manifest), &bytes)?;
         println!(
             "wrote migration manifest {}",
-            lint::display_path(&init_manifest)
+            sanitize_output(&lint::display_path(&init_manifest))
         );
         return Ok(Outcome::Success);
     }
@@ -1301,13 +1311,13 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     if strict_failed {
         eprintln!("strict migration checks failed:");
         for finding in &findings {
-            eprintln!("  {finding}");
+            eprintln!("  {}", sanitize_output(finding));
         }
     }
     if strict_files_failed {
         eprintln!("strict file migration checks failed:");
         for finding in &file_findings {
-            eprintln!("  {finding}");
+            eprintln!("  {}", sanitize_output(finding));
         }
     }
 
@@ -1353,15 +1363,15 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             println!(
                 "staged {} file(s) at {} (root {})",
                 staged.files,
-                lint::display_path(output_dir),
-                lint::display_path(&staged.root)
+                sanitize_output(&lint::display_path(output_dir)),
+                sanitize_output(&lint::display_path(&staged.root))
             );
             if !migrated.is_empty() {
                 println!("migrated {} source file(s)", migrated.len());
             }
         } else if !write_in_place {
             for file in &migrated {
-                eprintln!("would migrate {file}");
+                eprintln!("would migrate {}", sanitize_output(file));
             }
             if migrated.is_empty() {
                 println!(
@@ -1373,7 +1383,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             }
         } else {
             for file in &migrated {
-                println!("migrated {file}");
+                println!("migrated {}", sanitize_output(file));
             }
             if migrated.is_empty() {
                 println!(
@@ -1392,7 +1402,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         }
         if !has_issues && !findings.is_empty() {
             for finding in &findings {
-                eprintln!("warning: migration {finding}");
+                eprintln!("warning: migration {}", sanitize_output(finding));
             }
             eprintln!("{} migration operation(s) had no effect", findings.len());
         }
@@ -1706,13 +1716,19 @@ fn watch_loop(
             Ok(next_schema) => match jsonschema::validator_for(&next_schema) {
                 Ok(_) => schema = next_schema,
                 Err(error) => {
-                    eprintln!("playact: invalid schema: {error}");
+                    eprintln!(
+                        "playact: invalid schema: {}",
+                        sanitize_output(&error.to_string())
+                    );
                     stamps = next;
                     continue;
                 }
             },
             Err(error) => {
-                eprintln!("playact: cannot load schema: {error}");
+                eprintln!(
+                    "playact: cannot load schema: {}",
+                    sanitize_output(&error.to_string())
+                );
                 stamps = next;
                 continue;
             }
@@ -1772,10 +1788,14 @@ pub(crate) fn next_path(
 fn write_output(path: Option<&Path>, contents: &[u8]) -> Result<(), Box<dyn Error>> {
     match path {
         Some(path) => {
+            let display = path.display().to_string();
+            if let Err(error) = reject_symlink_components(path, &display) {
+                return Err(error.into());
+            }
             if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            if let Err(error) = write_replacing(path, &path.display().to_string(), contents) {
+            if let Err(error) = write_replacing(path, &display, contents) {
                 return Err(Box::new(std::io::Error::other(error)));
             }
         }

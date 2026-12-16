@@ -27,6 +27,7 @@ pub(crate) fn bundle(
     output_dir: &Path,
     include_base: Option<&Path>,
 ) -> Result<BundleOutcome, String> {
+    crate::reject_symlink_components(output_dir, &display_path(output_dir))?;
     let base = resolve_base(input, include_base)?;
     let output_absolute = canonicalize_future(output_dir)?;
     if output_absolute.starts_with(&base) {

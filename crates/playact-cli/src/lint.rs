@@ -207,7 +207,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             "limits",
             "",
             format!(
-                "configuration has {node_count} nodes; lint limit is {} (stopped before schema checking)",
+                "configuration has {node_count} type-tagged objects; lint limit is {} (stopped before schema checking)",
                 limits.max_nodes
             ),
         ));
@@ -258,11 +258,12 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
     }
 }
 
-/// Counts configuration nodes (objects carrying a string `type` field).
+/// Counts configuration-like objects carrying a string `type` field anywhere
+/// in the raw document, including inside action `params`.
 ///
-/// Used as a cheap pre-check before per-node schema validation, which is the
-/// expensive part of linting: an oversized document must be rejected instead
-/// of compiling one schema per node first.
+/// This is a conservative document-size budget checked before schema
+/// validation, which is the expensive part of linting: an oversized document
+/// must be rejected instead of compiling one schema per node first.
 fn spec_node_count(document: &Value) -> usize {
     let mut count = 0usize;
     let mut stack = vec![document];
@@ -428,7 +429,7 @@ impl IncludeState<'_> {
                         "limits",
                         "",
                         format!(
-                            "include graph has {total_nodes} nodes; lint limit is {}",
+                            "include graph has {total_nodes} type-tagged objects; lint limit is {}",
                             self.max_nodes
                         ),
                     )

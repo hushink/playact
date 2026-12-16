@@ -122,6 +122,7 @@ pub struct ScopedSubtree<W> {
     child: BoxedNode<W>,
     board: Blackboard,
     active: bool,
+    restored_running: bool,
 }
 
 impl<W> ScopedSubtree<W> {
@@ -135,6 +136,7 @@ impl<W> ScopedSubtree<W> {
             child,
             board: Blackboard::new(),
             active: false,
+            restored_running: false,
         }
     }
 
@@ -218,6 +220,7 @@ impl<W> Node<W> for ScopedSubtree<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         if !self.active {
             ctx.with_blackboard_mut(|board| self.activate(board));
+            self.restored_running = false;
         }
 
         let status = {
@@ -228,17 +231,19 @@ impl<W> Node<W> for ScopedSubtree<W> {
         if !status.is_running() {
             ctx.with_blackboard_mut(|board| self.copy_outputs(board));
             self.active = false;
+            self.restored_running = false;
         }
         status
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
-        if self.active {
+        if self.active || self.restored_running {
             {
                 let mut scoped = ctx.scoped_context(&mut self.board);
                 scoped.abort_child(0, &mut self.child, AbortReason::Preempted);
             }
             self.active = false;
+            self.restored_running = false;
             // Only clear outputs when this activation is actually being
             // abandoned. A node that already reached a terminal status owns no
             // outputs of a live activation, so abort must not destroy values
@@ -249,6 +254,7 @@ impl<W> Node<W> for ScopedSubtree<W> {
 
     fn reset(&mut self) {
         self.active = false;
+        self.restored_running = false;
         self.board.clear();
         self.child.reset();
     }
@@ -284,14 +290,25 @@ impl<W> Node<W> for ScopedSubtree<W> {
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        self.child.save_state()
+        Some(crate::snapshot::state::encode(&(
+            self.active || self.restored_running,
+            self.child.save_state(),
+        )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        if !self.child.load_state(bytes) {
+        let Some((was_active, child_state)) =
+            crate::snapshot::state::decode::<(bool, Option<Vec<u8>>)>(bytes)
+        else {
+            return false;
+        };
+        if let Some(child_state) = child_state
+            && !self.child.load_state(&child_state)
+        {
             return false;
         }
         self.active = false;
+        self.restored_running = was_active;
         self.board.clear();
         true
     }

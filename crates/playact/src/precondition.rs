@@ -65,19 +65,55 @@ impl<W> OnStart<W> {
         }
     }
 
-    fn save_own_state(&self) -> Option<Vec<u8>> {
+    fn normalize_time(&mut self, now: crate::time::Time) {
+        #[cfg(feature = "config")]
+        if let Self::Node(node) = self {
+            crate::tree::normalize_time_tree(node, now);
+        }
+        #[cfg(not(feature = "config"))]
+        let _ = now;
+    }
+
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        #[cfg(feature = "config")]
+        if let Self::Node(node) = self {
+            crate::tree::abort_terminal_children(node, ctx);
+        }
+        #[cfg(not(feature = "config"))]
+        let _ = ctx;
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        #[cfg(feature = "config")]
+        if let Self::Node(node) = self {
+            node.reseed(seed);
+        }
+        #[cfg(not(feature = "config"))]
+        let _ = seed;
+    }
+
+    fn reseed_self(&mut self, seed: u64) {
+        #[cfg(feature = "config")]
+        if let Self::Node(node) = self {
+            node.reseed_self(seed);
+        }
+        #[cfg(not(feature = "config"))]
+        let _ = seed;
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
         match self {
             Self::Closure(_) => None,
             #[cfg(feature = "config")]
-            Self::Node(node) => node.save_own_state(),
+            Self::Node(node) => node.save_state(),
         }
     }
 
-    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
         match self {
             Self::Closure(_) => bytes.is_empty(),
             #[cfg(feature = "config")]
-            Self::Node(node) => node.load_own_state(bytes),
+            Self::Node(node) => node.load_state(bytes),
         }
     }
 }
@@ -335,7 +371,7 @@ impl<W: 'static> PreconditionedNode<W> {
             .preconditions
             .on_start
             .as_ref()
-            .and_then(OnStart::save_own_state);
+            .and_then(OnStart::save_state);
         state::encode(&(self.running, self.hook_active, child_state, hook_state))
     }
 
@@ -364,7 +400,7 @@ impl<W: 'static> PreconditionedNode<W> {
             let Some(hook) = self.preconditions.on_start.as_mut() else {
                 return false;
             };
-            if !hook.load_own_state(&hook_state) {
+            if !hook.load_state(&hook_state) {
                 return false;
             }
         }
@@ -494,10 +530,16 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
 
     fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
         self.child.abort_terminal(ctx);
+        if let Some(hook) = self.preconditions.on_start.as_mut() {
+            hook.abort_terminal(ctx);
+        }
     }
 
     fn normalize_time(&mut self, now: crate::time::Time) {
         self.child.normalize_time(now);
+        if let Some(hook) = self.preconditions.on_start.as_mut() {
+            hook.normalize_time(now);
+        }
     }
 
     fn reset(&mut self) {
@@ -511,10 +553,19 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
 
     fn reseed(&mut self, seed: u64) {
         self.child.reseed(seed);
+        if let Some(hook) = self.preconditions.on_start.as_mut() {
+            hook.reseed(crate::random::derive_seed(
+                seed,
+                crate::trace::PRECONDITION_HOOK_PATH_INDEX as u64,
+            ));
+        }
     }
 
     fn reseed_self(&mut self, seed: u64) {
         self.child.reseed_self(seed);
+        if let Some(hook) = self.preconditions.on_start.as_mut() {
+            hook.reseed_self(seed);
+        }
     }
 
     fn name(&self) -> &str {
@@ -563,5 +614,63 @@ impl<W: 'static> Node<W> for PreconditionedNode<W> {
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
         self.load_state_with(bytes, |child, state| child.load_state(state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct HookProbe {
+        normalized: Arc<AtomicU32>,
+        reseeded: Arc<AtomicU32>,
+        terminal: Arc<AtomicU32>,
+    }
+
+    impl Node<()> for HookProbe {
+        fn tick(&mut self, _ctx: &mut Context<'_, ()>) -> Status {
+            Status::Success
+        }
+
+        fn abort_terminal(&mut self, _ctx: &mut Context<'_, ()>) {
+            self.terminal.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn normalize_time(&mut self, _now: crate::time::Time) {
+            self.normalized.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn reseed(&mut self, _seed: u64) {
+            self.reseeded.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn hidden_on_start_node_forwards_tree_operations() {
+        let normalized = Arc::new(AtomicU32::new(0));
+        let reseeded = Arc::new(AtomicU32::new(0));
+        let terminal = Arc::new(AtomicU32::new(0));
+        let preconditions = Preconditions::<()>::new().on_start_node(Box::new(HookProbe {
+            normalized: Arc::clone(&normalized),
+            reseeded: Arc::clone(&reseeded),
+            terminal: Arc::clone(&terminal),
+        }));
+        let mut node = PreconditionedNode::new(
+            preconditions,
+            Box::new(crate::leaf::Action::new("child", |_| Status::Success)),
+        );
+        node.normalize_time(crate::time::Time::from_millis(5, 5));
+        node.reseed(7);
+
+        let mut world = ();
+        let mut board = crate::blackboard::Blackboard::new();
+        let mut ctx = Context::new(&mut world, &mut board, crate::time::Time::ZERO);
+        node.abort_terminal(&mut ctx);
+
+        assert_eq!(normalized.load(Ordering::Relaxed), 1);
+        assert_eq!(reseeded.load(Ordering::Relaxed), 1);
+        assert_eq!(terminal.load(Ordering::Relaxed), 1);
     }
 }

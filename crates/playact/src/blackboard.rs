@@ -210,9 +210,26 @@ impl Blackboard {
             .position(|(key, _)| same_slot(*key, slot))
     }
 
+    fn next_revision(&mut self) -> u64 {
+        match self.revision.checked_add(1) {
+            Some(next) => {
+                self.revision = next;
+                next
+            }
+            None => {
+                // Rebase rather than wrapping to a stale zero. Restored
+                // metadata is validated well below u64::MAX, so this path is
+                // only a defensive fallback.
+                self.revision = 1;
+                self.clear_revision = 0;
+                self.slot_versions.clear();
+                1
+            }
+        }
+    }
+
     fn bump(&mut self, slot: SlotKey) -> u64 {
-        self.revision += 1;
-        let revision = self.revision;
+        let revision = self.next_revision();
         match self.find_version(slot) {
             Some(index) => self.slot_versions[index].1 = revision,
             None => self.slot_versions.push((slot, revision)),
@@ -509,7 +526,7 @@ impl Blackboard {
             return;
         }
         self.slots.clear();
-        self.revision += 1;
+        self.revision = self.next_revision();
         self.clear_revision = self.revision;
         self.slot_versions.clear();
         self.notify_wake();

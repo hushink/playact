@@ -237,6 +237,43 @@ impl FsIncludeResolver {
     pub fn base_dir(&self) -> &Path {
         &self.base
     }
+
+    fn record_watched(&self, path: PathBuf, modified: Option<SystemTime>, len: u64) {
+        if let Ok(mut watched) = self.watched.lock()
+            && !watched.iter().any(|entry| entry.path == path)
+        {
+            watched.push(WatchedFile {
+                path,
+                modified,
+                len,
+            });
+        }
+    }
+
+    fn record_existing(&self, path: &Path) {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                self.record_watched(path.to_path_buf(), metadata.modified().ok(), metadata.len())
+            }
+            Err(_) => self.record_watched(path.to_path_buf(), None, 0),
+        }
+    }
+}
+
+fn lexical_watch_path(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized.starts_with(base).then_some(normalized)
 }
 
 impl IncludeResolver for FsIncludeResolver {
@@ -250,9 +287,18 @@ impl IncludeResolver for FsIncludeResolver {
 
     fn resolve(&self, path: &str) -> Result<TreeSpec, ConfigError> {
         let candidate = self.base.join(path);
-        let canonical = candidate
-            .canonicalize()
-            .map_err(|error| ConfigError::with_path(path, format!("include path: {error}")))?;
+        let canonical = match candidate.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                if let Some(watch_path) = lexical_watch_path(&self.base, &candidate) {
+                    self.record_watched(watch_path, None, 0);
+                }
+                return Err(ConfigError::with_path(
+                    path,
+                    format!("include path: {error}"),
+                ));
+            }
+        };
 
         if !canonical.starts_with(&self.base) {
             return Err(ConfigError::with_path(
@@ -261,14 +307,24 @@ impl IncludeResolver for FsIncludeResolver {
             ));
         }
         if !canonical.is_file() {
+            self.record_existing(&canonical);
             return Err(ConfigError::with_path(path, "include path is not a file"));
         }
 
-        let file = fs::File::open(&canonical)
-            .map_err(|error| ConfigError::with_path(path, format!("read include: {error}")))?;
+        let file = match fs::File::open(&canonical) {
+            Ok(file) => file,
+            Err(error) => {
+                self.record_existing(&canonical);
+                return Err(ConfigError::with_path(
+                    path,
+                    format!("read include: {error}"),
+                ));
+            }
+        };
         let metadata = file
             .metadata()
             .map_err(|error| ConfigError::with_path(path, format!("include metadata: {error}")))?;
+        self.record_watched(canonical.clone(), metadata.modified().ok(), metadata.len());
         if metadata.len() > self.max_file_bytes as u64 {
             return Err(ConfigError::with_path(
                 path,
@@ -278,16 +334,6 @@ impl IncludeResolver for FsIncludeResolver {
                     self.max_file_bytes
                 ),
             ));
-        }
-
-        if let Ok(mut watched) = self.watched.lock()
-            && !watched.iter().any(|entry| entry.path == canonical)
-        {
-            watched.push(WatchedFile {
-                path: canonical.clone(),
-                modified: metadata.modified().ok(),
-                len: metadata.len(),
-            });
         }
 
         let mut text = String::new();

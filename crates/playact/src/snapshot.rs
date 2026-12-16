@@ -415,18 +415,33 @@ impl fmt::Display for RestoreError {
 
 impl core::error::Error for RestoreError {}
 
-pub(crate) fn capture<W>(root: &BoxedNode<W>, services: &[BoxedNode<W>]) -> TreeSnapshot {
+pub(crate) struct RestoredRunning {
+    pub(crate) root: bool,
+    pub(crate) services: Vec<bool>,
+}
+
+pub(crate) fn capture<W>(
+    root: &BoxedNode<W>,
+    services: &[BoxedNode<W>],
+    root_running: bool,
+    service_running: &[bool],
+) -> TreeSnapshot {
     TreeSnapshot {
         version: SNAPSHOT_VERSION,
         root: root
             .save_state()
-            .map(|state| tag_own_state(root.kind(), &state)),
+            .map(|state| tag_own_state_with_running(root.kind(), &state, Some(root_running))),
         services: services
             .iter()
-            .map(|service| {
-                service
-                    .save_state()
-                    .map(|state| tag_own_state(service.kind(), &state))
+            .enumerate()
+            .map(|(index, service)| {
+                service.save_state().map(|state| {
+                    tag_own_state_with_running(
+                        service.kind(),
+                        &state,
+                        Some(service_running.get(index).copied().unwrap_or(false)),
+                    )
+                })
             })
             .collect(),
     }
@@ -436,7 +451,7 @@ pub(crate) fn apply<W>(
     root: &mut BoxedNode<W>,
     services: &mut [BoxedNode<W>],
     snapshot: &TreeSnapshot,
-) -> Result<(), RestoreError> {
+) -> Result<RestoredRunning, RestoreError> {
     if snapshot.version != SNAPSHOT_VERSION {
         return Err(RestoreError::UnsupportedVersion {
             found: snapshot.version,
@@ -455,10 +470,11 @@ pub(crate) fn apply<W>(
         service.reset();
     }
 
+    let mut root_running = false;
     if let Some(state) = &snapshot.root {
         let kind = root.kind();
-        let state = match untag_own_state(kind, state) {
-            Ok(state) => state,
+        let (state, running) = match untag_own_state_with_running(kind, state) {
+            Ok(parsed) => parsed,
             Err(StateTagError::KindMismatch(found)) => {
                 return Err(RestoreError::KindMismatch {
                     node: String::from(root.name()),
@@ -472,6 +488,7 @@ pub(crate) fn apply<W>(
                 });
             }
         };
+        root_running = running.unwrap_or(true);
         if !root.load_state(state) {
             return Err(RestoreError::InvalidState {
                 node: String::from(root.name()),
@@ -479,12 +496,13 @@ pub(crate) fn apply<W>(
         }
     }
 
+    let mut services_running = alloc::vec![false; services.len()];
     for (index, (service, state)) in services.iter_mut().zip(&snapshot.services).enumerate() {
         if let Some(state) = state {
             let kind = service.kind();
             let node = alloc::format!("service[{index}] {}", service.name());
-            let state = match untag_own_state(kind, state) {
-                Ok(state) => state,
+            let (state, running) = match untag_own_state_with_running(kind, state) {
+                Ok(parsed) => parsed,
                 Err(StateTagError::KindMismatch(found)) => {
                     return Err(RestoreError::KindMismatch {
                         node,
@@ -496,13 +514,17 @@ pub(crate) fn apply<W>(
                     return Err(RestoreError::InvalidState { node });
                 }
             };
+            services_running[index] = running.unwrap_or(true);
             if !service.load_state(state) {
                 return Err(RestoreError::InvalidState { node });
             }
         }
     }
 
-    Ok(())
+    Ok(RestoredRunning {
+        root: root_running,
+        services: services_running,
+    })
 }
 
 pub(crate) fn save_children<W>(children: &[BoxedNode<W>]) -> Vec<Option<Vec<u8>>> {
@@ -527,15 +549,35 @@ pub(crate) fn load_children<W>(children: &mut [BoxedNode<W>], states: &[Option<V
 
 /// Magic prefix for kind-tagged own-state values in ID-keyed snapshots.
 const STATE_TAG_MAGIC: &[u8; 4] = b"PLS1";
+/// Marker used by the extended tag that also stores a running flag.
+const STATE_TAG_RUNNING_MARKER: u32 = u32::MAX;
+
+fn push_tagged(kind: Kind, state: &[u8], mut header: Vec<u8>) -> Vec<u8> {
+    let name = kind.as_str();
+    header.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    header.extend_from_slice(name.as_bytes());
+    header.extend_from_slice(state);
+    header
+}
 
 fn tag_own_state(kind: Kind, state: &[u8]) -> Vec<u8> {
-    let name = kind.as_str();
-    let mut tagged = Vec::with_capacity(STATE_TAG_MAGIC.len() + 4 + name.len() + state.len());
+    let mut tagged =
+        Vec::with_capacity(STATE_TAG_MAGIC.len() + 4 + kind.as_str().len() + state.len());
     tagged.extend_from_slice(STATE_TAG_MAGIC);
-    tagged.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    tagged.extend_from_slice(name.as_bytes());
-    tagged.extend_from_slice(state);
-    tagged
+    push_tagged(kind, state, tagged)
+}
+
+fn tag_own_state_with_running(kind: Kind, state: &[u8], running: Option<bool>) -> Vec<u8> {
+    let Some(running) = running else {
+        return tag_own_state(kind, state);
+    };
+    let extra = 4 + 1;
+    let mut tagged =
+        Vec::with_capacity(STATE_TAG_MAGIC.len() + extra + 4 + kind.as_str().len() + state.len());
+    tagged.extend_from_slice(STATE_TAG_MAGIC);
+    tagged.extend_from_slice(&STATE_TAG_RUNNING_MARKER.to_le_bytes());
+    tagged.push(u8::from(running));
+    push_tagged(kind, state, tagged)
 }
 
 enum StateTagError {
@@ -543,12 +585,34 @@ enum StateTagError {
     Malformed,
 }
 
-fn untag_own_state(kind: Kind, bytes: &[u8]) -> Result<&[u8], StateTagError> {
+fn untag_own_state_with_running(
+    kind: Kind,
+    bytes: &[u8],
+) -> Result<(&[u8], Option<bool>), StateTagError> {
     if !bytes.starts_with(STATE_TAG_MAGIC) {
         // Legacy snapshot written before kind tags; accept it unchanged.
-        return Ok(bytes);
+        return Ok((bytes, None));
     }
     let rest = &bytes[STATE_TAG_MAGIC.len()..];
+    if rest.len() < 4 {
+        return Err(StateTagError::Malformed);
+    }
+    let marker = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+    if marker == STATE_TAG_RUNNING_MARKER {
+        if rest.len() < 5 {
+            return Err(StateTagError::Malformed);
+        }
+        let running = match rest[4] {
+            0 => false,
+            1 => true,
+            _ => return Err(StateTagError::Malformed),
+        };
+        return parse_tag_body(kind, &rest[5..]).map(|state| (state, Some(running)));
+    }
+    parse_tag_body(kind, rest).map(|state| (state, None))
+}
+
+fn parse_tag_body(kind: Kind, rest: &[u8]) -> Result<&[u8], StateTagError> {
     if rest.len() < 4 {
         return Err(StateTagError::Malformed);
     }
@@ -569,13 +633,20 @@ fn untag_own_state(kind: Kind, bytes: &[u8]) -> Result<&[u8], StateTagError> {
 pub(crate) fn capture_by_id<W>(
     root: &BoxedNode<W>,
     services: &[BoxedNode<W>],
+    root_running: bool,
+    service_running: &[bool],
 ) -> Result<NodeIdSnapshot, NodeIdSnapshotError> {
     let mut nodes = BTreeMap::new();
     let mut seen = BTreeSet::new();
 
-    capture_node_by_id(root.as_ref(), &mut nodes, &mut seen)?;
-    for service in services {
-        capture_node_by_id(service.as_ref(), &mut nodes, &mut seen)?;
+    capture_node_by_id(root.as_ref(), &mut nodes, &mut seen, Some(root_running))?;
+    for (index, service) in services.iter().enumerate() {
+        capture_node_by_id(
+            service.as_ref(),
+            &mut nodes,
+            &mut seen,
+            Some(service_running.get(index).copied().unwrap_or(false)),
+        )?;
     }
 
     Ok(NodeIdSnapshot {
@@ -588,13 +659,17 @@ fn capture_node_by_id<W>(
     node: &(dyn Node<W> + Send),
     nodes: &mut BTreeMap<NodeId, Vec<u8>>,
     seen: &mut BTreeSet<NodeId>,
+    running: Option<bool>,
 ) -> Result<(), NodeIdSnapshotError> {
     if let Some(id) = node.id() {
         if !seen.insert(id.clone()) {
             return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
         }
         if let Some(state) = node.save_own_state() {
-            nodes.insert(id.clone(), tag_own_state(node.kind(), &state));
+            nodes.insert(
+                id.clone(),
+                tag_own_state_with_running(node.kind(), &state, running),
+            );
         }
     }
 
@@ -607,7 +682,7 @@ fn capture_node_by_id<W>(
     }
 
     for child in node.children() {
-        capture_node_by_id(child.as_ref(), nodes, seen)?;
+        capture_node_by_id(child.as_ref(), nodes, seen, None)?;
     }
 
     Ok(())
@@ -661,19 +736,24 @@ fn collect_ids<W>(
     Ok(())
 }
 
+pub(crate) struct RestoredById {
+    pub(crate) restored: usize,
+    pub(crate) running: RestoredRunning,
+}
+
 pub(crate) fn apply_by_id<W>(
     root: &mut BoxedNode<W>,
     services: &mut [BoxedNode<W>],
     snapshot: &NodeIdSnapshot,
-) -> Result<(), NodeIdSnapshotError> {
-    apply_by_id_with_policy(root, services, snapshot, true).map(|_| ())
+) -> Result<RestoredById, NodeIdSnapshotError> {
+    apply_by_id_with_policy(root, services, snapshot, true)
 }
 
 pub(crate) fn apply_by_id_matching<W>(
     root: &mut BoxedNode<W>,
     services: &mut [BoxedNode<W>],
     snapshot: &NodeIdSnapshot,
-) -> Result<usize, NodeIdSnapshotError> {
+) -> Result<RestoredById, NodeIdSnapshotError> {
     apply_by_id_with_policy(root, services, snapshot, false)
 }
 
@@ -682,7 +762,7 @@ fn apply_by_id_with_policy<W>(
     services: &mut [BoxedNode<W>],
     snapshot: &NodeIdSnapshot,
     deny_unknown: bool,
-) -> Result<usize, NodeIdSnapshotError> {
+) -> Result<RestoredById, NodeIdSnapshotError> {
     if snapshot.version != NODE_ID_SNAPSHOT_VERSION {
         return Err(NodeIdSnapshotError::UnsupportedVersion {
             found: snapshot.version,
@@ -697,9 +777,13 @@ fn apply_by_id_with_policy<W>(
 
     let mut seen = BTreeSet::new();
     let mut restored = 0;
-    restore_node_by_id(root.as_mut(), snapshot, &mut seen, &mut restored)?;
+    let root_running =
+        restore_node_by_id(root.as_mut(), snapshot, &mut seen, &mut restored)?.unwrap_or(false);
+    let mut services_running = Vec::with_capacity(services.len());
     for service in services.iter_mut() {
-        restore_node_by_id(service.as_mut(), snapshot, &mut seen, &mut restored)?;
+        let running = restore_node_by_id(service.as_mut(), snapshot, &mut seen, &mut restored)?
+            .unwrap_or(false);
+        services_running.push(running);
     }
 
     if deny_unknown {
@@ -710,7 +794,13 @@ fn apply_by_id_with_policy<W>(
         }
     }
 
-    Ok(restored)
+    Ok(RestoredById {
+        restored,
+        running: RestoredRunning {
+            root: root_running,
+            services: services_running,
+        },
+    })
 }
 
 fn restore_node_by_id<W>(
@@ -718,15 +808,16 @@ fn restore_node_by_id<W>(
     snapshot: &NodeIdSnapshot,
     seen: &mut BTreeSet<NodeId>,
     restored: &mut usize,
-) -> Result<(), NodeIdSnapshotError> {
+) -> Result<Option<bool>, NodeIdSnapshotError> {
+    let mut own_running = None;
     if let Some(id) = node.id().cloned() {
         if !seen.insert(id.clone()) {
             return Err(NodeIdSnapshotError::DuplicateId(String::from(id.as_str())));
         }
         if let Some(state) = snapshot.nodes.get(&id) {
             let kind = node.kind();
-            let state = match untag_own_state(kind, state) {
-                Ok(state) => state,
+            let (state, running) = match untag_own_state_with_running(kind, state) {
+                Ok(parsed) => parsed,
                 Err(StateTagError::KindMismatch(found)) => {
                     return Err(NodeIdSnapshotError::KindMismatch {
                         id: String::from(id.as_str()),
@@ -746,6 +837,7 @@ fn restore_node_by_id<W>(
                 });
             }
             *restored += 1;
+            own_running = Some(running.unwrap_or(true));
         }
     }
 
@@ -753,7 +845,7 @@ fn restore_node_by_id<W>(
         restore_node_by_id(child.as_mut(), snapshot, seen, restored)?;
     }
 
-    Ok(())
+    Ok(own_running)
 }
 
 /// Compact binary encoding/decoding of node state.

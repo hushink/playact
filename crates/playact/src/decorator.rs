@@ -387,34 +387,40 @@ impl<W> Node<W> for Repeat<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&self.done))
+        Some(state::encode(&(self.done, self.child_running)))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some(done) = state::decode::<usize>(bytes) else {
+        let Some((done, child_running)) = state::decode::<(usize, bool)>(bytes) else {
             return false;
         };
         if done > self.times.get() {
             return false;
         }
         self.done = done;
-        self.child_running = false;
+        self.child_running = child_running;
         true
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&(self.done, self.child.save_state())))
+        Some(state::encode(&(
+            self.done,
+            self.child_running,
+            self.child.save_state(),
+        )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((done, child)) = state::decode::<(usize, Option<Vec<u8>>)>(bytes) else {
+        let Some((done, child_running, child)) =
+            state::decode::<(usize, bool, Option<Vec<u8>>)>(bytes)
+        else {
             return false;
         };
         if done > self.times.get() || !load_child_state(&mut self.child, child) {
             return false;
         }
         self.done = done;
-        self.child_running = false;
+        self.child_running = child_running;
         true
     }
 }
@@ -2620,13 +2626,38 @@ impl<W> RetryBackoff<W> {
     }
 
     fn delay_for_attempts(&self, attempts: usize) -> Duration {
+        if self.initial_delay.is_zero() || self.max_delay.is_zero() {
+            return Duration::ZERO;
+        }
         let mut delay = self.initial_delay;
         let mut count = 1;
         while count < attempts && delay < self.max_delay {
-            delay = delay.saturating_mul(2).min(self.max_delay);
+            let next = delay.saturating_mul(2).min(self.max_delay);
+            if next == delay {
+                break;
+            }
+            delay = next;
             count += 1;
         }
         delay.min(self.max_delay)
+    }
+
+    fn valid_restored_state(
+        &self,
+        attempts: usize,
+        next_ready: Option<Duration>,
+        child_running: bool,
+    ) -> bool {
+        if attempts > self.max_attempts.get() {
+            return false;
+        }
+        match (attempts, child_running, next_ready) {
+            (0, _, Some(_)) => false,
+            (0, _, None) => true,
+            (_, false, None) => false,
+            (_, true, Some(_)) => false,
+            _ => true,
+        }
     }
 }
 
@@ -2752,7 +2783,7 @@ impl<W> Node<W> for RetryBackoff<W> {
         else {
             return false;
         };
-        if attempts > self.max_attempts.get() {
+        if !self.valid_restored_state(attempts, next_ready, child_running) {
             return false;
         }
         self.attempts = attempts;
@@ -2776,7 +2807,10 @@ impl<W> Node<W> for RetryBackoff<W> {
         else {
             return false;
         };
-        if attempts > self.max_attempts.get() || !load_child_state(&mut self.child, child) {
+        if !self.valid_restored_state(attempts, next_ready, child_running) {
+            return false;
+        }
+        if !load_child_state(&mut self.child, child) {
             return false;
         }
         self.attempts = attempts;
@@ -2967,17 +3001,35 @@ impl<W> ActionHook<W> {
         }
     }
 
-    fn save_own_state(&self) -> Option<Vec<u8>> {
-        match self {
-            Self::Closure(_) => None,
-            Self::Node(node) => node.save_own_state(),
+    fn normalize_time(&mut self, now: Time) {
+        if let Self::Node(node) = self {
+            crate::tree::normalize_time_tree(node, now);
         }
     }
 
-    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        if let Self::Node(node) = self {
+            crate::tree::abort_terminal_children(node, ctx);
+        }
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        if let Self::Node(node) = self {
+            node.reseed(seed);
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Closure(_) => None,
+            Self::Node(node) => node.save_state(),
+        }
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
         match self {
             Self::Closure(_) => bytes.is_empty(),
-            Self::Node(node) => node.load_own_state(bytes),
+            Self::Node(node) => node.load_state(bytes),
         }
     }
 }
@@ -3095,6 +3147,22 @@ impl<W> Node<W> for EntryAction<W> {
         self.child.reset();
     }
 
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        self.entry.abort_terminal(ctx);
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        self.entry.normalize_time(now);
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        self.child.reseed(crate::random::derive_seed(seed, 0));
+        self.entry.reseed(crate::random::derive_seed(
+            seed,
+            ENTRY_HOOK_PATH_INDEX as u64,
+        ));
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -3116,7 +3184,7 @@ impl<W> Node<W> for EntryAction<W> {
             self.active,
             self.entry_done,
             self.child_running,
-            self.entry.save_own_state(),
+            self.entry.save_state(),
         )))
     }
 
@@ -3130,7 +3198,7 @@ impl<W> Node<W> for EntryAction<W> {
             return false;
         }
         if let Some(entry_state) = entry_state
-            && !self.entry.load_own_state(&entry_state)
+            && !self.entry.load_state(&entry_state)
         {
             return false;
         }
@@ -3145,7 +3213,7 @@ impl<W> Node<W> for EntryAction<W> {
             self.active,
             self.entry_done,
             self.child_running,
-            self.entry.save_own_state(),
+            self.entry.save_state(),
             self.child.save_state(),
         )))
     }
@@ -3160,7 +3228,7 @@ impl<W> Node<W> for EntryAction<W> {
             return false;
         }
         if let Some(entry_state) = entry_state
-            && !self.entry.load_own_state(&entry_state)
+            && !self.entry.load_state(&entry_state)
         {
             return false;
         }
@@ -3262,6 +3330,22 @@ impl<W> Node<W> for ExitAction<W> {
         self.child.reset();
     }
 
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        self.exit.abort_terminal(ctx);
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        self.exit.normalize_time(now);
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        self.child.reseed(crate::random::derive_seed(seed, 0));
+        self.exit.reseed(crate::random::derive_seed(
+            seed,
+            EXIT_HOOK_PATH_INDEX as u64,
+        ));
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -3282,7 +3366,7 @@ impl<W> Node<W> for ExitAction<W> {
         Some(state::encode(&(
             self.active,
             self.child_running,
-            self.exit.save_own_state(),
+            self.exit.save_state(),
         )))
     }
 
@@ -3296,7 +3380,7 @@ impl<W> Node<W> for ExitAction<W> {
             return false;
         }
         if let Some(exit_state) = exit_state
-            && !self.exit.load_own_state(&exit_state)
+            && !self.exit.load_state(&exit_state)
         {
             return false;
         }
@@ -3309,7 +3393,7 @@ impl<W> Node<W> for ExitAction<W> {
         Some(state::encode(&(
             self.active,
             self.child_running,
-            self.exit.save_own_state(),
+            self.exit.save_state(),
             self.child.save_state(),
         )))
     }
@@ -3324,7 +3408,7 @@ impl<W> Node<W> for ExitAction<W> {
             return false;
         }
         if let Some(exit_state) = exit_state
-            && !self.exit.load_own_state(&exit_state)
+            && !self.exit.load_state(&exit_state)
         {
             return false;
         }

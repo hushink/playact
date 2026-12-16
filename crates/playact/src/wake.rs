@@ -65,7 +65,7 @@ impl WakeSignal {
     ///
     /// Returns `true` if at least one notification occurred while waiting.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self
             .state
             .generation
@@ -76,16 +76,24 @@ impl WakeSignal {
             if *guard != start {
                 return true;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, _) = self
+                    .state
+                    .wake
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                guard = next;
+            } else {
+                guard = self
+                    .state
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|poison| poison.into_inner());
             }
-            let (next, _) = self
-                .state
-                .wake
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|poison| poison.into_inner());
-            guard = next;
         }
     }
 
@@ -122,18 +130,26 @@ impl WakeSignal {
         }
         match timeout {
             Some(timeout) => {
-                let deadline = Instant::now() + timeout;
+                let deadline = Instant::now().checked_add(timeout);
                 while *guard == since {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return false;
+                    if let Some(deadline) = deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return false;
+                        }
+                        let (next, _) = self
+                            .state
+                            .wake
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        guard = next;
+                    } else {
+                        guard = self
+                            .state
+                            .wake
+                            .wait(guard)
+                            .unwrap_or_else(|poison| poison.into_inner());
                     }
-                    let (next, _) = self
-                        .state
-                        .wake
-                        .wait_timeout(guard, remaining)
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    guard = next;
                 }
                 true
             }

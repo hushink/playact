@@ -371,7 +371,14 @@ impl TraceRecorder {
     /// full.
     #[must_use]
     pub fn with_max_records(self, max_records: usize) -> Self {
-        self.lock().max_records = Some(max_records.max(1));
+        let max = max_records.max(1);
+        {
+            let mut state = self.lock();
+            state.max_records = Some(max);
+            while state.records.len() > max {
+                state.records.pop_front();
+            }
+        }
         self
     }
 
@@ -473,10 +480,10 @@ impl fmt::Debug for TraceRecorder {
 impl Tracer for TraceRecorder {
     fn event(&mut self, event: TraceEvent<'_>) {
         let mut state = self.lock();
-        if let Some(max) = state.max_records
-            && state.records.len() >= max
-        {
-            state.records.pop_front();
+        if let Some(max) = state.max_records {
+            while state.records.len() >= max {
+                state.records.pop_front();
+            }
         }
         state.records.push_back(TraceRecord::from_event(event));
     }
