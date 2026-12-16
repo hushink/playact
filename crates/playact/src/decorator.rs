@@ -2142,6 +2142,24 @@ impl<W, T: Send + Sync + 'static> Node<W> for OnEvent<W, T> {
         self.child_running = child_running;
         true
     }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.child_running = child_running;
+        true
+    }
 }
 
 /// Aborts a running child when a broadcast event arrives on a subscription.
@@ -2250,6 +2268,25 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnBroadcastEvent<W, T> {
         let Some(child_running) = state::decode::<bool>(bytes) else {
             return false;
         };
+        self.child_running = child_running;
+        self.subscription = None;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
         self.child_running = child_running;
         self.subscription = None;
         true
@@ -2365,6 +2402,25 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnAnyBroadcastEvent<W, T> 
         let Some(child_running) = state::decode::<bool>(bytes) else {
             return false;
         };
+        self.child_running = child_running;
+        self.subscriptions = None;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
         self.child_running = child_running;
         self.subscriptions = None;
         true
@@ -2846,15 +2902,13 @@ impl<W> Node<W> for RunOnce<W> {
         let Some((cached, child_running)) = state::decode::<(Option<u8>, bool)>(bytes) else {
             return false;
         };
-        let Some(cached) = cached.and_then(status_from_state) else {
-            if cached.is_some() {
-                return false;
-            }
-            self.cached = None;
-            self.child_running = child_running;
-            return true;
+        let Some(cached) = parse_run_once_cache(cached) else {
+            return false;
         };
-        self.cached = Some(cached);
+        if cached.is_some() && child_running {
+            return false;
+        }
+        self.cached = cached;
         self.child_running = child_running;
         true
     }
@@ -2873,18 +2927,30 @@ impl<W> Node<W> for RunOnce<W> {
         else {
             return false;
         };
+        let Some(cached) = parse_run_once_cache(cached) else {
+            return false;
+        };
+        if cached.is_some() && child_running {
+            return false;
+        }
         if !load_child_state(&mut self.child, child) {
             return false;
         }
-        self.cached = match cached {
-            Some(value) => match status_from_state(value) {
-                Some(status) => Some(status),
-                None => return false,
-            },
-            None => None,
-        };
+        self.cached = cached;
         self.child_running = child_running;
         true
+    }
+}
+
+fn parse_run_once_cache(cached: Option<u8>) -> Option<Option<Status>> {
+    match cached {
+        None => Some(None),
+        Some(value) => match status_from_state(value) {
+            Some(status) if matches!(status, Status::Success | Status::Failure) => {
+                Some(Some(status))
+            }
+            _ => None,
+        },
     }
 }
 

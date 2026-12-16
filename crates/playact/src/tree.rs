@@ -284,6 +284,9 @@ impl<W> BehaviorTree<W> {
             {
                 return Some((id.clone(), path));
             }
+            if node.kind() == Kind::SubtreeSlot {
+                return None;
+            }
             for (index, child) in node.children().iter().enumerate() {
                 if let Some(found) = visit(child.as_ref(), seen, path.with_child(index)) {
                     return Some(found);
@@ -517,6 +520,8 @@ impl<W> BehaviorTree<W> {
                 let mut service_ctx = ctx.service_context_for(index);
                 if running {
                     service.abort(&mut service_ctx);
+                } else {
+                    service.abort_terminal(&mut service_ctx);
                 }
                 service.reset();
             }
@@ -819,6 +824,8 @@ impl<W> Node<W> for BehaviorTree<W> {
             let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
+            } else {
+                self.services[index].abort_terminal(&mut service_ctx);
             }
             self.services[index].reset();
         }
@@ -835,6 +842,8 @@ impl<W> Node<W> for BehaviorTree<W> {
             let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
+            } else {
+                self.services[index].abort_terminal(&mut service_ctx);
             }
             self.services[index].reset();
         }
@@ -843,6 +852,13 @@ impl<W> Node<W> for BehaviorTree<W> {
             timing.reset();
         }
         self.last_status = None;
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        normalize_time_tree(&mut self.root, now);
+        for service in &mut self.services {
+            normalize_time_tree(service, now);
+        }
     }
 
     fn reset(&mut self) {
@@ -986,7 +1002,7 @@ impl NodePath {
 
 /// Walks a terminal subtree and lets every node release engine-managed work
 /// that is still running, such as services of a nested behavior tree.
-fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>) {
+pub(crate) fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>) {
     node.abort_terminal(ctx);
     for child in node.children_mut() {
         abort_terminal_children(child, ctx);
@@ -1014,7 +1030,7 @@ fn replace_node<W>(
     Err(replacement)
 }
 
-fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
+pub(crate) fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
     node.normalize_time(now);
     for child in node.children_mut() {
         normalize_time_tree(child, now);

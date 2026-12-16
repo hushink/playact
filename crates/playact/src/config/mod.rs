@@ -26,7 +26,7 @@ pub mod registry;
 mod yaml;
 
 pub use error::{ConfigBuildError, ConfigBuildErrorKind, ConfigError, RegistryError};
-pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver};
+pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver, WatchedFile};
 pub use migrate::{ConfigFormat, ConfigMigrator};
 #[cfg(feature = "schema")]
 pub use registry::NodeCategory;
@@ -162,7 +162,7 @@ pub struct ServiceTimingSpec {
 ///
 /// A string is parsed as an inline expression; an object references a
 /// registered predicate by `condition` with optional typed `params`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(untagged))]
 #[serde(untagged)]
@@ -175,16 +175,44 @@ pub enum PreconditionExprSpec {
         /// Registered predicate name.
         condition: String,
         /// Predicate parameters.
-        #[serde(default)]
+        #[cfg_attr(feature = "schema", schemars(default))]
         params: Value,
     },
+}
+
+impl<'de> Deserialize<'de> for PreconditionExprSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Expr(String),
+            Registered(RegisteredExpr),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RegisteredExpr {
+            condition: String,
+            #[serde(default)]
+            params: Value,
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::Expr(expr) => Ok(Self::Expr(expr)),
+            Helper::Registered(registered) => Ok(Self::Registered {
+                condition: registered.condition,
+                params: registered.params,
+            }),
+        }
+    }
 }
 
 /// An `on_start` precondition action in configuration.
 ///
 /// A string is parsed as an inline expression script; an object references a
 /// registered action by `action` with optional typed `params`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(untagged))]
 #[serde(untagged)]
@@ -197,9 +225,37 @@ pub enum PreconditionActionSpec {
         /// Registered action name.
         action: String,
         /// Action parameters.
-        #[serde(default)]
+        #[cfg_attr(feature = "schema", schemars(default))]
         params: Value,
     },
+}
+
+impl<'de> Deserialize<'de> for PreconditionActionSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Script(String),
+            Registered(RegisteredAction),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RegisteredAction {
+            action: String,
+            #[serde(default)]
+            params: Value,
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::Script(script) => Ok(Self::Script(script)),
+            Helper::Registered(registered) => Ok(Self::Registered {
+                action: registered.action,
+                params: registered.params,
+            }),
+        }
+    }
 }
 
 /// Node description within a configuration.
@@ -1345,13 +1401,21 @@ impl TreeSpec {
     /// Parses from a JSON string; errors carry a `serde_path_to_error` path.
     pub fn from_json_str(input: &str) -> Result<Self, ConfigError> {
         let mut deserializer = serde_json::Deserializer::from_str(input);
-        parse_with_path(&mut deserializer)
+        let spec = parse_with_path(&mut deserializer)?;
+        deserializer
+            .end()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(spec)
     }
 
     /// Parses from JSON bytes.
     pub fn from_json_slice(input: &[u8]) -> Result<Self, ConfigError> {
         let mut deserializer = serde_json::Deserializer::from_slice(input);
-        parse_with_path(&mut deserializer)
+        let spec = parse_with_path(&mut deserializer)?;
+        deserializer
+            .end()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(spec)
     }
 
     /// Parses from a TOML string.
@@ -1419,6 +1483,16 @@ impl TreeSpec {
                 limits,
                 &mut nodes,
             )?;
+        }
+        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
+            return Err(ConfigError::with_path(
+                "service_timings",
+                format!(
+                    "service_timings length {} does not match services length {}",
+                    self.service_timings.len(),
+                    self.services.len()
+                ),
+            ));
         }
         Ok(())
     }

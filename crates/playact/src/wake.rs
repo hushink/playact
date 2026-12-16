@@ -65,18 +65,28 @@ impl WakeSignal {
     ///
     /// Returns `true` if at least one notification occurred while waiting.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let guard = self
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
             .state
             .generation
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let start = *guard;
-        let (guard, _) = self
-            .state
-            .wake
-            .wait_timeout(guard, timeout)
-            .unwrap_or_else(|poison| poison.into_inner());
-        *guard != start
+        loop {
+            if *guard != start {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .state
+                .wake
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard = next;
+        }
     }
 
     /// Blocks until a new notification arrives.
@@ -224,5 +234,29 @@ impl core::fmt::Debug for WakeSignal {
         f.debug_struct("WakeSignal")
             .field("generation", &self.generation())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_timeout_ignores_spurious_wakeups() {
+        let signal = WakeSignal::new();
+        let waker = signal.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            waker.state.wake.notify_all();
+        });
+        let started = Instant::now();
+        assert!(!signal.wait_timeout(Duration::from_millis(200)));
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "spurious wakeup ended the wait early: {:?}",
+            started.elapsed()
+        );
+        handle.join().expect("waker");
+        assert_eq!(signal.generation(), 0);
     }
 }

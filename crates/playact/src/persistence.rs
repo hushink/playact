@@ -73,6 +73,11 @@ where
                 source,
             }
         })?;
+        if let Some(current) = board.get(&self.key)
+            && serde_json::to_value(current).is_ok_and(|current| current == *value)
+        {
+            return Ok(());
+        }
         board.set(&self.key, decoded);
         Ok(())
     }

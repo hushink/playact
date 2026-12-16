@@ -8,7 +8,9 @@ use playact::config::TreeSpec;
 use serde_json::Value;
 
 use crate::format::Format;
-use crate::lint::{collect_includes, display_path, resolve_base, resolve_include};
+use crate::lint::{
+    collect_includes, display_path, read_limited_string, resolve_base, resolve_include,
+};
 
 /// Result of a recursive conversion.
 pub(crate) struct ConversionOutcome {
@@ -73,7 +75,7 @@ pub(crate) fn convert_recursive(
 
     let mut pending = Vec::with_capacity(plans.len());
     for plan in plans.values() {
-        let text = fs::read_to_string(&plan.source)
+        let text = read_limited_string(&plan.source)
             .map_err(|error| format!("read `{}`: {error}", display_path(&plan.source)))?;
         let mut document = plan.format.parse_document(&text).map_err(|error| {
             format!(

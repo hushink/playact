@@ -491,6 +491,14 @@ impl<W> Node<W> for IdentifiedNode<W> {
         self.inner.abort(ctx);
     }
 
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        self.inner.abort_terminal(ctx);
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        self.inner.normalize_time(now);
+    }
+
     fn reset(&mut self) {
         self.inner.reset();
     }

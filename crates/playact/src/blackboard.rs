@@ -164,9 +164,11 @@ pub enum BlackboardChange {
 /// access with a read/write lock. The board also tracks a monotonic revision
 /// and a per-key version ([`Blackboard::key_version`]) so observer nodes can
 /// detect changes without cloning or comparing values. Listeners registered
-/// with [`Blackboard::on_change`] are invoked synchronously after each
-/// mutation; on a shared board they run while the write lock is held and must
-/// not re-enter the same shared board.
+/// with [`Blackboard::on_change`] and the wake notifier installed with
+/// [`Blackboard::set_wake_notifier`] are invoked synchronously after each
+/// mutation; on a shared board they run while the exclusive write lock is held
+/// and must not re-enter the same shared board, block, or wait on a thread that
+/// may need it (which can deadlock).
 #[derive(Default)]
 pub struct Blackboard {
     slots: Vec<Slot>,
@@ -246,7 +248,10 @@ impl Blackboard {
     ///
     /// Listeners run in registration order and only observe changes made after
     /// registration. The callback receives metadata only; it cannot access the
-    /// blackboard directly (which would conflict with the active mutation).
+    /// blackboard directly (which would conflict with the active mutation). On
+    /// a [`crate::SharedBlackboard`] the callback runs while the exclusive
+    /// write lock is held, so it must be non-blocking and must not wait on a
+    /// thread that may need the same board.
     pub fn on_change(
         &mut self,
         listener: impl FnMut(&BlackboardChange) + Send + Sync + 'static,
@@ -528,7 +533,9 @@ impl Blackboard {
     ///
     /// Event keys and blackboard mutations call [`Blackboard::notify_wake`];
     /// drivers can install a wake signal so event and key-change waits do not
-    /// require polling.
+    /// require polling. On a [`crate::SharedBlackboard`] the notifier runs while
+    /// the exclusive write lock is held; it must be non-blocking and must not
+    /// re-enter the board or wait on a thread that may need it.
     pub fn set_wake_notifier(&mut self, notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.wake_notifier = notifier;
     }
@@ -544,6 +551,10 @@ impl Blackboard {
     }
 
     /// Invokes the installed wake notifier, if any.
+    ///
+    /// On a [`crate::SharedBlackboard`] this is called while the exclusive
+    /// write lock is held, so the notifier must be non-blocking and must not
+    /// re-enter the board or wait on a thread that may need it.
     pub fn notify_wake(&self) {
         if let Some(notifier) = &self.wake_notifier {
             notifier();

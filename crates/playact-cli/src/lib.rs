@@ -445,7 +445,7 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     }
 
     let output_format = format::Format::from_path(output)?;
-    let text = fs::read_to_string(input)?;
+    let text = lint::read_limited_string(input)?;
     let spec = input_format.parse_spec(&text)?;
     let output_bytes = output_format.serialize_spec(&spec)?;
     let mut protected: Vec<&Path> = vec![input.as_path()];
@@ -702,8 +702,8 @@ fn add_target(targets: &mut BTreeMap<PathBuf, PathBuf>, path: &Path) {
 }
 
 fn pending_write(path: &Path, schema: &serde_json::Value) -> Result<Option<PendingWrite>, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("read `{}`: {error}", path.display()))?;
+    let text = lint::read_limited_string(path)
+        .map_err(|error| format!("read `{}`: {error}", path.display()))?;
     let format = format::Format::from_path(path)?;
     let document = format.parse_document(&text)?;
     let spec = format
@@ -752,12 +752,41 @@ pub(crate) fn apply_writes(pending: &[PendingWrite]) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects a write path if any existing component is a symbolic link.
+pub(crate) fn reject_symlink_components(path: &Path, display: &str) -> Result<(), String> {
+    use std::path::Component;
+
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                current.push(component.as_os_str());
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!(
+                            "write `{display}`: refusing to write through a symbolic link"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes through a temporary file and an atomic rename for regular files.
 ///
-/// Symbolic links are rejected: following one would let a file in an untrusted
-/// checkout redirect the write outside the intended output path. Special files
-/// (for example `/dev/stdout`) are written directly.
+/// Symbolic links (including symlinked parent directories) are rejected:
+/// following one would let a file in an untrusted checkout redirect the write
+/// outside the intended output path. Special files (for example `/dev/stdout`)
+/// are written directly.
 fn write_replacing(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink_components(path, display)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
         let file_type = metadata.file_type();
         if file_type.is_symlink() {
@@ -1579,7 +1608,7 @@ fn run_diff(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     if json_output {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        print!("{}", diff::render_human(&result));
+        print!("{}", sanitize_output(&diff::render_human(&result)));
     }
     Ok(if result.is_empty() {
         Outcome::Success
@@ -1700,6 +1729,7 @@ fn watch_loop(
 fn extend_with_includes(watched: &mut Vec<PathBuf>, reports: &[LintReport]) {
     for report in reports {
         watched.extend(report.included.iter().cloned());
+        watched.extend(report.missing_includes.iter().cloned());
     }
     watched.sort();
     watched.dedup();
@@ -1722,7 +1752,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 fn load_schema(path: Option<&Path>) -> Result<Value, Box<dyn Error>> {
     match path {
         Some(path) => {
-            let text = fs::read_to_string(path)?;
+            let text = lint::read_limited_string(path)?;
             Ok(serde_json::from_str(&text)?)
         }
         None => Ok(TreeSpec::json_schema()),
@@ -1911,6 +1941,29 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).expect("remove test directory");
+    }
+
+    #[test]
+    fn watch_includes_missing_include_candidates() {
+        let directory =
+            std::env::temp_dir().join(format!("playact-cli-watch-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create directory");
+        let root = directory.join("root.json");
+        fs::write(
+            &root,
+            r#"{"version":1,"root":{"type":"include","path":"missing.json"}}"#,
+        )
+        .expect("write root");
+        let schema = load_schema(None).expect("schema");
+        let report = crate::lint::lint_file(&schema, &root, None);
+        let mut watched = vec![root.clone()];
+        super::extend_with_includes(&mut watched, &[report]);
+        assert!(
+            watched.iter().any(|path| path.ends_with("missing.json")),
+            "watch list must include missing include candidates: {watched:?}"
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

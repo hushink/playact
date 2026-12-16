@@ -1,7 +1,9 @@
 //! Configuration linting against a TreeSpec JSON Schema.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use playact::config::{MAX_INCLUDE_DEPTH, TreeSpec, ValidationLimits};
@@ -16,7 +18,61 @@ const MAX_NODE_DEPTH: usize = 128;
 /// Maximum configuration file size accepted by lint, matching the library's
 /// include limit. Reading and parsing a larger file is the first step of a
 /// resource-exhaustion attack against CI.
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of included files resolved for one root configuration.
+const MAX_INCLUDE_FILES: usize = 256;
+
+/// Error returned by the bounded file readers.
+#[derive(Debug)]
+pub(crate) enum ReadLimitError {
+    /// Opening or reading the file failed.
+    Io(std::io::Error),
+    /// The file is larger than [`MAX_FILE_BYTES`].
+    TooLarge(u64),
+    /// The file contained invalid UTF-8.
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+impl fmt::Display for ReadLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::TooLarge(bytes) => {
+                write!(f, "file is {bytes} bytes; limit is {MAX_FILE_BYTES} bytes")
+            }
+            Self::InvalidUtf8(error) => {
+                write!(f, "file is not valid UTF-8: {}", error.utf8_error())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReadLimitError {}
+
+impl From<std::io::Error> for ReadLimitError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+pub(crate) fn read_limited_bytes(path: &Path) -> Result<Vec<u8>, ReadLimitError> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() > MAX_FILE_BYTES {
+        return Err(ReadLimitError::TooLarge(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ReadLimitError::TooLarge(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_limited_string(path: &Path) -> Result<String, ReadLimitError> {
+    String::from_utf8(read_limited_bytes(path)?).map_err(ReadLimitError::InvalidUtf8)
+}
 
 /// One lint finding.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -64,6 +120,9 @@ pub struct LintReport {
     /// Canonical paths of included files, for watch mode.
     #[serde(skip)]
     pub included: Vec<PathBuf>,
+    /// Candidate paths of unresolved includes, for watch mode.
+    #[serde(skip)]
+    pub missing_includes: Vec<PathBuf>,
 }
 
 /// Lints each file against `schema`.
@@ -94,55 +153,35 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
                 valid: false,
                 issues: vec![LintIssue::new("format", "", message)],
                 included: Vec::new(),
+                missing_includes: Vec::new(),
             };
         }
     };
-    if let Ok(metadata) = fs::metadata(path)
-        && metadata.is_file()
-        && metadata.len() > MAX_FILE_BYTES
-    {
-        return LintReport {
-            file,
-            valid: false,
-            issues: vec![LintIssue::new(
-                "limits",
-                "",
-                format!(
-                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
-                    metadata.len()
-                ),
-            )],
-            included: Vec::new(),
-        };
-    }
-    let text = match fs::read_to_string(path) {
+    let text = match read_limited_string(path) {
         Ok(text) => text,
+        Err(ReadLimitError::TooLarge(bytes)) => {
+            return LintReport {
+                file,
+                valid: false,
+                issues: vec![LintIssue::new(
+                    "limits",
+                    "",
+                    format!("file is {bytes} bytes; limit is {MAX_FILE_BYTES} bytes"),
+                )],
+                included: Vec::new(),
+                missing_includes: Vec::new(),
+            };
+        }
         Err(error) => {
             return LintReport {
                 file,
                 valid: false,
                 issues: vec![LintIssue::new("io", "", error.to_string())],
                 included: Vec::new(),
+                missing_includes: Vec::new(),
             };
         }
     };
-    // Re-check after reading: the metadata check races with writers, and
-    // `read_to_string` has already allocated the full file by this point.
-    if text.len() as u64 > MAX_FILE_BYTES {
-        return LintReport {
-            file,
-            valid: false,
-            issues: vec![LintIssue::new(
-                "limits",
-                "",
-                format!(
-                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
-                    text.len()
-                ),
-            )],
-            included: Vec::new(),
-        };
-    }
     let document = match format.parse_document(&text) {
         Ok(document) => document,
         Err(error) => {
@@ -156,6 +195,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
                 valid: false,
                 issues,
                 included: Vec::new(),
+                missing_includes: Vec::new(),
             };
         }
     };
@@ -193,6 +233,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
     }
 
     let mut included = Vec::new();
+    let mut missing_includes = Vec::new();
     if !over_limit {
         lint_includes(
             schema,
@@ -200,8 +241,11 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             path,
             format,
             include_base,
+            node_count,
+            &limits,
             &mut issues,
             &mut included,
+            &mut missing_includes,
         );
     }
 
@@ -210,6 +254,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
         valid: issues.is_empty(),
         issues,
         included,
+        missing_includes,
     }
 }
 
@@ -236,14 +281,18 @@ fn spec_node_count(document: &Value) -> usize {
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lint_includes(
     schema: &Value,
     document: &Value,
     root: &Path,
     format: Format,
     include_base: Option<&Path>,
+    root_nodes: usize,
+    limits: &ValidationLimits,
     issues: &mut Vec<LintIssue>,
     included: &mut Vec<PathBuf>,
+    missing: &mut Vec<PathBuf>,
 ) {
     let base = match resolve_base(root, include_base) {
         Ok(base) => base,
@@ -258,6 +307,9 @@ fn lint_includes(
         visited: HashSet::new(),
         stack: Vec::new(),
         included: Vec::new(),
+        missing: Vec::new(),
+        total_nodes: root_nodes,
+        max_nodes: limits.max_nodes,
     };
     if let Ok(root) = root.canonicalize() {
         state.visited.insert(root.clone());
@@ -265,6 +317,7 @@ fn lint_includes(
     }
     state.walk(document, root_path_label(root), format, issues, 0);
     *included = state.included;
+    *missing = state.missing;
 }
 
 struct IncludeState<'a> {
@@ -273,6 +326,9 @@ struct IncludeState<'a> {
     visited: HashSet<PathBuf>,
     stack: Vec<PathBuf>,
     included: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+    total_nodes: usize,
+    max_nodes: usize,
 }
 
 impl IncludeState<'_> {
@@ -299,6 +355,10 @@ impl IncludeState<'_> {
             let (path, format) = match resolve_include(&self.base, &include, current_format) {
                 Ok(resolved) => resolved,
                 Err(message) => {
+                    let candidate = self.base.join(&include);
+                    if !self.missing.contains(&candidate) {
+                        self.missing.push(candidate);
+                    }
                     issues.push(LintIssue::new("include", location, message).in_file(current_file));
                     continue;
                 }
@@ -317,12 +377,34 @@ impl IncludeState<'_> {
             if self.visited.contains(&path) {
                 continue;
             }
+            if self.included.len() >= MAX_INCLUDE_FILES {
+                issues.push(
+                    LintIssue::new(
+                        "include",
+                        location,
+                        format!("include count exceeds limit of {MAX_INCLUDE_FILES} files"),
+                    )
+                    .in_file(current_file),
+                );
+                continue;
+            }
             self.visited.insert(path.clone());
             self.included.push(path.clone());
             let file = display_path(&path);
 
-            let text = match fs::read_to_string(&path) {
+            let text = match read_limited_string(&path) {
                 Ok(text) => text,
+                Err(ReadLimitError::TooLarge(bytes)) => {
+                    issues.push(
+                        LintIssue::new(
+                            "limits",
+                            "",
+                            format!("file is {bytes} bytes; limit is {MAX_FILE_BYTES} bytes"),
+                        )
+                        .in_file(file),
+                    );
+                    continue;
+                }
                 Err(error) => {
                     issues.push(LintIssue::new("io", "", error.to_string()).in_file(file));
                     continue;
@@ -338,6 +420,23 @@ impl IncludeState<'_> {
                     continue;
                 }
             };
+            let included_nodes = spec_node_count(&included_document);
+            let total_nodes = self.total_nodes.saturating_add(included_nodes);
+            if total_nodes > self.max_nodes {
+                issues.push(
+                    LintIssue::new(
+                        "limits",
+                        "",
+                        format!(
+                            "include graph has {total_nodes} nodes; lint limit is {}",
+                            self.max_nodes
+                        ),
+                    )
+                    .in_file(file),
+                );
+                continue;
+            }
+            self.total_nodes = total_nodes;
             for issue in schema_issues(self.schema, &included_document) {
                 issues.push(issue.in_file(file.clone()));
             }
@@ -449,6 +548,15 @@ fn collect_node_includes(node: &Value, path: &str, includes: &mut Vec<(String, S
     }
     if let Some(otherwise) = object.get("else") {
         collect_node_includes(otherwise, &format!("{path}/else"), includes);
+    }
+    if let Some(default) = object.get("default") {
+        collect_node_includes(default, &format!("{path}/default"), includes);
+    }
+    if let Some(main) = object.get("main") {
+        collect_node_includes(main, &format!("{path}/main"), includes);
+    }
+    if let Some(background) = object.get("background") {
+        collect_node_includes(background, &format!("{path}/background"), includes);
     }
     if let Some(children) = object.get("children").and_then(Value::as_array) {
         for (index, child) in children.iter().enumerate() {
@@ -630,6 +738,27 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
             depth + 1,
         );
     }
+    if let Some(default) = object.get("default") {
+        lint_node(
+            schema,
+            default,
+            &format!("{path}/default"),
+            issues,
+            depth + 1,
+        );
+    }
+    if let Some(main) = object.get("main") {
+        lint_node(schema, main, &format!("{path}/main"), issues, depth + 1);
+    }
+    if let Some(background) = object.get("background") {
+        lint_node(
+            schema,
+            background,
+            &format!("{path}/background"),
+            issues,
+            depth + 1,
+        );
+    }
     if let Some(children) = object.get("children").and_then(Value::as_array) {
         for (index, child) in children.iter().enumerate() {
             lint_node(
@@ -772,5 +901,33 @@ mod tests {
             &json!({"root": {"type": "action", "name": "anything"}}),
         );
         assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn lint_records_missing_includes_for_watch() {
+        let directory = std::env::temp_dir().join(format!(
+            "playact-cli-lint-missing-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create directory");
+        let root = directory.join("root.json");
+        std::fs::write(
+            &root,
+            r#"{"version":1,"root":{"type":"include","path":"missing.json"}}"#,
+        )
+        .expect("write root");
+        let schema = playact::config::TreeSpec::json_schema();
+        let report = lint_file(&schema, &root, None);
+        assert!(!report.valid);
+        assert!(
+            report
+                .missing_includes
+                .iter()
+                .any(|path| path.ends_with("missing.json")),
+            "missing include candidate must be recorded for watch: {:?}",
+            report.missing_includes
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

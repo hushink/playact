@@ -27,16 +27,24 @@ use yaml_rust2::parser::{Event, Parser};
 /// a YAML syntax error.
 pub fn check_yaml_aliases(input: &str) -> Result<(), ConfigError> {
     // libyaml, which `serde_yaml_ng` uses, treats NEL, LINE SEPARATOR, and
-    // PARAGRAPH SEPARATOR as line breaks (YAML 1.1). yaml-rust2 follows YAML
-    // 1.2 and keeps them as ordinary characters, so normalize them here to make
-    // both parsers see the same line structure.
-    let normalized;
-    let input = if input.chars().any(is_unicode_line_separator) {
-        normalized = input.replace(is_unicode_line_separator, "\n");
-        normalized.as_str()
-    } else {
-        input
-    };
+    // PARAGRAPH SEPARATOR as line breaks (YAML 1.1), and treats U+FEFF as
+    // whitespace. yaml-rust2 follows YAML 1.2 and keeps them as ordinary
+    // characters, so normalize them here to make both parsers see the same
+    // structure (including aliases hidden after a BOM at column 0).
+    let normalized: Option<String> = input
+        .chars()
+        .any(|ch| is_unicode_line_separator(ch) || ch == '\u{feff}')
+        .then(|| {
+            input
+                .chars()
+                .map(|ch| match ch {
+                    '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+                    '\u{feff}' => ' ',
+                    other => other,
+                })
+                .collect()
+        });
+    let input = normalized.as_deref().unwrap_or(input);
 
     let mut parser = Parser::new_from_str(input);
     loop {

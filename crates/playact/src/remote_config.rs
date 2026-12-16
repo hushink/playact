@@ -151,7 +151,11 @@ pub enum RemoteConfigError {
 impl std::fmt::Display for RemoteConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(error) => write!(f, "remote-config HTTP error: {error}"),
+            Self::Http(error) => write!(
+                f,
+                "remote-config HTTP error: {}",
+                redacted_reqwest_error(error)
+            ),
             Self::InvalidUrl(message) => write!(f, "remote-config invalid URL: {message}"),
             Self::Io(error) => write!(f, "remote-config body read error: {error}"),
             Self::BodyTimeout { limit } => {
@@ -188,7 +192,7 @@ impl std::error::Error for RemoteConfigError {
 
 impl From<reqwest::Error> for RemoteConfigError {
     fn from(value: reqwest::Error) -> Self {
-        Self::Http(value)
+        Self::Http(value.without_url())
     }
 }
 
@@ -795,6 +799,17 @@ fn is_loopback_host(url: &reqwest::Url) -> bool {
 ///
 /// Configuration URLs often carry signed query tokens or userinfo; errors and
 /// logs must not echo them.
+fn redacted_reqwest_error(error: &reqwest::Error) -> String {
+    let raw = error.to_string();
+    match error.url() {
+        Some(url) => {
+            let original = url.as_str();
+            raw.replace(original, &redact_url(original))
+        }
+        None => raw,
+    }
+}
+
 fn redact_url(input: &str) -> String {
     let Ok(url) = reqwest::Url::parse(input) else {
         return String::from("<invalid URL>");

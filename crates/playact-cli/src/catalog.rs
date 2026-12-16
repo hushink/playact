@@ -126,7 +126,16 @@ fn descriptions(one_of: Option<&Value>) -> HashMap<String, String> {
 }
 
 fn cell(text: &str) -> String {
-    text.replace('&', "&amp;")
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\r' {
+                '\u{FFFD}'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('|', "\\|")

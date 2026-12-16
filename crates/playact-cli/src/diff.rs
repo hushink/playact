@@ -1,7 +1,6 @@
 //! Structural and include diffs between two configurations.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use playact::config::MAX_INCLUDE_DEPTH;
@@ -9,7 +8,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::format::Format;
-use crate::lint::{collect_includes, display_path, resolve_base, resolve_include};
+use crate::lint::{
+    collect_includes, display_path, read_limited_string, resolve_base, resolve_include,
+};
 
 /// Complete diff between two configurations.
 #[derive(Debug, Serialize)]
@@ -72,9 +73,9 @@ pub(crate) fn diff(
 ) -> Result<ConfigDiff, String> {
     let old_format = Format::from_path(old_path)?;
     let new_format = Format::from_path(new_path)?;
-    let old_text = fs::read_to_string(old_path)
+    let old_text = read_limited_string(old_path)
         .map_err(|error| format!("read `{}`: {error}", display_path(old_path)))?;
-    let new_text = fs::read_to_string(new_path)
+    let new_text = read_limited_string(new_path)
         .map_err(|error| format!("read `{}`: {error}", display_path(new_path)))?;
     let old_document = old_format
         .parse_document(&old_text)
@@ -484,7 +485,7 @@ fn walk_includes(
         if !visited.insert(target.clone()) {
             continue;
         }
-        let text = fs::read_to_string(&target)
+        let text = read_limited_string(&target)
             .map_err(|error| format!("read include `{}`: {error}", display_path(&target)))?;
         let included_document = target_format
             .parse_document(&text)

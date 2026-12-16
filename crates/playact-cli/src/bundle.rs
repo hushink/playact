@@ -7,7 +7,9 @@ use std::path::{Component, Path, PathBuf};
 use playact::config::MAX_INCLUDE_DEPTH;
 
 use crate::format::Format;
-use crate::lint::{collect_includes, display_path, resolve_base, resolve_include};
+use crate::lint::{
+    collect_includes, display_path, read_limited_string, resolve_base, resolve_include,
+};
 
 /// Result of bundling a configuration.
 pub(crate) struct BundleOutcome {
@@ -61,8 +63,19 @@ pub(crate) fn bundle(
     }
 
     let result = bundle_into(input, output_dir, &base, root_name);
-    if result.is_err() && created {
-        let _ = fs::remove_dir_all(output_dir);
+    if result.is_err() {
+        if created {
+            let _ = fs::remove_dir_all(output_dir);
+        } else if let Ok(entries) = fs::read_dir(output_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
     result
 }
@@ -74,7 +87,7 @@ fn bundle_into(
     root_name: std::ffi::OsString,
 ) -> Result<BundleOutcome, String> {
     let format = Format::from_path(input)?;
-    let text = fs::read_to_string(input).map_err(|error| format!("read input: {error}"))?;
+    let text = read_limited_string(input).map_err(|error| format!("read input: {error}"))?;
     let document = format
         .parse_document(&text)
         .map_err(|error| format!("parse input: {error}"))?;
@@ -161,7 +174,7 @@ impl Bundler<'_> {
             if !self.visited_sources.insert(source.clone()) {
                 continue;
             }
-            let text = fs::read_to_string(&source)
+            let text = read_limited_string(&source)
                 .map_err(|error| format!("read include `{}`: {error}", display_path(&source)))?;
             let included_document = format
                 .parse_document(&text)
@@ -255,4 +268,42 @@ fn canonicalize_future(path: &Path) -> Result<PathBuf, String> {
         resolved.push(part);
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_failure_cleans_a_pre_existing_empty_output_directory() {
+        let stamp = std::process::id();
+        let source_root =
+            std::env::temp_dir().join(format!("playact-cli-bundle-cleanup-src-{stamp}"));
+        let output_root =
+            std::env::temp_dir().join(format!("playact-cli-bundle-cleanup-out-{stamp}"));
+        let _ = fs::remove_dir_all(&source_root);
+        let _ = fs::remove_dir_all(&output_root);
+        fs::create_dir_all(&source_root).expect("create test source root");
+        let input = source_root.join("root.json");
+        fs::write(
+            &input,
+            r#"{"version":1,"root":{"type":"include","path":"missing.json"}}"#,
+        )
+        .expect("write input");
+        fs::create_dir_all(&output_root).expect("create empty output dir");
+
+        let result = bundle(&input, &output_root, None);
+        assert!(result.is_err(), "missing include must fail bundling");
+        assert!(
+            output_root.is_dir(),
+            "a pre-existing output directory must remain"
+        );
+        assert_eq!(
+            fs::read_dir(&output_root).expect("read output").count(),
+            0,
+            "partially copied files must be removed on failure"
+        );
+        let _ = fs::remove_dir_all(&source_root);
+        let _ = fs::remove_dir_all(&output_root);
+    }
 }

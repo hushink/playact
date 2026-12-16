@@ -110,6 +110,11 @@ impl<T: Send + Sync + 'static> EventKey<T> {
     }
 
     /// Appends an event to the queue, creating the queue on first use.
+    ///
+    /// On a [`crate::SharedBlackboard`] this mutates and calls
+    /// [`Blackboard::notify_wake`](crate::Blackboard::notify_wake) while the
+    /// exclusive write lock is held; installed listeners and wake notifiers
+    /// must be non-blocking and must not re-enter the board.
     pub fn push<W>(&self, ctx: &mut Context<'_, W>, event: T) {
         ctx.with_blackboard_mut(|board| {
             board
@@ -233,6 +238,11 @@ impl<T: Clone + Send + Sync + 'static> BroadcastEventKey<T> {
     }
 
     /// Publishes an event to every current and future subscriber.
+    ///
+    /// On a [`crate::SharedBlackboard`] this mutates and calls
+    /// [`Blackboard::notify_wake`](crate::Blackboard::notify_wake) while the
+    /// exclusive write lock is held; installed listeners and wake notifiers
+    /// must be non-blocking and must not re-enter the board.
     pub fn publish<W>(&self, ctx: &mut Context<'_, W>, event: T) {
         ctx.with_blackboard_mut(|board| {
             board

@@ -88,6 +88,9 @@ const MAX_CONNECTIONS_PER_POLL: usize = 8;
 const REQUEST_HEAD_DEADLINE: Duration = Duration::from_millis(250);
 /// Maximum time one [`InspectorServer::poll`] call spends on connections.
 const POLL_TIME_BUDGET: Duration = Duration::from_millis(250);
+/// Time reserved out of the poll budget for writing an error response after a
+/// read deadline expires.
+const RESPONSE_WRITE_RESERVE: Duration = Duration::from_millis(50);
 /// Total time allowed for writing one response before dropping the connection.
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum request head accepted from a client.
@@ -505,9 +508,10 @@ impl InspectorServer {
         }
 
         let started = Instant::now();
+        let poll_deadline = started + POLL_TIME_BUDGET;
         let mut served = 0;
         while served < MAX_CONNECTIONS_PER_POLL {
-            if started.elapsed() >= POLL_TIME_BUDGET {
+            if Instant::now() >= poll_deadline {
                 break;
             }
             match self.listener.accept() {
@@ -516,7 +520,7 @@ impl InspectorServer {
                         // Drain the request head before closing; closing with
                         // unread data can send an RST that hides the 429.
                         let _ = stream.set_nonblocking(false);
-                        let _ = read_request_head(&mut stream);
+                        let _ = read_request_head(&mut stream, head_deadline(poll_deadline));
                         let _ = write_response(
                             &mut stream,
                             "429 Too Many Requests",
@@ -524,9 +528,11 @@ impl InspectorServer {
                             "rate limit exceeded\n",
                             false,
                             false,
+                            poll_deadline,
                         );
                     } else {
-                        let _ = self.handle(stream, tree, stats, diff, history, report);
+                        let _ =
+                            self.handle(stream, tree, stats, diff, history, report, poll_deadline);
                     }
                     served += 1;
                 }
@@ -538,6 +544,7 @@ impl InspectorServer {
         Ok(served)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle<W>(
         &self,
         mut stream: TcpStream,
@@ -546,13 +553,14 @@ impl InspectorServer {
         diff: Option<&TreeDiff>,
         history: Option<&DiffHistory>,
         report: Option<ReloadReport<'_>>,
+        poll_deadline: Instant,
     ) -> io::Result<()> {
         // The listener is nonblocking; an accepted stream may inherit that
         // state on some platforms, which would make a second read return
         // WouldBlock immediately instead of waiting for the rest of the head.
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))?;
-        let Some(head) = read_request_head(&mut stream)? else {
+        let Some(head) = read_request_head(&mut stream, head_deadline(poll_deadline))? else {
             return Ok(());
         };
         let request = String::from_utf8_lossy(&head);
@@ -576,6 +584,7 @@ impl InspectorServer {
                 "incomplete request head\n",
                 is_head,
                 false,
+                poll_deadline,
             );
         }
 
@@ -589,6 +598,7 @@ impl InspectorServer {
                     "invalid Host header\n",
                     is_head,
                     false,
+                    poll_deadline,
                 );
             }
         };
@@ -600,6 +610,7 @@ impl InspectorServer {
                 "missing Host header\n",
                 is_head,
                 false,
+                poll_deadline,
             );
         }
         if let Some(host) = host
@@ -612,6 +623,7 @@ impl InspectorServer {
                 "host not allowed\n",
                 is_head,
                 false,
+                poll_deadline,
             );
         }
         if let Some(expected) = &self.token {
@@ -624,6 +636,7 @@ impl InspectorServer {
                     "missing or invalid token\n",
                     is_head,
                     true,
+                    poll_deadline,
                 );
             }
         }
@@ -729,7 +742,15 @@ impl InspectorServer {
             ),
         };
 
-        write_response(&mut stream, status, content_type, &body, is_head, false)
+        write_response(
+            &mut stream,
+            status,
+            content_type,
+            &body,
+            is_head,
+            false,
+            poll_deadline,
+        )
     }
 
     fn host_allowed(&self, raw: &str) -> bool {
@@ -857,14 +878,22 @@ fn normalize_host(raw: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Reads one request head, waiting up to [`REQUEST_HEAD_DEADLINE`] for all of
-/// it.
+/// Deadline for reading one request head while leaving time for an error
+/// response inside the current poll budget.
+fn head_deadline(poll_deadline: Instant) -> Instant {
+    let now = Instant::now();
+    let latest_read = poll_deadline
+        .checked_sub(RESPONSE_WRITE_RESERVE)
+        .unwrap_or(now);
+    (now + REQUEST_HEAD_DEADLINE).min(latest_read)
+}
+
+/// Reads one request head, waiting until `deadline` for all of it.
 ///
 /// Returns `None` when the peer closed or sent nothing. A non-empty partial
 /// head is returned so the caller can answer 400 instead of silently dropping
 /// it.
-fn read_request_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
-    let deadline = Instant::now() + REQUEST_HEAD_DEADLINE;
+fn read_request_head(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
     let mut head = Vec::with_capacity(512);
     let mut chunk = [0_u8; 1024];
     loop {
@@ -899,10 +928,13 @@ fn read_request_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Writes a complete response with one total deadline instead of a per-syscall
-/// timeout, so a non-reading peer cannot stretch a single write indefinitely.
-fn write_all_with_deadline(stream: &mut TcpStream, mut bytes: &[u8]) -> io::Result<()> {
-    let deadline = Instant::now() + RESPONSE_WRITE_TIMEOUT;
+/// Writes bytes under one absolute deadline, so a non-reading peer cannot
+/// stretch a single write indefinitely.
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !bytes.is_empty() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -934,6 +966,7 @@ fn write_response(
     body: &str,
     head_only: bool,
     unauthorized: bool,
+    poll_deadline: Instant,
 ) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n",
@@ -943,10 +976,11 @@ fn write_response(
         head.push_str("WWW-Authenticate: Bearer realm=\"playact\"\r\n");
     }
     head.push_str("\r\n");
+    let deadline = (Instant::now() + RESPONSE_WRITE_TIMEOUT).min(poll_deadline);
 
-    write_all_with_deadline(stream, head.as_bytes())?;
+    write_all_with_deadline(stream, head.as_bytes(), deadline)?;
     if !head_only {
-        write_all_with_deadline(stream, body.as_bytes())?;
+        write_all_with_deadline(stream, body.as_bytes(), deadline)?;
     }
     stream.flush()
 }
@@ -2821,5 +2855,48 @@ mod tests {
             .expect("bind")
             .with_auth_token("s3cret");
         assert_eq!(server.poll(&tree, None).expect("poll"), 0);
+    }
+
+    #[test]
+    fn server_poll_enforces_time_budget_across_connections() {
+        let tree = tree("budget");
+        let mut server = InspectorServer::bind("127.0.0.1:0").expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: loc")
+                .expect("write first segment");
+            ready_tx.send(()).expect("signal ready");
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = stream.write_all(b"alhost\r\n\r\n");
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            response
+        });
+        ready_rx.recv().expect("first segment written");
+
+        let mut slow = TcpStream::connect(addr).expect("connect slow client");
+        slow.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("slow read timeout");
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost")
+            .expect("write partial slow head");
+
+        let started = Instant::now();
+        let served = server.poll(&tree, None).expect("poll");
+        let elapsed = started.elapsed();
+        drop(slow);
+        let _ = client.join();
+
+        assert!(served >= 1, "{served}");
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "one poll exceeded its time budget: {elapsed:?}"
+        );
     }
 }
