@@ -494,7 +494,7 @@ fn graph_path(path: &Path) -> String {
 }
 
 fn escape_mermaid(text: &str) -> String {
-    sanitize_controls(
+    crate::sanitize_output(
         &text
             .replace('&', "&amp;")
             .replace('"', "&quot;")
@@ -506,20 +506,12 @@ fn escape_mermaid(text: &str) -> String {
 }
 
 fn escape_dot(text: &str) -> String {
-    sanitize_controls(
+    crate::sanitize_output(
         &text
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace(['\r', '\n'], " "),
     )
-}
-
-/// Replaces control characters so a graph written to a terminal cannot carry
-/// escape sequences.
-fn sanitize_controls(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
-        .collect()
 }
 
 #[cfg(test)]

@@ -93,7 +93,7 @@ use crate::error::BuildError;
 use crate::leaf::StateHooks;
 use crate::node::{Kind, Node};
 use crate::snapshot::state;
-use crate::status::Status;
+use crate::status::{Status, status_from_state_byte, status_to_state_byte};
 use crate::time::Time;
 
 const ASYNC_STATE_MAGIC: &[u8; 4] = b"PAAS";
@@ -678,25 +678,6 @@ const ASYNC_FALLBACK_STATE_VERSION: u8 = 4;
 const ASYNC_PARALLEL_STATE_VERSION: u8 = 3;
 const ASYNC_RACE_STATE_VERSION: u8 = 2;
 const ASYNC_TIMEOUT_STATE_VERSION: u8 = 1;
-
-fn status_to_state_byte(status: Status) -> u8 {
-    match status {
-        Status::Success => 0,
-        Status::Failure => 1,
-        Status::Running => 2,
-        Status::Skipped => 3,
-    }
-}
-
-fn status_from_state_byte(value: u8) -> Option<Status> {
-    match value {
-        0 => Some(Status::Success),
-        1 => Some(Status::Failure),
-        2 => Some(Status::Running),
-        3 => Some(Status::Skipped),
-        _ => None,
-    }
-}
 
 /// A reusable factory for one async task step used by async composites.
 ///

@@ -1,6 +1,6 @@
 //! Configuration linting against a TreeSpec JSON Schema.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -606,9 +606,10 @@ pub(crate) fn validate_value(schema: &Value, document: &Value) -> Vec<LintIssue>
 
 pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> {
     let mut issues = Vec::new();
+    let mut cache = NodeSchemaCache::new(schema);
 
     match document.get("root") {
-        Some(root) => lint_node(schema, root, "/root", &mut issues, 0),
+        Some(root) => lint_node(&mut cache, root, "/root", &mut issues, 0),
         None => issues.push(LintIssue::new("schema", "/root", "missing root node")),
     }
     if let Some(services) = document.get("services") {
@@ -616,7 +617,7 @@ pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> 
             Some(services) => {
                 for (index, service) in services.iter().enumerate() {
                     lint_node(
-                        schema,
+                        &mut cache,
                         service,
                         &format!("/services/{index}"),
                         &mut issues,
@@ -656,7 +657,49 @@ pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> 
     issues
 }
 
-fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssue>, depth: usize) {
+enum CompiledNodeSchema {
+    Ready(jsonschema::Validator),
+    Failed(String),
+    Missing,
+}
+
+struct NodeSchemaCache<'a> {
+    root: &'a Value,
+    validators: HashMap<String, CompiledNodeSchema>,
+}
+
+impl<'a> NodeSchemaCache<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self {
+            root,
+            validators: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, kind: &str) -> &CompiledNodeSchema {
+        if !self.validators.contains_key(kind) {
+            let compiled = match node_schema(self.root, kind) {
+                None => CompiledNodeSchema::Missing,
+                Some(schema) => match jsonschema::validator_for(&schema) {
+                    Ok(validator) => CompiledNodeSchema::Ready(validator),
+                    Err(error) => CompiledNodeSchema::Failed(format!(
+                        "cannot compile schema for `{kind}`: {error}"
+                    )),
+                },
+            };
+            self.validators.insert(kind.to_owned(), compiled);
+        }
+        &self.validators[kind]
+    }
+}
+
+fn lint_node(
+    cache: &mut NodeSchemaCache<'_>,
+    node: &Value,
+    path: &str,
+    issues: &mut Vec<LintIssue>,
+    depth: usize,
+) {
     if depth > MAX_NODE_DEPTH {
         issues.push(LintIssue::new(
             "schema",
@@ -677,17 +720,20 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
         ));
         return;
     };
-    let Some(node_schema) = node_schema(schema, kind) else {
-        issues.push(LintIssue::new(
-            "schema",
-            format!("{path}/type"),
-            format!("unknown node type `{kind}`"),
-        ));
-        return;
-    };
 
-    match jsonschema::validator_for(&node_schema) {
-        Ok(validator) => {
+    match cache.get(kind) {
+        CompiledNodeSchema::Missing => {
+            issues.push(LintIssue::new(
+                "schema",
+                format!("{path}/type"),
+                format!("unknown node type `{kind}`"),
+            ));
+            return;
+        }
+        CompiledNodeSchema::Failed(message) => {
+            issues.push(LintIssue::new("schema", path, message.clone()));
+        }
+        CompiledNodeSchema::Ready(validator) => {
             let node_errors: Vec<_> = validator.iter_errors(node).collect();
             let enum_paths: HashSet<String> = node_errors
                 .iter()
@@ -716,31 +762,20 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
                 ));
             }
         }
-        Err(error) => issues.push(LintIssue::new(
-            "schema",
-            path,
-            format!("cannot compile schema for `{kind}`: {error}"),
-        )),
     }
 
     if let Some(child) = object.get("child") {
-        lint_node(schema, child, &format!("{path}/child"), issues, depth + 1);
+        lint_node(cache, child, &format!("{path}/child"), issues, depth + 1);
     }
     if let Some(then) = object.get("then") {
-        lint_node(schema, then, &format!("{path}/then"), issues, depth + 1);
+        lint_node(cache, then, &format!("{path}/then"), issues, depth + 1);
     }
     if let Some(otherwise) = object.get("else") {
-        lint_node(
-            schema,
-            otherwise,
-            &format!("{path}/else"),
-            issues,
-            depth + 1,
-        );
+        lint_node(cache, otherwise, &format!("{path}/else"), issues, depth + 1);
     }
     if let Some(default) = object.get("default") {
         lint_node(
-            schema,
+            cache,
             default,
             &format!("{path}/default"),
             issues,
@@ -748,11 +783,11 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
         );
     }
     if let Some(main) = object.get("main") {
-        lint_node(schema, main, &format!("{path}/main"), issues, depth + 1);
+        lint_node(cache, main, &format!("{path}/main"), issues, depth + 1);
     }
     if let Some(background) = object.get("background") {
         lint_node(
-            schema,
+            cache,
             background,
             &format!("{path}/background"),
             issues,
@@ -762,7 +797,7 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
     if let Some(children) = object.get("children").and_then(Value::as_array) {
         for (index, child) in children.iter().enumerate() {
             lint_node(
-                schema,
+                cache,
                 child,
                 &format!("{path}/children/{index}"),
                 issues,
@@ -774,7 +809,7 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
         for (index, branch) in branches.iter().enumerate() {
             if let Some(child) = branch.get("child") {
                 lint_node(
-                    schema,
+                    cache,
                     child,
                     &format!("{path}/branches/{index}/child"),
                     issues,
@@ -929,5 +964,34 @@ mod tests {
             report.missing_includes
         );
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn node_schema_cache_reuses_compiled_validator_per_kind() {
+        let schema = registry_schema();
+        let mut cache = NodeSchemaCache::new(&schema);
+        let first = match cache.get("action") {
+            CompiledNodeSchema::Ready(validator) => validator as *const _,
+            CompiledNodeSchema::Failed(error) => panic!("unexpected compile failure: {error}"),
+            CompiledNodeSchema::Missing => panic!("action kind must exist"),
+        };
+        let second = match cache.get("action") {
+            CompiledNodeSchema::Ready(validator) => validator as *const _,
+            CompiledNodeSchema::Failed(error) => panic!("unexpected compile failure: {error}"),
+            CompiledNodeSchema::Missing => panic!("action kind must exist"),
+        };
+        assert!(
+            core::ptr::eq(first, second),
+            "repeated nodes of the same kind must reuse one compiled validator"
+        );
+        let sequence = match cache.get("sequence") {
+            CompiledNodeSchema::Ready(validator) => validator as *const _,
+            CompiledNodeSchema::Failed(error) => panic!("unexpected compile failure: {error}"),
+            CompiledNodeSchema::Missing => panic!("sequence kind must exist"),
+        };
+        assert!(
+            !core::ptr::eq(first, sequence),
+            "different node kinds must have their own validators"
+        );
     }
 }

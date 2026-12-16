@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::event::{BroadcastEventKey, EventKey, EventSubscription};
 use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
-use crate::status::Status;
+use crate::status::{Status, status_from_state_byte, status_to_state_byte};
 use crate::time::Time;
 use crate::trace::{AbortReason, ENTRY_HOOK_PATH_INDEX, EXIT_HOOK_PATH_INDEX};
 
@@ -2786,25 +2786,6 @@ impl<W> Node<W> for RetryBackoff<W> {
     }
 }
 
-fn status_to_state(status: Status) -> u8 {
-    match status {
-        Status::Success => 0,
-        Status::Failure => 1,
-        Status::Running => 2,
-        Status::Skipped => 3,
-    }
-}
-
-fn status_from_state(value: u8) -> Option<Status> {
-    match value {
-        0 => Some(Status::Success),
-        1 => Some(Status::Failure),
-        2 => Some(Status::Running),
-        3 => Some(Status::Skipped),
-        _ => None,
-    }
-}
-
 /// Runs the child once, caching its terminal status until reset.
 ///
 /// While the child returns `Running` the node keeps ticking it. Once the child
@@ -2893,7 +2874,7 @@ impl<W> Node<W> for RunOnce<W> {
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
         Some(state::encode(&(
-            self.cached.map(status_to_state),
+            self.cached.map(status_to_state_byte),
             self.child_running,
         )))
     }
@@ -2915,7 +2896,7 @@ impl<W> Node<W> for RunOnce<W> {
 
     fn save_state(&self) -> Option<Vec<u8>> {
         Some(state::encode(&(
-            self.cached.map(status_to_state),
+            self.cached.map(status_to_state_byte),
             self.child_running,
             self.child.save_state(),
         )))
@@ -2945,7 +2926,7 @@ impl<W> Node<W> for RunOnce<W> {
 fn parse_run_once_cache(cached: Option<u8>) -> Option<Option<Status>> {
     match cached {
         None => Some(None),
-        Some(value) => match status_from_state(value) {
+        Some(value) => match status_from_state_byte(value) {
             Some(status) if matches!(status, Status::Success | Status::Failure) => {
                 Some(Some(status))
             }

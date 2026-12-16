@@ -685,6 +685,10 @@ impl<W: 'static> TreeWatcher<W> {
                 .as_deref()
                 .map(collect_watched_includes)
                 .unwrap_or_default();
+        } else {
+            for include in &mut self.watched_includes {
+                include.stamp = file_stamp(&include.path);
+            }
         }
         result
     }

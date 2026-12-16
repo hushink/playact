@@ -257,12 +257,17 @@ impl<T: Clone + Send + Sync + 'static> BroadcastEventKey<T> {
     /// Calling this replaces the stored channel; existing subscriptions keep
     /// their sequence cursor and skip dropped events.
     pub fn init_bounded<W>(&self, ctx: &mut Context<'_, W>, capacity: usize) {
-        let channel = BroadcastChannel {
-            events: VecDeque::new(),
-            next_seq: 0,
-            capacity: Some(capacity.max(1)),
-        };
-        ctx.with_blackboard_mut(|board| board.set(&self.key, channel));
+        ctx.with_blackboard_mut(|board| {
+            let next_seq = board.get(&self.key).map_or(0, |channel| channel.next_seq);
+            board.set(
+                &self.key,
+                BroadcastChannel {
+                    events: VecDeque::new(),
+                    next_seq,
+                    capacity: Some(capacity.max(1)),
+                },
+            );
+        });
     }
 
     /// Subscribes from the current tail: only future events are delivered.

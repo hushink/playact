@@ -40,7 +40,7 @@ pub struct ScenarioFrame<I> {
 #[cfg_attr(feature = "trace-serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Scenario<I> {
     frames: Vec<ScenarioFrame<I>>,
-    statuses: Vec<Status>,
+    statuses: Vec<Option<Status>>,
 }
 
 impl<I> Default for Scenario<I> {
@@ -86,6 +86,7 @@ impl<I> Scenario<I> {
     /// Appends one frame without recording a status.
     pub fn push(&mut self, time: Time, input: I) {
         self.frames.push(ScenarioFrame { time, input });
+        self.statuses.push(None);
     }
 
     /// Applies `input`, ticks the tree, and records the frame and status.
@@ -100,7 +101,7 @@ impl<I> Scenario<I> {
         apply(world, &input);
         let status = tree.tick(world, time);
         self.frames.push(ScenarioFrame { time, input });
-        self.statuses.push(status);
+        self.statuses.push(Some(status));
         status
     }
 
@@ -122,9 +123,9 @@ impl<I> Scenario<I> {
     /// Replays the scenario and checks the top-level status sequence against
     /// the one captured by [`Scenario::record`].
     ///
-    /// Returns the first divergence as a [`ReplayMismatch`]. Scenarios built
-    /// only with [`Scenario::push`] have no recorded statuses and are not
-    /// compared.
+    /// Returns the first divergence as a [`ReplayMismatch`]. Frames added with
+    /// [`Scenario::push`] have no recorded status and are skipped; frames added
+    /// with [`Scenario::record`] are compared even when the two calls are mixed.
     pub fn replay_checked<W>(
         &self,
         tree: &mut BehaviorTree<W>,
@@ -132,15 +133,15 @@ impl<I> Scenario<I> {
         apply: impl FnMut(&mut W, &I),
     ) -> Result<Vec<Status>, ReplayMismatch> {
         let actual = self.replay(tree, world, apply);
-        if self.statuses.len() == actual.len() {
-            for (index, (expected, actual)) in self.statuses.iter().zip(actual.iter()).enumerate() {
-                if expected != actual {
-                    return Err(ReplayMismatch {
-                        index,
-                        expected: *expected,
-                        actual: *actual,
-                    });
-                }
+        for (index, (expected, actual)) in self.statuses.iter().zip(actual.iter()).enumerate() {
+            if let Some(expected) = expected
+                && expected != actual
+            {
+                return Err(ReplayMismatch {
+                    index,
+                    expected: *expected,
+                    actual: *actual,
+                });
             }
         }
         Ok(actual)

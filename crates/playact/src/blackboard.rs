@@ -327,8 +327,34 @@ impl Blackboard {
     pub fn key_version<T: Send + Sync + 'static>(&self, key: &Key<T>) -> u64 {
         let slot = (key.name, TypeId::of::<T>());
         self.find_version(slot)
-            .map_or(0, |index| self.slot_versions[index].1)
-            .max(self.clear_revision)
+            .map_or(self.clear_revision, |index| self.slot_versions[index].1)
+    }
+
+    #[cfg(feature = "blackboard-serde")]
+    pub(crate) fn clear_revision(&self) -> u64 {
+        self.clear_revision
+    }
+
+    #[cfg(feature = "blackboard-serde")]
+    pub(crate) fn restore_key_version<T: Send + Sync + 'static>(
+        &mut self,
+        key: &Key<T>,
+        version: u64,
+    ) {
+        let slot = (key.name, TypeId::of::<T>());
+        match self.find_version(slot) {
+            Some(index) => self.slot_versions[index].1 = version,
+            None => self.slot_versions.push((slot, version)),
+        }
+        if self.revision < version {
+            self.revision = version;
+        }
+    }
+
+    #[cfg(feature = "blackboard-serde")]
+    pub(crate) fn restore_versioning(&mut self, revision: u64, clear_revision: u64) {
+        self.revision = self.revision.max(revision).max(clear_revision);
+        self.clear_revision = self.clear_revision.max(clear_revision);
     }
 
     /// Write a value, returning the old value if any.
@@ -369,6 +395,11 @@ impl Blackboard {
     }
 
     /// Read a value mutably.
+    ///
+    /// In-place mutations through this reference do not bump
+    /// [`Blackboard::key_version`] and do not notify listeners. If observer
+    /// nodes or listeners must see the change, use [`Blackboard::modify`] or
+    /// call [`Blackboard::set`] afterwards.
     #[must_use]
     pub fn get_mut<T: Send + Sync + 'static>(&mut self, key: &Key<T>) -> Option<&mut T> {
         let index = self.find_slot((key.name, TypeId::of::<T>()))?;
@@ -380,10 +411,37 @@ impl Blackboard {
         )
     }
 
+    /// Mutates a present value in place and records the change.
+    ///
+    /// Returns `None` without touching the board when the key is absent. On
+    /// success the key's version advances and listeners/wake notifiers run, just
+    /// as with [`Blackboard::set`].
+    pub fn modify<T: Send + Sync + 'static, R>(
+        &mut self,
+        key: &Key<T>,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let slot = (key.name, TypeId::of::<T>());
+        let index = self.find_slot(slot)?;
+        let value = self.slots[index]
+            .value
+            .downcast_mut::<T>()
+            .expect("playact blackboard slot type invariant violated");
+        let result = f(value);
+        self.bump(slot);
+        self.notify(&BlackboardChange::Set {
+            key: key.name,
+            type_name: type_name::<T>(),
+        });
+        Some(result)
+    }
+
     /// Read a value or insert one.
     ///
     /// An insertion mutates the board and notifies listeners; returning an
-    /// already-present slot does not.
+    /// already-present slot does not. Mutating the returned reference in place
+    /// is also untracked: use [`Blackboard::modify`] or [`Blackboard::set`]
+    /// when observers must see the change.
     pub fn get_or_insert_with<T: Send + Sync + 'static>(
         &mut self,
         key: &Key<T>,

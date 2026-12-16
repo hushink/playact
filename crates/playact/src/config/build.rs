@@ -550,6 +550,7 @@ fn build_node<W: 'static>(
                 ctx.registry,
             )?;
             if let Some(spec) = on_start {
+                ctx.charge_node(&format!("{path}.on_start"))?;
                 let hook = match spec.as_ref() {
                     PreconditionActionSpec::Script(script) => ctx
                         .registry
@@ -744,6 +745,7 @@ fn build_node<W: 'static>(
             params,
             child,
         } => {
+            ctx.charge_node(&format!("{path}.action"))?;
             let action_node = ctx
                 .registry
                 .build_action(action, params, Vec::new())
@@ -758,6 +760,7 @@ fn build_node<W: 'static>(
             params,
             child,
         } => {
+            ctx.charge_node(&format!("{path}.action"))?;
             let action_node = ctx
                 .registry
                 .build_action(action, params, Vec::new())

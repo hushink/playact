@@ -110,11 +110,11 @@ impl ScopedMapping {
 ///
 /// # Tracer and snapshots
 ///
-/// The scoped child runs without a tracer, so `Enter`/`Exit` events from inside
-/// the subtree are not emitted; the `ScopedSubtree` node itself still appears in
-/// the parent trace. The scoped board is runtime-only: snapshots restore the
-/// child node state, but declared inputs are copied again on the next tick after
-/// a restore.
+/// The scoped child shares the parent's tracer and emits `Enter`/`Exit`/`Abort`
+/// events under the parent's node path; the `ScopedSubtree` node itself also
+/// appears in the parent trace. The scoped board is runtime-only: snapshots
+/// restore the child node state, but declared inputs are copied again on the
+/// next tick after a restore.
 pub struct ScopedSubtree<W> {
     name: String,
     inputs: Vec<ScopedMapping>,

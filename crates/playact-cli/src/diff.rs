@@ -406,21 +406,7 @@ fn value_label(value: &Value) -> String {
     } else {
         truncate(&value.to_string(), 160)
     };
-    sanitize_controls(&label)
-}
-
-/// Replaces control characters in node names and kind labels before they are
-/// printed to a terminal.
-fn sanitize_controls(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch.is_control() && ch != '\n' && ch != '\t' {
-                '\u{FFFD}'
-            } else {
-                ch
-            }
-        })
-        .collect()
+    crate::sanitize_output(&label)
 }
 
 fn truncate(text: &str, limit: usize) -> String {
