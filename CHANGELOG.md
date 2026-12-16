@@ -8,6 +8,52 @@ release branches.
 
 ## [Unreleased]
 
+### Added
+
+- **`Status::Skipped` and BehaviorTree.CPP 4.x preconditions**
+  - `Status` gains `Skipped` and is now `#[non_exhaustive]`; `is_skipped()` and
+    `is_completed()` added, `is_terminal()` now covers every non-`Running`
+    status, and `Status::Idle` is intentionally absent.
+  - Skip-neutral semantics across composites (`Sequence`, `ReactiveSequence`,
+    `Selector`, `ReactiveSelector`, random/weighted selectors and sequences,
+    `Parallel`, `MemParallel`, `After`, `Race`), decorators (`Inverter`,
+    `AlwaysSucceed`/`AlwaysFail`, repeat/retry/until/while/backoff, `RunOnce`,
+    `Limiter`, `Throttle`, `CooldownTrigger`, `EntryAction`, `StatusMap`), and
+    async nodes (`AsyncAction`, `AsyncSequence`, `AsyncFallback`,
+    `AsyncParallel`, `AsyncRace`, `AsyncTimeout`).
+  - `Preconditions`, `PreconditionedNode`, builder methods `precondition`,
+    `failure_if`, `success_if`, `skip_if`, `while_true`, `only_if`, `on_start`;
+    order is `failure_if → success_if → skip_if → while_true → only_if → on_start`,
+    with `while_true` aborting running children via `AbortReason::Precondition`.
+  - Config `preconditioned` node (inline expressions or registered predicates /
+    `on_start` actions), `status_map.skipped` and `StatusSpec::Skipped`,
+    `Builder::status_map_with_skipped`.
+  - `bt!` keywords `precondition`, `failure_if`, `success_if`, `skip_if`,
+    `while_true`, `only_if`, `on_start`.
+  - `StatsTracer` records skipped counts (`NodeStats::skipped`) and exports
+    `playact_node_skipped_total`; inspector shows skipped nodes and counts.
+  - Configured `on_start` hook nodes emit trace events under
+    `trace::PRECONDITION_HOOK_PATH_INDEX`.
+  - `Guard`, `While`, and `Condition` keep their existing `Failure` semantics.
+
+### Changed
+
+- Snapshot state encodings for `Sequence`, `Selector`, `After`,
+  `RandomSequence`, `WeightedRandomSequence`, and async composites/race changed
+  to track skipped children; `SNAPSHOT_VERSION` and `NODE_ID_SNAPSHOT_VERSION`
+  were bumped to `2` and 0.5 snapshots are rejected with `UnsupportedVersion`.
+  `PreconditionedNode` snapshots include wrapper activation state and require the
+  same wrapper structure to restore.
+
+### Fixed
+
+- Reset `Repeat`, `Retry`, and `RetryBackoff` progress counters when a skipped
+  child ends a partially completed activation.
+- Re-evaluate `while_true` while a precondition `on_start` hook is retrying and
+  abort the hook with `Skipped` when the condition turns false.
+- Trace configured `on_start` node hooks through the hook trace path instead of
+  ticking them invisibly.
+
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 
 ### Added

@@ -26,7 +26,7 @@ pub mod registry;
 mod yaml;
 
 pub use error::{ConfigBuildError, ConfigBuildErrorKind, ConfigError, RegistryError};
-pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver};
+pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver, WatchedFile};
 pub use migrate::{ConfigFormat, ConfigMigrator};
 #[cfg(feature = "schema")]
 pub use registry::NodeCategory;
@@ -156,6 +156,106 @@ pub struct ServiceTimingSpec {
     /// Delay after the first tick before the first run, in milliseconds.
     #[serde(default)]
     pub initial_delay_ms: u64,
+}
+
+/// A precondition predicate in configuration.
+///
+/// A string is parsed as an inline expression; an object references a
+/// registered predicate by `condition` with optional typed `params`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(untagged))]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum PreconditionExprSpec {
+    /// Inline boolean expression.
+    Expr(String),
+    /// Registered predicate reference.
+    Registered {
+        /// Registered predicate name.
+        condition: String,
+        /// Predicate parameters.
+        #[cfg_attr(feature = "schema", schemars(default))]
+        params: Value,
+    },
+}
+
+impl<'de> Deserialize<'de> for PreconditionExprSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Expr(String),
+            Registered(RegisteredExpr),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RegisteredExpr {
+            condition: String,
+            #[serde(default)]
+            params: Value,
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::Expr(expr) => Ok(Self::Expr(expr)),
+            Helper::Registered(registered) => Ok(Self::Registered {
+                condition: registered.condition,
+                params: registered.params,
+            }),
+        }
+    }
+}
+
+/// An `on_start` precondition action in configuration.
+///
+/// A string is parsed as an inline expression script; an object references a
+/// registered action by `action` with optional typed `params`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(untagged))]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum PreconditionActionSpec {
+    /// Inline expression script.
+    Script(String),
+    /// Registered action reference.
+    Registered {
+        /// Registered action name.
+        action: String,
+        /// Action parameters.
+        #[cfg_attr(feature = "schema", schemars(default))]
+        params: Value,
+    },
+}
+
+impl<'de> Deserialize<'de> for PreconditionActionSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Script(String),
+            Registered(RegisteredAction),
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RegisteredAction {
+            action: String,
+            #[serde(default)]
+            params: Value,
+        }
+        match Helper::deserialize(deserializer)? {
+            Helper::Script(script) => Ok(Self::Script(script)),
+            Helper::Registered(registered) => Ok(Self::Registered {
+                action: registered.action,
+                params: registered.params,
+            }),
+        }
+    }
 }
 
 /// Node description within a configuration.
@@ -529,6 +629,33 @@ pub enum SpecNode {
         /// Child node.
         child: Box<SpecNode>,
     },
+    /// Wraps the child with BehaviorTree.CPP-style preconditions.
+    Preconditioned {
+        /// Display name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Short-circuit with `Failure` when this predicate holds.
+        #[serde(default)]
+        failure_if: Option<Box<PreconditionExprSpec>>,
+        /// Short-circuit with `Success` when this predicate holds.
+        #[serde(default)]
+        success_if: Option<Box<PreconditionExprSpec>>,
+        /// Skip when this predicate holds.
+        #[serde(default)]
+        skip_if: Option<Box<PreconditionExprSpec>>,
+        /// Skip when false; also aborts a running child when it turns false.
+        #[serde(default)]
+        while_true: Option<Box<PreconditionExprSpec>>,
+        /// Skip when this predicate is false.
+        #[serde(default)]
+        only_if: Option<Box<PreconditionExprSpec>>,
+        /// Action or expression script executed before the first child tick of
+        /// each activation.
+        #[serde(default)]
+        on_start: Option<Box<PreconditionActionSpec>>,
+        /// Child node.
+        child: Box<SpecNode>,
+    },
     /// Cooldown after a trigger status (success by default).
     Cooldown {
         /// Display name.
@@ -825,6 +952,9 @@ pub enum SpecNode {
         /// Replacement status for a running child.
         #[serde(default)]
         running: Option<StatusSpec>,
+        /// Replacement status for a skipped child.
+        #[serde(default)]
+        skipped: Option<StatusSpec>,
         /// Child node.
         child: Box<SpecNode>,
     },
@@ -1090,7 +1220,7 @@ fn default_weight() -> f32 {
     1.0
 }
 
-/// The three node statuses as named in configuration.
+/// The node statuses as named in configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1101,6 +1231,8 @@ pub enum StatusSpec {
     Failure,
     /// Running status.
     Running,
+    /// Skipped status.
+    Skipped,
 }
 
 impl From<StatusSpec> for crate::status::Status {
@@ -1109,6 +1241,7 @@ impl From<StatusSpec> for crate::status::Status {
             StatusSpec::Success => Self::Success,
             StatusSpec::Failure => Self::Failure,
             StatusSpec::Running => Self::Running,
+            StatusSpec::Skipped => Self::Skipped,
         }
     }
 }
@@ -1210,6 +1343,7 @@ impl SpecNode {
             | Self::UntilFailure { child, .. }
             | Self::While { child, .. }
             | Self::Guard { child, .. }
+            | Self::Preconditioned { child, .. }
             | Self::Cooldown { child, .. }
             | Self::Timeout { child, .. }
             | Self::Limiter { child, .. }
@@ -1267,13 +1401,21 @@ impl TreeSpec {
     /// Parses from a JSON string; errors carry a `serde_path_to_error` path.
     pub fn from_json_str(input: &str) -> Result<Self, ConfigError> {
         let mut deserializer = serde_json::Deserializer::from_str(input);
-        parse_with_path(&mut deserializer)
+        let spec = parse_with_path(&mut deserializer)?;
+        deserializer
+            .end()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(spec)
     }
 
     /// Parses from JSON bytes.
     pub fn from_json_slice(input: &[u8]) -> Result<Self, ConfigError> {
         let mut deserializer = serde_json::Deserializer::from_slice(input);
-        parse_with_path(&mut deserializer)
+        let spec = parse_with_path(&mut deserializer)?;
+        deserializer
+            .end()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(spec)
     }
 
     /// Parses from a TOML string.
@@ -1341,6 +1483,16 @@ impl TreeSpec {
                 limits,
                 &mut nodes,
             )?;
+        }
+        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
+            return Err(ConfigError::with_path(
+                "service_timings",
+                format!(
+                    "service_timings length {} does not match services length {}",
+                    self.service_timings.len(),
+                    self.services.len()
+                ),
+            ));
         }
         Ok(())
     }

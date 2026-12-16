@@ -22,12 +22,16 @@ use crate::decorator::{
 };
 use crate::leaf::{AlwaysRunning, Condition, Fail, Log, Noop, Succeed, Wait, WaitUntil};
 use crate::node::{BoxedNode, IdentifiedNode};
+use crate::precondition::{PreconditionedNode, Preconditions, Predicate};
 use crate::scope::ScopedSubtree;
 use crate::tree::{BehaviorTree, Named};
 
 use super::error::{ConfigBuildError, ConfigBuildErrorKind};
 use super::registry::NodeRegistry;
-use super::{BuildLimits, CURRENT_VERSION, IncludeResolver, SpecNode, TreeSpec};
+use super::{
+    BuildLimits, CURRENT_VERSION, IncludeResolver, PreconditionActionSpec, PreconditionExprSpec,
+    SpecNode, TreeSpec,
+};
 
 impl TreeSpec {
     /// Builds a behavior tree and its configured services using the registry;
@@ -106,17 +110,6 @@ impl TreeSpec {
             .at(path)
         })?;
 
-        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
-            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
-                message: format!(
-                    "service_timings length {} does not match services length {}",
-                    self.service_timings.len(),
-                    self.services.len()
-                ),
-            })
-            .at("service_timings"));
-        }
-
         let ctx = BuildCtx {
             registry,
             resolver,
@@ -135,23 +128,16 @@ impl TreeSpec {
 
         for (index, service) in self.services.iter().enumerate() {
             let node = build_node(service, &ctx, &format!("services[{index}]"))?;
-            match self
-                .service_timings
-                .get(index)
-                .and_then(|timing| timing.interval_ms)
-            {
-                Some(interval_ms) => {
-                    let delay_ms = self
-                        .service_timings
-                        .get(index)
-                        .map_or(0, |timing| timing.initial_delay_ms);
+            let timing = self.service_timings.get(index);
+            match timing {
+                Some(timing) if timing.interval_ms.is_some() || timing.initial_delay_ms > 0 => {
                     tree.add_service_scheduled(
                         node,
-                        Duration::from_millis(interval_ms),
-                        Duration::from_millis(delay_ms),
+                        Duration::from_millis(timing.interval_ms.unwrap_or(0)),
+                        Duration::from_millis(timing.initial_delay_ms),
                     );
                 }
-                None => tree.add_service(node),
+                _ => tree.add_service(node),
             }
         }
 
@@ -512,6 +498,78 @@ fn build_node<W: 'static>(
             let child = build_node(child, ctx, &child_path(path))?;
             Ok(Box::new(with_name(Guard::new(predicate, child), name)))
         }
+        SpecNode::Preconditioned {
+            name,
+            failure_if,
+            success_if,
+            skip_if,
+            while_true,
+            only_if,
+            on_start,
+            child,
+        } => {
+            let mut preconditions = Preconditions::new();
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::FailureIf,
+                failure_if.as_deref(),
+                "failure_if",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::SuccessIf,
+                success_if.as_deref(),
+                "success_if",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::SkipIf,
+                skip_if.as_deref(),
+                "skip_if",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::WhileTrue,
+                while_true.as_deref(),
+                "while_true",
+                path,
+                ctx.registry,
+            )?;
+            preconditions = apply_precondition_field(
+                preconditions,
+                PreconditionSlot::OnlyIf,
+                only_if.as_deref(),
+                "only_if",
+                path,
+                ctx.registry,
+            )?;
+            if let Some(spec) = on_start {
+                ctx.charge_node(&format!("{path}.on_start"))?;
+                let hook = match spec.as_ref() {
+                    PreconditionActionSpec::Script(script) => ctx
+                        .registry
+                        .build_expr_script(script, None)
+                        .map_err(|error| error.at(format!("{path}.on_start")))?,
+                    PreconditionActionSpec::Registered { action, params } => ctx
+                        .registry
+                        .build_action(action, params, Vec::new())
+                        .map_err(|error| error.at(format!("{path}.on_start")))?,
+                };
+                preconditions = preconditions.on_start_node(hook);
+            }
+            let child = build_node(child, ctx, &child_path(path))?;
+            let mut node = PreconditionedNode::new(preconditions, child);
+            if let Some(name) = name {
+                node = node.with_name(name.clone());
+            }
+            Ok(Box::new(node))
+        }
         SpecNode::Cooldown {
             name,
             duration_ms,
@@ -687,6 +745,7 @@ fn build_node<W: 'static>(
             params,
             child,
         } => {
+            ctx.charge_node(&format!("{path}.action"))?;
             let action_node = ctx
                 .registry
                 .build_action(action, params, Vec::new())
@@ -701,6 +760,7 @@ fn build_node<W: 'static>(
             params,
             child,
         } => {
+            ctx.charge_node(&format!("{path}.action"))?;
             let action_node = ctx
                 .registry
                 .build_action(action, params, Vec::new())
@@ -714,6 +774,7 @@ fn build_node<W: 'static>(
             success,
             failure,
             running,
+            skipped,
             child,
         } => {
             let child = build_node(child, ctx, &child_path(path))?;
@@ -726,6 +787,9 @@ fn build_node<W: 'static>(
             }
             if let Some(status) = running {
                 node = node.map_running((*status).into());
+            }
+            if let Some(status) = skipped {
+                node = node.map_skipped((*status).into());
             }
             Ok(Box::new(with_name(node, name)))
         }
@@ -1086,6 +1150,64 @@ fn build_children<W: 'static>(
 
 fn child_path(path: &str) -> String {
     format!("{path}.child")
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PreconditionSlot {
+    FailureIf,
+    SuccessIf,
+    SkipIf,
+    WhileTrue,
+    OnlyIf,
+}
+
+fn apply_precondition_field<W: 'static>(
+    preconditions: Preconditions<W>,
+    slot: PreconditionSlot,
+    spec: Option<&PreconditionExprSpec>,
+    field: &str,
+    path: &str,
+    registry: &NodeRegistry<W>,
+) -> Result<Preconditions<W>, ConfigBuildError> {
+    let Some(spec) = spec else {
+        return Ok(preconditions);
+    };
+    apply_precondition(preconditions, slot, spec, registry)
+        .map_err(|error| error.at(format!("{path}.{field}")))
+}
+
+fn apply_precondition<W: 'static>(
+    preconditions: Preconditions<W>,
+    slot: PreconditionSlot,
+    spec: &PreconditionExprSpec,
+    registry: &NodeRegistry<W>,
+) -> Result<Preconditions<W>, ConfigBuildError> {
+    let predicate = match spec {
+        PreconditionExprSpec::Expr(source) => {
+            let compiled = registry.compile_expr(source)?;
+            if compiled.result_type() != crate::expr::ExprType::Bool {
+                return Err(ConfigBuildError::new(
+                    ConfigBuildErrorKind::InvalidExpression {
+                        message: format!(
+                            "precondition expression must evaluate to a boolean, found {}",
+                            compiled.result_type()
+                        ),
+                    },
+                ));
+            }
+            Predicate::Compiled(compiled)
+        }
+        PreconditionExprSpec::Registered { condition, params } => {
+            Predicate::Closure(registry.build_predicate(condition, params)?)
+        }
+    };
+    Ok(match slot {
+        PreconditionSlot::FailureIf => preconditions.failure_if_predicate(predicate),
+        PreconditionSlot::SuccessIf => preconditions.success_if_predicate(predicate),
+        PreconditionSlot::SkipIf => preconditions.skip_if_predicate(predicate),
+        PreconditionSlot::WhileTrue => preconditions.while_true_predicate(predicate),
+        PreconditionSlot::OnlyIf => preconditions.only_if_predicate(predicate),
+    })
 }
 
 fn build_async_tasks<W: 'static>(

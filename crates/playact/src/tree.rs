@@ -105,6 +105,8 @@ pub struct BehaviorTree<W> {
     service_status: Vec<Option<Status>>,
     service_timings: Vec<ServiceTiming>,
     last_status: Option<Status>,
+    restored_root_running: bool,
+    restored_service_running: Vec<bool>,
     wake_hint: WakeHint,
     step_budget: usize,
 }
@@ -129,6 +131,8 @@ impl<W> BehaviorTree<W> {
             service_status: Vec::new(),
             service_timings: Vec::new(),
             last_status: None,
+            restored_root_running: false,
+            restored_service_running: Vec::new(),
             wake_hint: WakeHint::poll(),
             step_budget: DEFAULT_STEP_BUDGET,
         }
@@ -182,8 +186,9 @@ impl<W> BehaviorTree<W> {
     /// Services run before the root node on every tick and share the world /
     /// time / blackboard with the main tree; their return values are ignored,
     /// which suits perception, caching, or maintaining external state. Service
-    /// subtrees emit no tracer events and do not affect
-    /// [`BehaviorTree::last_status`].
+    /// subtrees emit tracer events with paths prefixed by
+    /// [`crate::trace::SERVICE_PATH_PREFIX`] and the service index, and do not
+    /// affect [`BehaviorTree::last_status`].
     ///
     /// A service's `abort` / `reset` propagates with the whole tree. Services
     /// manage their own terminal state; the engine only records each status to
@@ -199,6 +204,7 @@ impl<W> BehaviorTree<W> {
         self.services.push(service);
         self.service_status.push(None);
         self.service_timings.push(ServiceTiming::every_tick());
+        self.restored_service_running.push(false);
     }
 
     /// Appends a service that runs at most once per `period`.
@@ -225,6 +231,7 @@ impl<W> BehaviorTree<W> {
         self.service_status.push(None);
         self.service_timings
             .push(ServiceTiming::scheduled(period, initial_delay));
+        self.restored_service_running.push(false);
     }
 
     /// Builder-style [`BehaviorTree::add_service_with_interval`].
@@ -284,6 +291,9 @@ impl<W> BehaviorTree<W> {
             {
                 return Some((id.clone(), path));
             }
+            if node.kind() == Kind::SubtreeSlot {
+                return None;
+            }
             for (index, child) in node.children().iter().enumerate() {
                 if let Some(found) = visit(child.as_ref(), seen, path.with_child(index)) {
                     return Some(found);
@@ -323,6 +333,7 @@ impl<W> BehaviorTree<W> {
                 services,
                 service_status,
                 service_timings,
+                restored_service_running,
                 step_budget,
                 ..
             } = self;
@@ -355,6 +366,9 @@ impl<W> BehaviorTree<W> {
                 let mut service_ctx = ctx.service_context_for(index);
                 let service_status_value = service_ctx.tick_root(service);
                 service_status[index] = Some(service_status_value);
+                if let Some(running) = restored_service_running.get_mut(index) {
+                    *running = false;
+                }
                 service_timings[index].mark_run(now);
             }
 
@@ -373,6 +387,7 @@ impl<W> BehaviorTree<W> {
         };
 
         self.last_status = Some(status);
+        self.restored_root_running = false;
         self.wake_hint = hint;
         status
     }
@@ -459,19 +474,23 @@ impl<W> BehaviorTree<W> {
         }
         self.service_status.fill(None);
         self.last_status = None;
+        self.restored_root_running = false;
+        self.restored_service_running.fill(false);
         self.wake_hint = WakeHint::poll();
     }
 
     /// Abandons the whole tree: the root runs `abort` only if its last tick
-    /// returned `Running`, and is then `reset`; services that last returned
-    /// `Running` are also aborted, and all services are `reset`. A terminal
-    /// tree has no Running subtree that needs cleanup.
+    /// returned `Running` (or state was restored), and is then `reset`; services
+    /// that last returned `Running` (or were restored) are also aborted, and all
+    /// services are `reset`. A terminal tree has no Running subtree that needs
+    /// cleanup.
     pub fn abort(&mut self, world: &mut W, time: Time) {
         self.abort_with_board_source(world, time, TickBoard::Own);
     }
 
     fn abort_with_board_source(&mut self, world: &mut W, time: Time, source: TickBoard<'_>) {
-        let root_running = self.last_status == Some(Status::Running);
+        let restored_root = self.restored_root_running;
+        let root_running = self.last_status == Some(Status::Running) || restored_root;
 
         {
             let Self {
@@ -480,6 +499,7 @@ impl<W> BehaviorTree<W> {
                 tracer,
                 services,
                 service_status,
+                restored_service_running,
                 step_budget,
                 ..
             } = self;
@@ -513,10 +533,16 @@ impl<W> BehaviorTree<W> {
             }
 
             for (index, service) in services.iter_mut().enumerate() {
-                let running = service_status[index] == Some(Status::Running);
+                let running = service_status[index] == Some(Status::Running)
+                    || restored_service_running
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false);
                 let mut service_ctx = ctx.service_context_for(index);
                 if running {
                     service.abort(&mut service_ctx);
+                } else {
+                    service.abort_terminal(&mut service_ctx);
                 }
                 service.reset();
             }
@@ -527,6 +553,8 @@ impl<W> BehaviorTree<W> {
             timing.reset();
         }
         self.last_status = None;
+        self.restored_root_running = false;
+        self.restored_service_running.fill(false);
         self.wake_hint = WakeHint::poll();
     }
 
@@ -607,7 +635,18 @@ impl<W> BehaviorTree<W> {
     /// callers must persist or rebuild those separately.
     #[must_use]
     pub fn snapshot(&self) -> crate::snapshot::TreeSnapshot {
-        crate::snapshot::capture(&self.root, &self.services)
+        let root_running = self.last_status == Some(Status::Running) || self.restored_root_running;
+        let service_running: Vec<bool> = (0..self.services.len())
+            .map(|index| {
+                self.service_status.get(index) == Some(&Some(Status::Running))
+                    || self
+                        .restored_service_running
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .collect();
+        crate::snapshot::capture(&self.root, &self.services, root_running, &service_running)
     }
 
     /// Restores node state from a snapshot.
@@ -628,18 +667,41 @@ impl<W> BehaviorTree<W> {
             || snapshot.services.len() != self.services.len()
         {
             // `apply` reports the precise error without resetting the tree.
-            return crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
+            return crate::snapshot::apply(&mut self.root, &mut self.services, snapshot)
+                .map(|_| ());
         }
 
-        let backup = crate::snapshot::capture(&self.root, &self.services);
+        let backup_root_running =
+            self.last_status == Some(Status::Running) || self.restored_root_running;
+        let backup_services_running: Vec<bool> = (0..self.services.len())
+            .map(|index| {
+                self.service_status.get(index) == Some(&Some(Status::Running))
+                    || self
+                        .restored_service_running
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .collect();
+        let backup = crate::snapshot::capture(
+            &self.root,
+            &self.services,
+            backup_root_running,
+            &backup_services_running,
+        );
         let result = crate::snapshot::apply(&mut self.root, &mut self.services, snapshot);
-        if result.is_err() {
-            let _ = crate::snapshot::apply(&mut self.root, &mut self.services, &backup);
-            return result;
-        }
+        let restored = match result {
+            Ok(restored) => restored,
+            Err(error) => {
+                let _ = crate::snapshot::apply(&mut self.root, &mut self.services, &backup);
+                return Err(error);
+            }
+        };
 
         self.last_status = None;
         self.service_status.fill(None);
+        self.restored_root_running = restored.root;
+        self.restored_service_running = restored.services;
         self.wake_hint = WakeHint::poll();
         Ok(())
     }
@@ -672,7 +734,18 @@ impl<W> BehaviorTree<W> {
     pub fn snapshot_by_id(
         &self,
     ) -> Result<crate::snapshot::NodeIdSnapshot, crate::snapshot::NodeIdSnapshotError> {
-        crate::snapshot::capture_by_id(&self.root, &self.services)
+        let root_running = self.last_status == Some(Status::Running) || self.restored_root_running;
+        let service_running: Vec<bool> = (0..self.services.len())
+            .map(|index| {
+                self.service_status.get(index) == Some(&Some(Status::Running))
+                    || self
+                        .restored_service_running
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .collect();
+        crate::snapshot::capture_by_id(&self.root, &self.services, root_running, &service_running)
     }
 
     /// Restores state from an ID-keyed snapshot.
@@ -692,7 +765,18 @@ impl<W> BehaviorTree<W> {
         self.last_status = None;
         self.service_status.fill(None);
         self.wake_hint = WakeHint::poll();
-        result
+        match result {
+            Ok(outcome) => {
+                self.restored_root_running = outcome.running.root;
+                self.restored_service_running = outcome.running.services;
+                Ok(())
+            }
+            Err(error) => {
+                self.restored_root_running = false;
+                self.restored_service_running.fill(false);
+                Err(error)
+            }
+        }
     }
 
     /// Restores state from an ID-keyed snapshot for IDs that exist in this tree.
@@ -714,7 +798,51 @@ impl<W> BehaviorTree<W> {
         self.last_status = None;
         self.service_status.fill(None);
         self.wake_hint = WakeHint::poll();
-        result
+        match result {
+            Ok(outcome) => {
+                self.restored_root_running = outcome.running.root;
+                self.restored_service_running = outcome.running.services;
+                Ok(outcome.restored)
+            }
+            Err(error) => {
+                self.restored_root_running = false;
+                self.restored_service_running.fill(false);
+                Err(error)
+            }
+        }
+    }
+
+    fn apply_loaded_state(
+        &mut self,
+        root: Option<Vec<u8>>,
+        services: Vec<Option<Vec<u8>>>,
+        root_running: bool,
+        service_running: Vec<bool>,
+    ) -> bool {
+        if services.len() != self.services.len() || service_running.len() != self.services.len() {
+            return false;
+        }
+
+        self.root.reset();
+        for service in &mut self.services {
+            service.reset();
+        }
+        self.last_status = None;
+        self.service_status.fill(None);
+        self.restored_root_running = false;
+        self.restored_service_running.fill(false);
+
+        if let Some(root) = root
+            && !self.root.load_state(&root)
+        {
+            return false;
+        }
+        if !load_children(&mut self.services, &services) {
+            return false;
+        }
+        self.restored_root_running = root_running;
+        self.restored_service_running = service_running;
+        true
     }
 
     /// Replaces the node with stable identity `id` with `replacement`.
@@ -803,22 +931,38 @@ impl<W> Node<W> for BehaviorTree<W> {
             let mut service_ctx = ctx.service_context_for(index);
             let status = service_ctx.tick_root(&mut self.services[index]);
             self.service_status[index] = Some(status);
+            if let Some(running) = self.restored_service_running.get_mut(index) {
+                *running = false;
+            }
             self.service_timings[index].mark_run(now);
         }
 
         let status = ctx.tick_child(0, &mut self.root);
         self.last_status = Some(status);
+        self.restored_root_running = false;
         status
     }
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
-        ctx.abort_child(0, &mut self.root, AbortReason::Preempted);
+        let root_running = self.last_status == Some(Status::Running) || self.restored_root_running;
+        if root_running {
+            ctx.abort_child(0, &mut self.root, AbortReason::Preempted);
+        } else {
+            abort_terminal_children(&mut self.root, ctx);
+        }
 
         for index in 0..self.services.len() {
-            let running = self.service_status.get(index) == Some(&Some(Status::Running));
+            let running = self.service_status.get(index) == Some(&Some(Status::Running))
+                || self
+                    .restored_service_running
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false);
             let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
+            } else {
+                self.services[index].abort_terminal(&mut service_ctx);
             }
             self.services[index].reset();
         }
@@ -827,14 +971,23 @@ impl<W> Node<W> for BehaviorTree<W> {
             timing.reset();
         }
         self.last_status = None;
+        self.restored_root_running = false;
+        self.restored_service_running.fill(false);
     }
 
     fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
         for index in 0..self.services.len() {
-            let running = self.service_status.get(index) == Some(&Some(Status::Running));
+            let running = self.service_status.get(index) == Some(&Some(Status::Running))
+                || self
+                    .restored_service_running
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false);
             let mut service_ctx = ctx.service_context_for(index);
             if running {
                 self.services[index].abort(&mut service_ctx);
+            } else {
+                self.services[index].abort_terminal(&mut service_ctx);
             }
             self.services[index].reset();
         }
@@ -843,6 +996,15 @@ impl<W> Node<W> for BehaviorTree<W> {
             timing.reset();
         }
         self.last_status = None;
+        self.restored_root_running = false;
+        self.restored_service_running.fill(false);
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        normalize_time_tree(&mut self.root, now);
+        for service in &mut self.services {
+            normalize_time_tree(service, now);
+        }
     }
 
     fn reset(&mut self) {
@@ -855,6 +1017,8 @@ impl<W> Node<W> for BehaviorTree<W> {
         }
         self.service_status.fill(None);
         self.last_status = None;
+        self.restored_root_running = false;
+        self.restored_service_running.fill(false);
     }
 
     fn reseed(&mut self, seed: u64) {
@@ -878,35 +1042,38 @@ impl<W> Node<W> for BehaviorTree<W> {
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
+        let root_running = self.last_status == Some(Status::Running) || self.restored_root_running;
+        let service_running: Vec<bool> = (0..self.services.len())
+            .map(|index| {
+                self.service_status.get(index) == Some(&Some(Status::Running))
+                    || self
+                        .restored_service_running
+                        .get(index)
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .collect();
         Some(state::encode(&(
             self.root.save_state(),
             save_children(&self.services),
+            root_running,
+            service_running,
         )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
+        if let Some((root, services, root_running, service_running)) =
+            state::decode::<(Option<Vec<u8>>, Vec<Option<Vec<u8>>>, bool, Vec<bool>)>(bytes)
+        {
+            return self.apply_loaded_state(root, services, root_running, service_running);
+        }
         let Some((root, services)) =
             state::decode::<(Option<Vec<u8>>, Vec<Option<Vec<u8>>>)>(bytes)
         else {
             return false;
         };
-        if services.len() != self.services.len() {
-            return false;
-        }
-
-        self.root.reset();
-        for service in &mut self.services {
-            service.reset();
-        }
-        self.last_status = None;
-        self.service_status.fill(None);
-
-        if let Some(root) = root
-            && !self.root.load_state(&root)
-        {
-            return false;
-        }
-        load_children(&mut self.services, &services)
+        let service_running = alloc::vec![false; services.len()];
+        self.apply_loaded_state(root, services, false, service_running)
     }
 }
 
@@ -986,7 +1153,7 @@ impl NodePath {
 
 /// Walks a terminal subtree and lets every node release engine-managed work
 /// that is still running, such as services of a nested behavior tree.
-fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>) {
+pub(crate) fn abort_terminal_children<W>(node: &mut BoxedNode<W>, ctx: &mut Context<'_, W>) {
     node.abort_terminal(ctx);
     for child in node.children_mut() {
         abort_terminal_children(child, ctx);
@@ -1014,7 +1181,7 @@ fn replace_node<W>(
     Err(replacement)
 }
 
-fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
+pub(crate) fn normalize_time_tree<W>(node: &mut BoxedNode<W>, now: Time) {
     node.normalize_time(now);
     for child in node.children_mut() {
         normalize_time_tree(child, now);

@@ -174,7 +174,109 @@ let id = board.on_change_key(&HP, move |_change| {
 - **表达式脚本**新增 `if` / `else if` / `else` 与 `while`，并受 step budget 约束；
   原有纯赋值脚本继续有效。
 
-## 3. 快速迁移示例：共享战斗状态
+## 3. 0.6：`Status::Skipped` 与 precondition
+
+### 变更内容
+
+- **`Status` 新增 `Skipped`，并变为 `#[non_exhaustive]`。** 所有对 `Status` 的穷尽
+  `match` 都需要补上 `Status::Skipped` 和/或 `_`。
+- **`Status::is_terminal()` 现在表示“非 `Running`”**，即对 `Success`、`Failure`、
+  `Skipped` 都为 true。表示“完成结果”请使用新增的 `Status::is_completed()`（仅
+  `Success`/`Failure`）。同时新增 `Status::is_skipped()`。
+- **刻意不增加 `Status::Idle`。** 空闲/停止仍是树的生命周期状态，`tick` 不返回
+  `Idle`。
+- **`AbortReason` 新增 `Precondition`**：当包装子节点处于 `Running` 且
+  `while_true` 变为 false 时，abort 使用该原因。
+- **`StatusMap` 新增 `skipped` 映射**：`StatusMap::map_skipped`、builder
+  `status_map_with_skipped` 与配置字段 `skipped`。原四参数
+  `status_map(success, failure, running, ..)` 保持 `Skipped` 原样透传。
+- **部分节点快照状态格式变更**：`Sequence`、`Selector`、`After`、
+  `RandomSequence`、`WeightedRandomSequence` 以及异步组合/竞速节点。
+  `SNAPSHOT_VERSION` 与 `NODE_ID_SNAPSHOT_VERSION` 已提升为 `2`，0.5 写入的快照会
+  在恢复时以 `UnsupportedVersion` 被拒绝；请重新创建或保持版本匹配。
+  `PreconditionedNode` 也会在快照中保存自身激活状态，因此恢复时要求相同的
+  precondition 包装层结构（带包装与不带包装的快照不能互换）。
+- **`NodeStats` 新增公开字段 `skipped`**，会破坏结构体字面量构造与穷尽解构；请通过
+  方法访问 `NodeStats` 字段或补上新字段。
+- **`StatusSpec` 新增 `Skipped`** 用于配置状态映射；应用代码中的穷尽 `match` 需要
+  补上分支或通配符。
+- **`Skipped` 在组合节点中是中性结果，不是失败。** `Sequence` /
+  `ReactiveSequence` 跳过该子节点并继续，全部子节点都跳过时返回 `Skipped`；
+  `Selector` / `ReactiveSelector` 尝试下一个子节点，仅全部跳过时返回 `Skipped`。
+  并行节点不把跳过的子节点计为失败，`Threshold::All` 会把跳过的子节点计入完成；
+  随机/加权选择器选中分支被跳过时直接传播，随机/加权序列跳过并继续；`After`
+  中被跳过的子节点不会阻塞后续有序成功。装饰节点方面：`Inverter` 透传
+  `Skipped`，`AlwaysSucceed`/`AlwaysFail` 将其分别映射为 `Success`/`Failure`，
+  重复/重试/until/while/backoff 传播 `Skipped` 且不消耗次数，`RunOnce` 不缓存它，
+  `Limiter`/`Throttle` 不消耗配额，`CooldownTrigger::Any` 仅匹配 completed
+  状态。异步组合遵循同样约定。
+- **现有 `Guard`、`While`、`Condition` 语义不变。** 条件为假仍然失败（或结束
+  循环），不会偷偷变成 `Skipped`。需要 `Skipped` 时请使用新的 precondition API。
+
+### 改造前后：穷尽状态处理
+
+```rust
+// 改造前：对三个变体做穷尽 match。
+match status {
+    Status::Success => {}
+    Status::Failure => {}
+    Status::Running => {}
+}
+
+// 改造后：Status 为 non_exhaustive 且新增 Skipped。
+match status {
+    Status::Success => {}
+    Status::Failure => {}
+    Status::Running => {}
+    Status::Skipped => {}
+    _ => {}
+}
+```
+
+### 使用 precondition
+
+Builder API：
+
+```rust
+use playact::prelude::*;
+
+let pre = Preconditions::<World>::new()
+    .failure_if(|ctx| ctx.world_ref().stunned)
+    .only_if(|ctx| ctx.world_ref().has_target)
+    .while_true(|ctx| ctx.world_ref().target_alive)
+    .on_start(|_| Status::Success);
+
+let mut tree = BehaviorTreeBuilder::<World>::new("attack")
+    .precondition(pre, |b| b.action("swing", |_| Status::Success))
+    .build()?;
+```
+
+求值顺序为 `failure_if → success_if → skip_if → while_true → only_if →
+on_start`。`while_true` 在子节点 `Running` 或 `on_start` 钩子重试期间会重新求值；
+变为 false 时以 `AbortReason::Precondition` abort 子节点或钩子并返回 `Skipped`。
+`on_start` 返回 `Success` 继续，返回 `Running` 下一帧重试钩子，返回
+`Failure`/`Skipped` 结束本次激活。包装层对名称、kind、ID、子节点、描述与 trace
+透明；快照会保存包装层的激活状态，恢复时要求相同的包装层结构。
+
+配置 `preconditioned` 节点支持内联表达式字符串或已注册的谓词/action；构建错误带
+字段路径，表达式求值错误会先上报再按 `Failure` fail-closed，绝不会变成 `Skipped`。
+
+### 迁移检查清单
+
+1. 所有穷尽的 `Status` match 补上 `Status::Skipped` 或 `_`。
+2. 原本表示“Success 或 Failure”的 `is_terminal()` 检查改用 `is_completed()`；
+   仅在确实要把 `Skipped` 视为结束时保留 `is_terminal()`。
+3. 穷尽的 `AbortReason` match 补上 `AbortReason::Precondition`。
+4. 检查 `StatusMap` / 配置 `status_map`；需要拦截跳过结果时配置 `map_skipped` 或
+   `skipped` 字段。
+5. 重新生成 0.5 生成的快照与 checkpoint：`SNAPSHOT_VERSION` 与
+   `NODE_ID_SNAPSHOT_VERSION` 现为 `2`，恢复会拒绝版本 `1`。
+6. 快照恢复与热重载状态保留期间保持 `PreconditionedNode` 包装层结构一致；带包装
+   与不带包装的快照不能互换。
+7. 需要跳过/失败/成功门控时优先使用 precondition，不要复用语义未变的
+   `Guard`/`While`。
+
+## 4. 快速迁移示例：共享战斗状态
 
 ```rust
 use playact::prelude::*;

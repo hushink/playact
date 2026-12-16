@@ -34,9 +34,10 @@
 //!   [`IncludeResolver::reset_watched_paths`].
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -169,18 +170,34 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-fn read_config_text(path: &Path, limit: usize) -> Result<String, HotReloadError> {
-    if let Ok(metadata) = fs::metadata(path)
-        && metadata.len() > limit as u64
-    {
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn read_config_text(
+    path: &Path,
+    limit: usize,
+) -> Result<(String, Option<FileStamp>), HotReloadError> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > limit as u64 {
         return Err(HotReloadError::ConfigTooLarge {
             path: path.to_path_buf(),
             limit,
             actual: metadata.len(),
         });
     }
-
-    let text = fs::read_to_string(path)?;
+    let stamp = Some(FileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    });
+    let mut text = String::new();
+    file.take(limit as u64 + 1).read_to_string(&mut text)?;
     if text.len() > limit {
         return Err(HotReloadError::ConfigTooLarge {
             path: path.to_path_buf(),
@@ -188,16 +205,26 @@ fn read_config_text(path: &Path, limit: usize) -> Result<String, HotReloadError>
             actual: text.len() as u64,
         });
     }
-    Ok(text)
+    Ok((text, stamp))
 }
 
 fn collect_watched_includes(resolver: &dyn IncludeResolver) -> Vec<WatchedInclude> {
     resolver
-        .watched_paths()
+        .watched_files()
         .into_iter()
-        .map(|path| WatchedInclude {
-            stamp: file_stamp(&path),
-            path,
+        .map(|file| {
+            let stamp = if file.modified.is_none() && file.len == 0 {
+                None
+            } else {
+                Some(FileStamp {
+                    modified: file.modified,
+                    len: file.len,
+                })
+            };
+            WatchedInclude {
+                stamp,
+                path: file.path,
+            }
         })
         .collect()
 }
@@ -221,6 +248,8 @@ pub struct TreeWatcher<W: 'static> {
     tree: BehaviorTree<W>,
     resolver: Option<Box<dyn IncludeResolver>>,
     watched_includes: Vec<WatchedInclude>,
+    root_stamp: Option<FileStamp>,
+    root_fingerprint: u64,
     _watcher: RecommendedWatcher,
     events: Receiver<notify::Result<Event>>,
     debounce: Duration,
@@ -305,7 +334,8 @@ impl<W: 'static> TreeWatcher<W> {
         resolver: Option<Box<dyn IncludeResolver>>,
     ) -> Result<Self, HotReloadError> {
         let path = path.into();
-        let text = read_config_text(&path, DEFAULT_MAX_CONFIG_BYTES)?;
+        let (text, root_stamp) = read_config_text(&path, DEFAULT_MAX_CONFIG_BYTES)?;
+        let root_fingerprint = content_fingerprint(text.as_bytes());
         let spec = parser.as_ref()(&text)?;
         let tree = match resolver.as_deref() {
             Some(resolver) => {
@@ -342,6 +372,8 @@ impl<W: 'static> TreeWatcher<W> {
             tree,
             resolver,
             watched_includes,
+            root_stamp,
+            root_fingerprint,
             _watcher: watcher,
             events,
             debounce: Duration::from_millis(200),
@@ -584,12 +616,26 @@ impl<W: 'static> TreeWatcher<W> {
 
     fn reload_if_ready(&mut self, world: Option<(&mut W, Time)>) -> Result<bool, HotReloadError> {
         let mut relevant = false;
+        let mut watch_error = None;
+        let mut disconnected = false;
 
-        while let Ok(event) = self.events.try_recv() {
-            match event {
-                Ok(event) if self.is_relevant(&event) => relevant = true,
-                Ok(_) => {}
-                Err(error) => return Err(HotReloadError::Watch(error)),
+        loop {
+            match self.events.try_recv() {
+                Ok(Ok(event)) => {
+                    if self.is_relevant(&event) {
+                        relevant = true;
+                    }
+                }
+                Ok(Err(error)) => {
+                    if watch_error.is_none() {
+                        watch_error = Some(error);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
         }
 
@@ -599,8 +645,17 @@ impl<W: 'static> TreeWatcher<W> {
         if relevant && self.pending_since.is_none() {
             self.pending_since = Some(Instant::now());
         }
-        if self.pending_since.is_none() && self.includes_changed() {
+        if self.pending_since.is_none() && self.files_changed() {
             self.pending_since = Some(Instant::now());
+        }
+        if let Some(error) = watch_error {
+            return Err(HotReloadError::Watch(error));
+        }
+        if disconnected {
+            return Err(HotReloadError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "hot-reload event channel disconnected",
+            )));
         }
 
         let Some(since) = self.pending_since else {
@@ -615,10 +670,18 @@ impl<W: 'static> TreeWatcher<W> {
         Ok(true)
     }
 
-    fn read_spec_with_retry(&self) -> Result<TreeSpec, HotReloadError> {
+    fn read_spec_with_retry(&mut self) -> Result<TreeSpec, HotReloadError> {
         let deadline = Instant::now() + RELOAD_PARSE_RETRY_BUDGET;
         loop {
-            let text = read_config_text(&self.path, self.max_config_bytes)?;
+            let (text, stamp) = match read_config_text(&self.path, self.max_config_bytes) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.root_stamp = file_stamp(&self.path);
+                    return Err(error);
+                }
+            };
+            self.root_stamp = stamp;
+            self.root_fingerprint = content_fingerprint(text.as_bytes());
             match self.parser.as_ref()(&text) {
                 Ok(spec) => return Ok(spec),
                 Err(error) if Instant::now() >= deadline => return Err(error.into()),
@@ -642,6 +705,23 @@ impl<W: 'static> TreeWatcher<W> {
                 .as_deref()
                 .map(collect_watched_includes)
                 .unwrap_or_default();
+        } else {
+            for include in &mut self.watched_includes {
+                include.stamp = file_stamp(&include.path);
+            }
+            if let Some(resolver) = self.resolver.as_deref() {
+                for include in collect_watched_includes(resolver) {
+                    if let Some(existing) = self
+                        .watched_includes
+                        .iter_mut()
+                        .find(|existing| existing.path == include.path)
+                    {
+                        existing.stamp = include.stamp;
+                    } else {
+                        self.watched_includes.push(include);
+                    }
+                }
+            }
         }
         result
     }
@@ -693,6 +773,34 @@ impl<W: 'static> TreeWatcher<W> {
         self.watched_includes
             .iter()
             .any(|include| file_stamp(&include.path) != include.stamp)
+    }
+
+    fn files_changed(&self) -> bool {
+        if file_stamp(&self.path) != self.root_stamp {
+            return true;
+        }
+        self.root_content_changed() || self.includes_changed()
+    }
+
+    fn root_content_changed(&self) -> bool {
+        let Some(stamp) = self.root_stamp else {
+            return false;
+        };
+        let Some(modified) = stamp.modified else {
+            return false;
+        };
+        let now = SystemTime::now();
+        let recent = now
+            .duration_since(modified)
+            .is_ok_and(|age| age <= Duration::from_secs(2))
+            || modified.duration_since(now).is_ok();
+        if !recent {
+            return false;
+        }
+        match fs::read(&self.path) {
+            Ok(bytes) => content_fingerprint(&bytes) != self.root_fingerprint,
+            Err(_) => true,
+        }
     }
 
     fn is_relevant(&self, event: &Event) -> bool {
@@ -781,6 +889,78 @@ mod tests {
     fn watcher_is_send_when_the_world_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<TreeWatcher<()>>();
+    }
+
+    #[test]
+    fn files_changed_detects_root_stamp_without_events() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"old"}}"#,
+        )
+        .expect("write initial");
+        let watcher = TreeWatcher::<()>::json(&path, registry()).expect("watcher");
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"new"}}"#,
+        )
+        .expect("write new");
+        assert!(
+            watcher.files_changed(),
+            "root stamp changes must be detected even when notify events are lost"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poll_reports_disconnected_event_channel() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"old"}}"#,
+        )
+        .expect("write initial");
+        let mut watcher = TreeWatcher::<()>::json(&path, registry()).expect("watcher");
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        watcher.events = receiver;
+        let error = watcher
+            .poll()
+            .expect_err("a disconnected watcher channel must be reported");
+        assert!(
+            error.to_string().contains("disconnected"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn drain_error_preserves_pending_relevant_event() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{"version":1,"root":{"type":"action","name":"old"}}"#,
+        )
+        .expect("write initial");
+        let mut watcher = TreeWatcher::<()>::json(&path, registry()).expect("watcher");
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let event =
+            Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path.clone());
+        sender.send(Ok(event)).expect("send relevant event");
+        sender
+            .send(Err(notify::Error::generic("watch failure")))
+            .expect("send watch error");
+        watcher.events = receiver;
+        let error = watcher.poll().expect_err("a watch error must be reported");
+        assert!(
+            error.to_string().contains("watch failure"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            watcher.pending_since.is_some(),
+            "a relevant event drained before the error must still arm the debounce"
+        );
+        let _ = fs::remove_file(&path);
     }
 
     static TRANSIENT_PARSER_CALLS: AtomicU32 = AtomicU32::new(0);

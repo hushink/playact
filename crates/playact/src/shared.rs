@@ -12,6 +12,10 @@
 //! - board closures should be short and must not tick children or re-enter the
 //!   same shared board; reentrant access on the same thread panics with a
 //!   diagnostic instead of deadlocking;
+//! - blackboard change listeners and wake notifiers run synchronously while
+//!   the shared board's write lock is held; they must be non-blocking, must not
+//!   re-enter this board, and must not wait on another thread that may need
+//!   this board or rely on lock ordering with locks taken by this board;
 //! - raw `ctx.blackboard()` / `ctx.blackboard_ref()` are only valid on local
 //!   boards; using them in a shared tick panics;
 //! - all values in a shared blackboard must be `Send + Sync` (the `Blackboard`
@@ -69,6 +73,18 @@ use crate::tree::BehaviorTree;
 /// closures ([`SharedBlackboard::with_mut`]) and [`SharedBlackboard::lock`] are
 /// exclusive. Tree ticks acquire the lock only around each board access, never
 /// for the whole tick.
+///
+/// # Callbacks and locking
+///
+/// Change listeners registered with
+/// [`Blackboard::on_change`](crate::Blackboard::on_change) (and its variants)
+/// and the wake notifier installed with
+/// [`Blackboard::set_wake_notifier`](crate::Blackboard::set_wake_notifier) run
+/// synchronously while the exclusive write lock is held. They must be
+/// non-blocking, must not access this board, and must not wait on another
+/// thread that may need this board or acquire locks in a conflicting order;
+/// doing so can deadlock. On a local, lock-free `Blackboard` they run on the
+/// mutating thread with no shared lock held.
 ///
 /// # Example
 ///
@@ -140,6 +156,10 @@ impl SharedBlackboard {
     /// All mutations inside one closure are one atomic transaction with respect
     /// to other trees.
     ///
+    /// Change listeners and the wake notifier run synchronously while this
+    /// exclusive lock is held; callbacks must be non-blocking, must not
+    /// re-enter this board, and must not wait on a thread that may need it.
+    ///
     /// # Panics
     ///
     /// Panics when called reentrantly on the same thread while this board is
@@ -157,6 +177,11 @@ impl SharedBlackboard {
     /// Acquire the exclusive write guard.
     ///
     /// If the lock is poisoned, the inner data is recovered and used.
+    ///
+    /// Mutating the board through the guard runs change listeners and the wake
+    /// notifier synchronously while the guard's write lock is held; callbacks
+    /// must be non-blocking, must not re-enter this board, and must not wait on
+    /// a thread that may need it.
     ///
     /// # Panics
     ///

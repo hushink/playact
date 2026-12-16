@@ -65,8 +65,9 @@ Syntax:
   `on_condition_change(condition)`, `on_event(key)`,
   `on_broadcast_event(key)`, `on_any_broadcast_event(keys)`, `delay(duration)`,
   `retry_backoff(attempts, initial, max)`, `run_once`, `scoped(...)`,
-  `contract(...)`, `identified(id)`. A decorator block must contain exactly one
-  child.
+  `contract(...)`, `identified(id)`, `precondition(expr)`, `failure_if(cond)`,
+  `success_if(cond)`, `skip_if(cond)`, `while_true(cond)`, `only_if(cond)`,
+  `on_start(closure)`. A decorator block must contain exactly one child.
 - Leaves: `action(name, closure)`, `condition(name, closure)`,
   `try_action(name, closure)`, `async_action(name, closure)`,
   `async_sequence(steps)`, `async_fallback(steps)`, `async_parallel(steps)`,

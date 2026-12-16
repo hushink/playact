@@ -22,18 +22,35 @@ use crate::time::Time;
 use crate::tree::BehaviorTree;
 
 /// Current blackboard snapshot format version.
-pub const BLACKBOARD_SNAPSHOT_VERSION: u32 = 1;
+pub const BLACKBOARD_SNAPSHOT_VERSION: u32 = 2;
+
+const LEGACY_BLACKBOARD_SNAPSHOT_VERSION: u32 = 1;
+
+/// Largest restored revision/version value accepted. Leaving headroom ensures
+/// ordinary mutations can always increment the revision without overflow.
+const MAX_RESTORED_VERSION: u64 = u64::MAX / 2;
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
 
 #[derive(Serialize, Deserialize)]
 struct Payload {
     version: u32,
     values: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    versions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    revision: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    clear_revision: u64,
 }
 
 trait KeyCodec: Send + Sync {
-    fn encode(&self, board: &Blackboard) -> Result<Option<Value>, BlackboardCodecError>;
+    fn encode(&self, board: &Blackboard) -> Result<Option<(Value, u64)>, BlackboardCodecError>;
     fn validate(&self, value: &Value) -> Result<(), BlackboardCodecError>;
     fn decode(&self, board: &mut Blackboard, value: &Value) -> Result<(), BlackboardCodecError>;
+    fn set_version(&self, board: &mut Blackboard, version: u64);
 }
 
 struct TypedKeyCodec<T: Send + Sync + 'static> {
@@ -44,13 +61,14 @@ impl<T> KeyCodec for TypedKeyCodec<T>
 where
     T: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
-    fn encode(&self, board: &Blackboard) -> Result<Option<Value>, BlackboardCodecError> {
+    fn encode(&self, board: &Blackboard) -> Result<Option<(Value, u64)>, BlackboardCodecError> {
         let Some(value) = board.get(&self.key) else {
             return Ok(None);
         };
+        let version = board.key_version(&self.key);
 
         serde_json::to_value(value)
-            .map(Some)
+            .map(|value| Some((value, version)))
             .map_err(|source| BlackboardCodecError::Encode {
                 key: String::from(self.key.name()),
                 source,
@@ -73,8 +91,17 @@ where
                 source,
             }
         })?;
+        if let Some(current) = board.get(&self.key)
+            && serde_json::to_value(current).is_ok_and(|current| current == *value)
+        {
+            return Ok(());
+        }
         board.set(&self.key, decoded);
         Ok(())
+    }
+
+    fn set_version(&self, board: &mut Blackboard, version: u64) {
+        board.restore_key_version(&self.key, version);
     }
 }
 
@@ -134,15 +161,21 @@ impl BlackboardCodec {
     /// blackboard leaves those key slots untouched.
     pub fn encode(&self, board: &Blackboard) -> Result<Vec<u8>, BlackboardCodecError> {
         let mut values = BTreeMap::new();
+        let mut versions = BTreeMap::new();
         for (name, codec) in &self.keys {
-            if let Some(value) = codec.encode(board)? {
-                values.insert(String::from(*name), value);
+            if let Some((value, version)) = codec.encode(board)? {
+                let name = String::from(*name);
+                values.insert(name.clone(), value);
+                versions.insert(name, version);
             }
         }
 
         let payload = Payload {
             version: BLACKBOARD_SNAPSHOT_VERSION,
             values,
+            versions,
+            revision: board.revision(),
+            clear_revision: board.clear_revision(),
         };
         serde_json::to_vec(&payload).map_err(BlackboardCodecError::Serialize)
     }
@@ -156,7 +189,9 @@ impl BlackboardCodec {
         let payload: Payload =
             serde_json::from_slice(bytes).map_err(BlackboardCodecError::Deserialize)?;
 
-        if payload.version != BLACKBOARD_SNAPSHOT_VERSION {
+        if payload.version != LEGACY_BLACKBOARD_SNAPSHOT_VERSION
+            && payload.version != BLACKBOARD_SNAPSHOT_VERSION
+        {
             return Err(BlackboardCodecError::UnsupportedVersion {
                 found: payload.version,
                 supported: BLACKBOARD_SNAPSHOT_VERSION,
@@ -169,12 +204,47 @@ impl BlackboardCodec {
             };
             codec.validate(value)?;
         }
+        for name in payload.versions.keys() {
+            if !self.keys.contains_key(name.as_str()) {
+                return Err(BlackboardCodecError::UnknownKey(name.clone()));
+            }
+        }
+        if payload.revision > MAX_RESTORED_VERSION {
+            return Err(BlackboardCodecError::VersionOutOfRange {
+                field: "revision",
+                value: payload.revision,
+            });
+        }
+        if payload.clear_revision > MAX_RESTORED_VERSION {
+            return Err(BlackboardCodecError::VersionOutOfRange {
+                field: "clear_revision",
+                value: payload.clear_revision,
+            });
+        }
+        for version in payload.versions.values() {
+            if *version > MAX_RESTORED_VERSION {
+                return Err(BlackboardCodecError::VersionOutOfRange {
+                    field: "version",
+                    value: *version,
+                });
+            }
+        }
 
         for (name, value) in &payload.values {
             let Some(codec) = self.keys.get(name.as_str()) else {
                 return Err(BlackboardCodecError::UnknownKey(name.clone()));
             };
             codec.decode(board, value)?;
+        }
+        for (name, version) in &payload.versions {
+            if payload.values.contains_key(name)
+                && let Some(codec) = self.keys.get(name.as_str())
+            {
+                codec.set_version(board, *version);
+            }
+        }
+        if payload.version >= BLACKBOARD_SNAPSHOT_VERSION {
+            board.restore_versioning(payload.revision, payload.clear_revision);
         }
 
         Ok(())
@@ -309,6 +379,13 @@ pub enum BlackboardCodecError {
         /// Version supported by this build.
         supported: u32,
     },
+    /// A restored revision or key version is too large to increment safely.
+    VersionOutOfRange {
+        /// Metadata field name (`revision`, `clear_revision`, or `version`).
+        field: &'static str,
+        /// Rejected value.
+        value: u64,
+    },
     /// Top-level JSON serialization failed.
     Serialize(serde_json::Error),
     /// Top-level JSON deserialization failed.
@@ -338,6 +415,12 @@ impl fmt::Display for BlackboardCodecError {
                 f,
                 "unsupported blackboard snapshot version {found}; supported is {supported}"
             ),
+            Self::VersionOutOfRange { field, value } => {
+                write!(
+                    f,
+                    "blackboard snapshot `{field}` value {value} is too large"
+                )
+            }
             Self::Serialize(error) => write!(f, "could not serialize blackboard snapshot: {error}"),
             Self::Deserialize(error) => {
                 write!(f, "could not deserialize blackboard snapshot: {error}")
@@ -358,6 +441,7 @@ impl Error for BlackboardCodecError {
             Self::Serialize(error) | Self::Deserialize(error) => Some(error),
             Self::Encode { source, .. } | Self::Decode { source, .. } => Some(source),
             Self::DuplicateKey(_) | Self::UnknownKey(_) | Self::UnsupportedVersion { .. } => None,
+            Self::VersionOutOfRange { .. } => None,
         }
     }
 }

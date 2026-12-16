@@ -1,7 +1,9 @@
 //! Configuration linting against a TreeSpec JSON Schema.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use playact::config::{MAX_INCLUDE_DEPTH, TreeSpec, ValidationLimits};
@@ -16,7 +18,61 @@ const MAX_NODE_DEPTH: usize = 128;
 /// Maximum configuration file size accepted by lint, matching the library's
 /// include limit. Reading and parsing a larger file is the first step of a
 /// resource-exhaustion attack against CI.
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of included files resolved for one root configuration.
+const MAX_INCLUDE_FILES: usize = 256;
+
+/// Error returned by the bounded file readers.
+#[derive(Debug)]
+pub(crate) enum ReadLimitError {
+    /// Opening or reading the file failed.
+    Io(std::io::Error),
+    /// The file is larger than [`MAX_FILE_BYTES`].
+    TooLarge(u64),
+    /// The file contained invalid UTF-8.
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+impl fmt::Display for ReadLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::TooLarge(bytes) => {
+                write!(f, "file is {bytes} bytes; limit is {MAX_FILE_BYTES} bytes")
+            }
+            Self::InvalidUtf8(error) => {
+                write!(f, "file is not valid UTF-8: {}", error.utf8_error())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReadLimitError {}
+
+impl From<std::io::Error> for ReadLimitError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+pub(crate) fn read_limited_bytes(path: &Path) -> Result<Vec<u8>, ReadLimitError> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() > MAX_FILE_BYTES {
+        return Err(ReadLimitError::TooLarge(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ReadLimitError::TooLarge(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_limited_string(path: &Path) -> Result<String, ReadLimitError> {
+    String::from_utf8(read_limited_bytes(path)?).map_err(ReadLimitError::InvalidUtf8)
+}
 
 /// One lint finding.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -64,6 +120,9 @@ pub struct LintReport {
     /// Canonical paths of included files, for watch mode.
     #[serde(skip)]
     pub included: Vec<PathBuf>,
+    /// Candidate paths of unresolved includes, for watch mode.
+    #[serde(skip)]
+    pub missing_includes: Vec<PathBuf>,
 }
 
 /// Lints each file against `schema`.
@@ -94,55 +153,35 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
                 valid: false,
                 issues: vec![LintIssue::new("format", "", message)],
                 included: Vec::new(),
+                missing_includes: Vec::new(),
             };
         }
     };
-    if let Ok(metadata) = fs::metadata(path)
-        && metadata.is_file()
-        && metadata.len() > MAX_FILE_BYTES
-    {
-        return LintReport {
-            file,
-            valid: false,
-            issues: vec![LintIssue::new(
-                "limits",
-                "",
-                format!(
-                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
-                    metadata.len()
-                ),
-            )],
-            included: Vec::new(),
-        };
-    }
-    let text = match fs::read_to_string(path) {
+    let text = match read_limited_string(path) {
         Ok(text) => text,
+        Err(ReadLimitError::TooLarge(bytes)) => {
+            return LintReport {
+                file,
+                valid: false,
+                issues: vec![LintIssue::new(
+                    "limits",
+                    "",
+                    format!("file is {bytes} bytes; limit is {MAX_FILE_BYTES} bytes"),
+                )],
+                included: Vec::new(),
+                missing_includes: Vec::new(),
+            };
+        }
         Err(error) => {
             return LintReport {
                 file,
                 valid: false,
                 issues: vec![LintIssue::new("io", "", error.to_string())],
                 included: Vec::new(),
+                missing_includes: Vec::new(),
             };
         }
     };
-    // Re-check after reading: the metadata check races with writers, and
-    // `read_to_string` has already allocated the full file by this point.
-    if text.len() as u64 > MAX_FILE_BYTES {
-        return LintReport {
-            file,
-            valid: false,
-            issues: vec![LintIssue::new(
-                "limits",
-                "",
-                format!(
-                    "file is {} bytes; limit is {MAX_FILE_BYTES} bytes",
-                    text.len()
-                ),
-            )],
-            included: Vec::new(),
-        };
-    }
     let document = match format.parse_document(&text) {
         Ok(document) => document,
         Err(error) => {
@@ -156,6 +195,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
                 valid: false,
                 issues,
                 included: Vec::new(),
+                missing_includes: Vec::new(),
             };
         }
     };
@@ -167,7 +207,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             "limits",
             "",
             format!(
-                "configuration has {node_count} nodes; lint limit is {} (stopped before schema checking)",
+                "configuration has {node_count} type-tagged objects; lint limit is {} (stopped before schema checking)",
                 limits.max_nodes
             ),
         ));
@@ -193,6 +233,7 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
     }
 
     let mut included = Vec::new();
+    let mut missing_includes = Vec::new();
     if !over_limit {
         lint_includes(
             schema,
@@ -200,8 +241,11 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
             path,
             format,
             include_base,
+            node_count,
+            &limits,
             &mut issues,
             &mut included,
+            &mut missing_includes,
         );
     }
 
@@ -210,14 +254,16 @@ pub(crate) fn lint_file(schema: &Value, path: &Path, include_base: Option<&Path>
         valid: issues.is_empty(),
         issues,
         included,
+        missing_includes,
     }
 }
 
-/// Counts configuration nodes (objects carrying a string `type` field).
+/// Counts configuration-like objects carrying a string `type` field anywhere
+/// in the raw document, including inside action `params`.
 ///
-/// Used as a cheap pre-check before per-node schema validation, which is the
-/// expensive part of linting: an oversized document must be rejected instead
-/// of compiling one schema per node first.
+/// This is a conservative document-size budget checked before schema
+/// validation, which is the expensive part of linting: an oversized document
+/// must be rejected instead of compiling one schema per node first.
 fn spec_node_count(document: &Value) -> usize {
     let mut count = 0usize;
     let mut stack = vec![document];
@@ -236,14 +282,18 @@ fn spec_node_count(document: &Value) -> usize {
     count
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lint_includes(
     schema: &Value,
     document: &Value,
     root: &Path,
     format: Format,
     include_base: Option<&Path>,
+    root_nodes: usize,
+    limits: &ValidationLimits,
     issues: &mut Vec<LintIssue>,
     included: &mut Vec<PathBuf>,
+    missing: &mut Vec<PathBuf>,
 ) {
     let base = match resolve_base(root, include_base) {
         Ok(base) => base,
@@ -258,6 +308,9 @@ fn lint_includes(
         visited: HashSet::new(),
         stack: Vec::new(),
         included: Vec::new(),
+        missing: Vec::new(),
+        total_nodes: root_nodes,
+        max_nodes: limits.max_nodes,
     };
     if let Ok(root) = root.canonicalize() {
         state.visited.insert(root.clone());
@@ -265,6 +318,7 @@ fn lint_includes(
     }
     state.walk(document, root_path_label(root), format, issues, 0);
     *included = state.included;
+    *missing = state.missing;
 }
 
 struct IncludeState<'a> {
@@ -273,6 +327,9 @@ struct IncludeState<'a> {
     visited: HashSet<PathBuf>,
     stack: Vec<PathBuf>,
     included: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+    total_nodes: usize,
+    max_nodes: usize,
 }
 
 impl IncludeState<'_> {
@@ -299,6 +356,10 @@ impl IncludeState<'_> {
             let (path, format) = match resolve_include(&self.base, &include, current_format) {
                 Ok(resolved) => resolved,
                 Err(message) => {
+                    let candidate = self.base.join(&include);
+                    if !self.missing.contains(&candidate) {
+                        self.missing.push(candidate);
+                    }
                     issues.push(LintIssue::new("include", location, message).in_file(current_file));
                     continue;
                 }
@@ -317,12 +378,34 @@ impl IncludeState<'_> {
             if self.visited.contains(&path) {
                 continue;
             }
+            if self.included.len() >= MAX_INCLUDE_FILES {
+                issues.push(
+                    LintIssue::new(
+                        "include",
+                        location,
+                        format!("include count exceeds limit of {MAX_INCLUDE_FILES} files"),
+                    )
+                    .in_file(current_file),
+                );
+                continue;
+            }
             self.visited.insert(path.clone());
             self.included.push(path.clone());
             let file = display_path(&path);
 
-            let text = match fs::read_to_string(&path) {
+            let text = match read_limited_string(&path) {
                 Ok(text) => text,
+                Err(ReadLimitError::TooLarge(bytes)) => {
+                    issues.push(
+                        LintIssue::new(
+                            "limits",
+                            "",
+                            format!("file is {bytes} bytes; limit is {MAX_FILE_BYTES} bytes"),
+                        )
+                        .in_file(file),
+                    );
+                    continue;
+                }
                 Err(error) => {
                     issues.push(LintIssue::new("io", "", error.to_string()).in_file(file));
                     continue;
@@ -338,6 +421,23 @@ impl IncludeState<'_> {
                     continue;
                 }
             };
+            let included_nodes = spec_node_count(&included_document);
+            let total_nodes = self.total_nodes.saturating_add(included_nodes);
+            if total_nodes > self.max_nodes {
+                issues.push(
+                    LintIssue::new(
+                        "limits",
+                        "",
+                        format!(
+                            "include graph has {total_nodes} type-tagged objects; lint limit is {}",
+                            self.max_nodes
+                        ),
+                    )
+                    .in_file(file),
+                );
+                continue;
+            }
+            self.total_nodes = total_nodes;
             for issue in schema_issues(self.schema, &included_document) {
                 issues.push(issue.in_file(file.clone()));
             }
@@ -450,6 +550,15 @@ fn collect_node_includes(node: &Value, path: &str, includes: &mut Vec<(String, S
     if let Some(otherwise) = object.get("else") {
         collect_node_includes(otherwise, &format!("{path}/else"), includes);
     }
+    if let Some(default) = object.get("default") {
+        collect_node_includes(default, &format!("{path}/default"), includes);
+    }
+    if let Some(main) = object.get("main") {
+        collect_node_includes(main, &format!("{path}/main"), includes);
+    }
+    if let Some(background) = object.get("background") {
+        collect_node_includes(background, &format!("{path}/background"), includes);
+    }
     if let Some(children) = object.get("children").and_then(Value::as_array) {
         for (index, child) in children.iter().enumerate() {
             collect_node_includes(child, &format!("{path}/children/{index}"), includes);
@@ -498,9 +607,10 @@ pub(crate) fn validate_value(schema: &Value, document: &Value) -> Vec<LintIssue>
 
 pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> {
     let mut issues = Vec::new();
+    let mut cache = NodeSchemaCache::new(schema);
 
     match document.get("root") {
-        Some(root) => lint_node(schema, root, "/root", &mut issues, 0),
+        Some(root) => lint_node(&mut cache, root, "/root", &mut issues, 0),
         None => issues.push(LintIssue::new("schema", "/root", "missing root node")),
     }
     if let Some(services) = document.get("services") {
@@ -508,7 +618,7 @@ pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> 
             Some(services) => {
                 for (index, service) in services.iter().enumerate() {
                     lint_node(
-                        schema,
+                        &mut cache,
                         service,
                         &format!("/services/{index}"),
                         &mut issues,
@@ -548,7 +658,49 @@ pub(crate) fn schema_issues(schema: &Value, document: &Value) -> Vec<LintIssue> 
     issues
 }
 
-fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssue>, depth: usize) {
+enum CompiledNodeSchema {
+    Ready(jsonschema::Validator),
+    Failed(String),
+    Missing,
+}
+
+struct NodeSchemaCache<'a> {
+    root: &'a Value,
+    validators: HashMap<String, CompiledNodeSchema>,
+}
+
+impl<'a> NodeSchemaCache<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self {
+            root,
+            validators: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, kind: &str) -> &CompiledNodeSchema {
+        if !self.validators.contains_key(kind) {
+            let compiled = match node_schema(self.root, kind) {
+                None => CompiledNodeSchema::Missing,
+                Some(schema) => match jsonschema::validator_for(&schema) {
+                    Ok(validator) => CompiledNodeSchema::Ready(validator),
+                    Err(error) => CompiledNodeSchema::Failed(format!(
+                        "cannot compile schema for `{kind}`: {error}"
+                    )),
+                },
+            };
+            self.validators.insert(kind.to_owned(), compiled);
+        }
+        &self.validators[kind]
+    }
+}
+
+fn lint_node(
+    cache: &mut NodeSchemaCache<'_>,
+    node: &Value,
+    path: &str,
+    issues: &mut Vec<LintIssue>,
+    depth: usize,
+) {
     if depth > MAX_NODE_DEPTH {
         issues.push(LintIssue::new(
             "schema",
@@ -569,17 +721,20 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
         ));
         return;
     };
-    let Some(node_schema) = node_schema(schema, kind) else {
-        issues.push(LintIssue::new(
-            "schema",
-            format!("{path}/type"),
-            format!("unknown node type `{kind}`"),
-        ));
-        return;
-    };
 
-    match jsonschema::validator_for(&node_schema) {
-        Ok(validator) => {
+    match cache.get(kind) {
+        CompiledNodeSchema::Missing => {
+            issues.push(LintIssue::new(
+                "schema",
+                format!("{path}/type"),
+                format!("unknown node type `{kind}`"),
+            ));
+            return;
+        }
+        CompiledNodeSchema::Failed(message) => {
+            issues.push(LintIssue::new("schema", path, message.clone()));
+        }
+        CompiledNodeSchema::Ready(validator) => {
             let node_errors: Vec<_> = validator.iter_errors(node).collect();
             let enum_paths: HashSet<String> = node_errors
                 .iter()
@@ -608,24 +763,34 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
                 ));
             }
         }
-        Err(error) => issues.push(LintIssue::new(
-            "schema",
-            path,
-            format!("cannot compile schema for `{kind}`: {error}"),
-        )),
     }
 
     if let Some(child) = object.get("child") {
-        lint_node(schema, child, &format!("{path}/child"), issues, depth + 1);
+        lint_node(cache, child, &format!("{path}/child"), issues, depth + 1);
     }
     if let Some(then) = object.get("then") {
-        lint_node(schema, then, &format!("{path}/then"), issues, depth + 1);
+        lint_node(cache, then, &format!("{path}/then"), issues, depth + 1);
     }
     if let Some(otherwise) = object.get("else") {
+        lint_node(cache, otherwise, &format!("{path}/else"), issues, depth + 1);
+    }
+    if let Some(default) = object.get("default") {
         lint_node(
-            schema,
-            otherwise,
-            &format!("{path}/else"),
+            cache,
+            default,
+            &format!("{path}/default"),
+            issues,
+            depth + 1,
+        );
+    }
+    if let Some(main) = object.get("main") {
+        lint_node(cache, main, &format!("{path}/main"), issues, depth + 1);
+    }
+    if let Some(background) = object.get("background") {
+        lint_node(
+            cache,
+            background,
+            &format!("{path}/background"),
             issues,
             depth + 1,
         );
@@ -633,7 +798,7 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
     if let Some(children) = object.get("children").and_then(Value::as_array) {
         for (index, child) in children.iter().enumerate() {
             lint_node(
-                schema,
+                cache,
                 child,
                 &format!("{path}/children/{index}"),
                 issues,
@@ -645,7 +810,7 @@ fn lint_node(schema: &Value, node: &Value, path: &str, issues: &mut Vec<LintIssu
         for (index, branch) in branches.iter().enumerate() {
             if let Some(child) = branch.get("child") {
                 lint_node(
-                    schema,
+                    cache,
                     child,
                     &format!("{path}/branches/{index}/child"),
                     issues,
@@ -772,5 +937,62 @@ mod tests {
             &json!({"root": {"type": "action", "name": "anything"}}),
         );
         assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn lint_records_missing_includes_for_watch() {
+        let directory = std::env::temp_dir().join(format!(
+            "playact-cli-lint-missing-watch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create directory");
+        let root = directory.join("root.json");
+        std::fs::write(
+            &root,
+            r#"{"version":1,"root":{"type":"include","path":"missing.json"}}"#,
+        )
+        .expect("write root");
+        let schema = playact::config::TreeSpec::json_schema();
+        let report = lint_file(&schema, &root, None);
+        assert!(!report.valid);
+        assert!(
+            report
+                .missing_includes
+                .iter()
+                .any(|path| path.ends_with("missing.json")),
+            "missing include candidate must be recorded for watch: {:?}",
+            report.missing_includes
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn node_schema_cache_reuses_compiled_validator_per_kind() {
+        let schema = registry_schema();
+        let mut cache = NodeSchemaCache::new(&schema);
+        let first = match cache.get("action") {
+            CompiledNodeSchema::Ready(validator) => validator as *const _,
+            CompiledNodeSchema::Failed(error) => panic!("unexpected compile failure: {error}"),
+            CompiledNodeSchema::Missing => panic!("action kind must exist"),
+        };
+        let second = match cache.get("action") {
+            CompiledNodeSchema::Ready(validator) => validator as *const _,
+            CompiledNodeSchema::Failed(error) => panic!("unexpected compile failure: {error}"),
+            CompiledNodeSchema::Missing => panic!("action kind must exist"),
+        };
+        assert!(
+            core::ptr::eq(first, second),
+            "repeated nodes of the same kind must reuse one compiled validator"
+        );
+        let sequence = match cache.get("sequence") {
+            CompiledNodeSchema::Ready(validator) => validator as *const _,
+            CompiledNodeSchema::Failed(error) => panic!("unexpected compile failure: {error}"),
+            CompiledNodeSchema::Missing => panic!("sequence kind must exist"),
+        };
+        assert!(
+            !core::ptr::eq(first, sequence),
+            "different node kinds must have their own validators"
+        );
     }
 }

@@ -1,13 +1,44 @@
 //! Include resolution and a sandboxed filesystem resolver.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use super::{ConfigError, ConfigFormat, ConfigMigrator, TreeParser, TreeSpec};
 
 /// Default per-file limit for [`FsIncludeResolver`]: 8 MiB.
 pub const DEFAULT_INCLUDE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A watched include file and the metadata stamp observed when it was read.
+///
+/// Returning the read-time stamp avoids missing a change that happens after a
+/// file was read but before the watcher records its paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedFile {
+    /// Canonical path of the include file.
+    pub path: PathBuf,
+    /// Last modification time observed when the file was read.
+    pub modified: Option<SystemTime>,
+    /// File length in bytes observed when the file was read.
+    pub len: u64,
+}
+
+fn stat_watched_file(path: PathBuf) -> WatchedFile {
+    match fs::metadata(&path) {
+        Ok(metadata) => WatchedFile {
+            path,
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        },
+        Err(_) => WatchedFile {
+            path,
+            modified: None,
+            len: 0,
+        },
+    }
+}
 
 /// Resolves an include path into a [`TreeSpec`].
 ///
@@ -37,6 +68,20 @@ pub trait IncludeResolver: Send + Sync {
     /// them here. The default reports no extra paths.
     fn watched_paths(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    /// Files to poll for changes together with the metadata observed when each
+    /// file was read.
+    ///
+    /// The default stats [`watched_paths`](IncludeResolver::watched_paths) at
+    /// call time; resolvers that read local files, such as
+    /// [`FsIncludeResolver`], should override this to report the stamp captured
+    /// at read time so an edit during a build is not missed.
+    fn watched_files(&self) -> Vec<WatchedFile> {
+        self.watched_paths()
+            .into_iter()
+            .map(stat_watched_file)
+            .collect()
     }
 
     /// Clears the paths reported by [`watched_paths`](IncludeResolver::watched_paths).
@@ -76,7 +121,7 @@ pub struct FsIncludeResolver {
     base: PathBuf,
     parser: ParserMode,
     max_file_bytes: usize,
-    watched: Mutex<Vec<PathBuf>>,
+    watched: Mutex<Vec<WatchedFile>>,
 }
 
 impl FsIncludeResolver {
@@ -192,6 +237,43 @@ impl FsIncludeResolver {
     pub fn base_dir(&self) -> &Path {
         &self.base
     }
+
+    fn record_watched(&self, path: PathBuf, modified: Option<SystemTime>, len: u64) {
+        if let Ok(mut watched) = self.watched.lock()
+            && !watched.iter().any(|entry| entry.path == path)
+        {
+            watched.push(WatchedFile {
+                path,
+                modified,
+                len,
+            });
+        }
+    }
+
+    fn record_existing(&self, path: &Path) {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                self.record_watched(path.to_path_buf(), metadata.modified().ok(), metadata.len())
+            }
+            Err(_) => self.record_watched(path.to_path_buf(), None, 0),
+        }
+    }
+}
+
+fn lexical_watch_path(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized.starts_with(base).then_some(normalized)
 }
 
 impl IncludeResolver for FsIncludeResolver {
@@ -205,9 +287,18 @@ impl IncludeResolver for FsIncludeResolver {
 
     fn resolve(&self, path: &str) -> Result<TreeSpec, ConfigError> {
         let candidate = self.base.join(path);
-        let canonical = candidate
-            .canonicalize()
-            .map_err(|error| ConfigError::with_path(path, format!("include path: {error}")))?;
+        let canonical = match candidate.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                if let Some(watch_path) = lexical_watch_path(&self.base, &candidate) {
+                    self.record_watched(watch_path, None, 0);
+                }
+                return Err(ConfigError::with_path(
+                    path,
+                    format!("include path: {error}"),
+                ));
+            }
+        };
 
         if !canonical.starts_with(&self.base) {
             return Err(ConfigError::with_path(
@@ -216,11 +307,24 @@ impl IncludeResolver for FsIncludeResolver {
             ));
         }
         if !canonical.is_file() {
+            self.record_existing(&canonical);
             return Err(ConfigError::with_path(path, "include path is not a file"));
         }
 
-        let metadata = fs::metadata(&canonical)
+        let file = match fs::File::open(&canonical) {
+            Ok(file) => file,
+            Err(error) => {
+                self.record_existing(&canonical);
+                return Err(ConfigError::with_path(
+                    path,
+                    format!("read include: {error}"),
+                ));
+            }
+        };
+        let metadata = file
+            .metadata()
             .map_err(|error| ConfigError::with_path(path, format!("include metadata: {error}")))?;
+        self.record_watched(canonical.clone(), metadata.modified().ok(), metadata.len());
         if metadata.len() > self.max_file_bytes as u64 {
             return Err(ConfigError::with_path(
                 path,
@@ -232,13 +336,9 @@ impl IncludeResolver for FsIncludeResolver {
             ));
         }
 
-        if let Ok(mut watched) = self.watched.lock()
-            && !watched.contains(&canonical)
-        {
-            watched.push(canonical.clone());
-        }
-
-        let text = fs::read_to_string(&canonical)
+        let mut text = String::new();
+        file.take(self.max_file_bytes as u64 + 1)
+            .read_to_string(&mut text)
             .map_err(|error| ConfigError::with_path(path, format!("read include: {error}")))?;
         if text.len() > self.max_file_bytes {
             return Err(ConfigError::with_path(
@@ -263,6 +363,13 @@ impl IncludeResolver for FsIncludeResolver {
     }
 
     fn watched_paths(&self) -> Vec<PathBuf> {
+        self.watched
+            .lock()
+            .map(|watched| watched.iter().map(|entry| entry.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn watched_files(&self) -> Vec<WatchedFile> {
         self.watched
             .lock()
             .map(|watched| watched.clone())
@@ -382,6 +489,32 @@ mod tests {
 
         resolver.reset_watched_paths();
         assert!(resolver.watched_paths().is_empty());
+
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn watched_files_keep_the_stamp_observed_when_read() {
+        let base = temp_dir("watch-stamp");
+        let sub = base.join("sub.json");
+        let contents = r#"{"version":1,"root":{"type":"action","name":"ok"}}"#;
+        fs::write(&sub, contents).expect("write include");
+        let original_len = contents.len() as u64;
+
+        let resolver = FsIncludeResolver::json(&base).expect("resolver");
+        resolver.resolve("sub.json").expect("resolve");
+        // Rewriting the file after it was read must not change the recorded
+        // read-time stamp; it is how the watcher notices the edit later.
+        fs::write(
+            &sub,
+            r#"{"version":1,"root":{"type":"action","name":"changed-and-longer"}}"#,
+        )
+        .expect("rewrite include");
+
+        let watched = resolver.watched_files();
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].path, sub.canonicalize().expect("canonical"));
+        assert_eq!(watched[0].len, original_len);
 
         fs::remove_dir_all(&base).expect("cleanup");
     }

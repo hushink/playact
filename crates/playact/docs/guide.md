@@ -41,7 +41,7 @@ Five concepts cover almost everything:
 
 | Concept | Role |
 |---|---|
-| `Status` | `Success`, `Failure`, or `Running`: the only control-flow protocol |
+| `Status` | `Success`, `Failure`, `Running`, or `Skipped`: the only control-flow protocol |
 | `Node<W>` | One behavior; implements `tick(&mut Context<W>) -> Status` |
 | `Context<W>` | The current world, blackboard, time, tracer, and step budget |
 | `World` (`W`) | Your application state, supplied by you and never owned by the tree |
@@ -55,6 +55,15 @@ not sleep, block, or start a hidden thread:
 
 `Running` also means "this subtree can be interrupted". The engine may call
 `abort` and then `reset` on it when a higher-priority branch preempts it.
+
+`Skipped` means "neither success nor failure": a precondition or skip-aware
+node may return it without ticking the node, and `while_true` returns it after
+aborting a `Running` child. It is distinct from `Failure`: composites treat a
+skipped child as neutral and move on rather than failing the branch.
+`Status::is_completed()` is true only for `Success` and `Failure`;
+`Status::is_terminal()` is true for every non-`Running` status. Preconditions
+and other skip-aware nodes produce `Skipped`, while `Guard`, `While`, and
+`Condition` keep their original `Failure` semantics.
 
 ## 3. Your first tree
 
@@ -283,7 +292,8 @@ Useful stateful decorators:
 
 - `Cooldown`: after a success by default, blocks the child for a duration; use
   `CooldownTrigger::Failure` / `Any` (builder `cooldown_on_failure` /
-  `cooldown_on_any`) to trigger on other terminal statuses.
+  `cooldown_on_any`) to trigger on other completed statuses (`Success`/`Failure`;
+  `Skipped` does not trigger).
 - `Throttle`: limits terminal results to a quota per time window.
 - `Limiter`: caps terminal results per activation.
 - `Repeat`: runs the child a fixed number of successful times.
@@ -296,6 +306,205 @@ Useful stateful decorators:
 `abort → reset` clears it. Store the timestamp or quota in a blackboard slot if
 it must survive a branch switch. All of these nodes implement `Node::save_state`,
 so their progress is included in snapshots.
+
+### Preconditions (BehaviorTree.CPP 4.x semantics)
+
+Wrap any child with preconditions. They are evaluated in this order before the
+child starts: `failure_if → success_if → skip_if → while_true → only_if →
+on_start`.
+
+```rust
+use playact::prelude::*;
+
+let mut tree = BehaviorTreeBuilder::<World>::new("attack")
+    .precondition(
+        Preconditions::new()
+            .failure_if(|ctx| ctx.world_ref().stunned)
+            .only_if(|ctx| ctx.world_ref().has_target)
+            .while_true(|ctx| ctx.world_ref().target_alive)
+            .on_start(|ctx| {
+                ctx.world().attacks += 1;
+                Status::Success
+            }),
+        |b| b.action("swing", |_| Status::Success),
+    )
+    .build()?;
+```
+
+- `failure_if(true)` returns `Failure`; `success_if(true)` returns `Success`.
+- `skip_if(true)` / `only_if(false)` / `while_true(false)` return `Skipped`.
+- `while_true` is also re-evaluated while the child is `Running` or an `on_start`
+  hook is retrying; if it turns false, the running child or hook is aborted
+  (`AbortReason::Precondition`) and the wrapper returns `Skipped`.
+- `on_start` runs once before the first child tick of each activation. `Success`
+  continues to the child, `Running` retries the hook next tick, and
+  `Failure`/`Skipped` end the activation.
+- Precondition wrappers are transparent to `name`, `kind`, `id`, `children`,
+  `describe`, and traces. Snapshots also include the wrapper's activation state,
+  so a snapshot can only be restored into a tree with the same preconditioned
+  wrapper structure; wrapped and unwrapped snapshots are not interchangeable.
+
+The `bt!` macro provides `precondition <expr>` and the shorthand decorators
+`failure_if`, `success_if`, `skip_if`, `while_true`, `only_if`, and `on_start`,
+for example `skip_if(cond) { action("child", |_| Status::Success) }`.
+
+### `Skipped` vs `Guard`, `While`, `Condition`, and `skip_if`
+
+These gates look similar but return different statuses:
+
+| Node / precondition | Condition false | Effect in a `Sequence` |
+|---|---|---|
+| `Guard` | `Failure` | stops the sequence; later children do not run |
+| `Condition` | `Failure` | stops the sequence; later children do not run |
+| `While` | `Success` (and aborts a running child) | the decorator finishes successfully |
+| `skip_if(true)` / `only_if(false)` / `while_true(false)` | `Skipped` | the sequence skips it and continues; all children skipped returns `Skipped` |
+
+Compare `Guard` with `skip_if`:
+
+```rust
+use playact::prelude::*;
+
+let mut world = ();
+
+// Guard false -> Failure; the Sequence stops before patrol.
+let mut guarded = BehaviorTreeBuilder::<()>::new("guarded")
+    .sequence(|b| {
+        b.guard(|_| false, |b| b.action("attack", |_| Status::Success))
+            .action("patrol", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(guarded.tick(&mut world, Time::ZERO), Status::Failure);
+
+// skip_if true -> attack is Skipped; the Sequence still runs patrol.
+let mut skipped = BehaviorTreeBuilder::<()>::new("skipped")
+    .sequence(|b| {
+        b.skip_if(|_| true, |b| b.action("attack", |_| Status::Success))
+            .action("patrol", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(skipped.tick(&mut world, Time::ZERO), Status::Success);
+
+// Every child skipped -> the Sequence returns Skipped, not Failure.
+let mut all_skipped = BehaviorTreeBuilder::<()>::new("all_skipped")
+    .sequence(|b| {
+        b.skip_if(|_| true, |b| b.action("attack", |_| Status::Success))
+            .only_if(|_| false, |b| b.action("patrol", |_| Status::Success))
+    })
+    .build()?;
+assert_eq!(all_skipped.tick(&mut world, Time::ZERO), Status::Skipped);
+```
+
+Compare `Condition` with `only_if`:
+
+```rust
+let mut world = ();
+
+// Condition false -> Failure.
+let mut condition = BehaviorTreeBuilder::<()>::new("condition")
+    .sequence(|b| {
+        b.condition("ready", |_| false)
+            .action("attack", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(condition.tick(&mut world, Time::ZERO), Status::Failure);
+
+// only_if false -> Skipped; the Sequence continues with patrol.
+let mut only_if = BehaviorTreeBuilder::<()>::new("only_if")
+    .sequence(|b| {
+        b.only_if(|_| false, |b| b.action("attack", |_| Status::Success))
+            .action("patrol", |_| Status::Success)
+    })
+    .build()?;
+assert_eq!(only_if.tick(&mut world, Time::ZERO), Status::Success);
+```
+
+Compare `While` with `while_true` while the child is `Running`:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+let mut world = ();
+
+// While: when the condition turns false, abort the child and return Success.
+let active = Arc::new(AtomicBool::new(true));
+let check = Arc::clone(&active);
+let mut looping = BehaviorTreeBuilder::<()>::new("while")
+    .while_do(
+        move |_| check.load(Ordering::Relaxed),
+        |b| b.action("hold", |_| Status::Running),
+    )
+    .build()?;
+assert_eq!(looping.tick(&mut world, Time::ZERO), Status::Running);
+active.store(false, Ordering::Relaxed);
+assert_eq!(
+    looping.tick(&mut world, Time::from_millis(16, 16)),
+    Status::Success
+);
+
+// while_true: when the condition turns false, abort the child and return Skipped.
+let alive = Arc::new(AtomicBool::new(true));
+let check = Arc::clone(&alive);
+let mut preconditioned = BehaviorTreeBuilder::<()>::new("while_true")
+    .while_true(
+        move |_| check.load(Ordering::Relaxed),
+        |b| b.action("hold", |_| Status::Running),
+    )
+    .build()?;
+assert_eq!(
+    preconditioned.tick(&mut world, Time::ZERO),
+    Status::Running
+);
+alive.store(false, Ordering::Relaxed);
+assert_eq!(
+    preconditioned.tick(&mut world, Time::from_millis(32, 16)),
+    Status::Skipped
+);
+```
+
+Preconditions short-circuit in order and can transform a skipped result when
+needed:
+
+```rust
+let mut world = ();
+let never_runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+let never_runs_in = std::sync::Arc::clone(&never_runs);
+
+// failure_if is checked before skip_if; the child is not ticked.
+let mut failure_first = BehaviorTreeBuilder::<()>::new("failure_first")
+    .precondition(
+        Preconditions::<()>::new()
+            .skip_if(|_| true)
+            .failure_if(|_| true),
+        |b| {
+            b.action("never_runs", move |_| {
+                never_runs_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Status::Success
+            })
+        },
+    )
+    .build()?;
+assert_eq!(failure_first.tick(&mut world, Time::ZERO), Status::Failure);
+assert_eq!(
+    never_runs.load(std::sync::atomic::Ordering::Relaxed),
+    0
+);
+
+// StatusMap can treat Skipped as Success when a skipped branch should count.
+let mut mapped = BehaviorTreeBuilder::<()>::new("map_skipped")
+    .status_map_with_skipped(
+        Status::Success,
+        Status::Failure,
+        Status::Running,
+        Status::Success,
+        |b| b.skip_if(|_| true, |b| b.action("optional", |_| Status::Success)),
+    )
+    .build()?;
+assert_eq!(mapped.tick(&mut world, Time::ZERO), Status::Success);
+```
+
+See [`examples/skip_and_guard.rs`](../examples/skip_and_guard.rs) for a runnable
+program covering all of these cases.
 
 ### New node recipes
 

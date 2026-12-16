@@ -570,6 +570,16 @@ impl<'a, W> Context<'a, W> {
     }
 
     fn abort_indexed_child(&mut self, index: usize, child: &mut BoxedNode<W>, reason: AbortReason) {
+        self.abort_traced(child, reason, Some(index), false);
+    }
+
+    fn abort_traced(
+        &mut self,
+        child: &mut BoxedNode<W>,
+        reason: AbortReason,
+        index: Option<usize>,
+        empty_path: bool,
+    ) {
         let time = self.time;
         let tracing = self.trace.tracer.is_some();
         let previous_id = if tracing {
@@ -578,27 +588,32 @@ impl<'a, W> Context<'a, W> {
             None
         };
 
-        if tracing {
+        if tracing && let Some(index) = index {
             self.trace.path.push(index);
-            let id = self.trace.current_id.as_ref();
-            let kind = child.kind();
-            if let Some(tracer) = self.trace.tracer.as_mut() {
-                tracer.event(TraceEvent::Abort {
-                    id,
-                    name: child.name(),
-                    kind,
-                    path: &self.trace.path,
-                    reason,
-                    time,
-                });
-            }
+        }
+        if let Some(tracer) = self.trace.tracer.as_mut() {
+            let path = if empty_path {
+                &[][..]
+            } else {
+                self.trace.path.as_slice()
+            };
+            tracer.event(TraceEvent::Abort {
+                id: self.trace.current_id.as_ref(),
+                name: child.name(),
+                kind: child.kind(),
+                path,
+                reason,
+                time,
+            });
         }
 
         child.abort(self);
         child.reset();
 
         if tracing {
-            self.trace.path.pop();
+            if index.is_some() {
+                self.trace.path.pop();
+            }
             self.trace.current_id = previous_id;
         }
     }
@@ -728,33 +743,13 @@ impl<'a, W> Context<'a, W> {
     }
 
     pub(crate) fn abort_root(&mut self, root: &mut BoxedNode<W>, reason: AbortReason) {
-        let time = self.time;
-        let tracing = self.trace.tracer.is_some();
-        let previous_id = if tracing {
-            core::mem::replace(&mut self.trace.current_id, root.id().cloned())
-        } else {
-            None
-        };
+        self.abort_traced(root, reason, None, true);
+    }
 
-        if self.trace.tracer.is_some() {
-            let kind = root.kind();
-            if let Some(tracer) = self.trace.tracer.as_mut() {
-                tracer.event(TraceEvent::Abort {
-                    id: self.trace.current_id.as_ref(),
-                    name: root.name(),
-                    kind,
-                    path: &[],
-                    reason,
-                    time,
-                });
-            }
-        }
-
-        root.abort(self);
-        root.reset();
-        if tracing {
-            self.trace.current_id = previous_id;
-        }
+    /// Aborts the currently traced node (a transparent wrapper delegating to its
+    /// inner node) without adding an extra path segment.
+    pub(crate) fn abort_current(&mut self, child: &mut BoxedNode<W>, reason: AbortReason) {
+        self.abort_traced(child, reason, None, false);
     }
 }
 
