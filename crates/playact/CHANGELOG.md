@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/hushink/playact/compare/playact-v0.5.1...playact-v0.6.0) - 2026-12-17
+
+### Fixed
+
+- port non-skipped audit fixes to the 0.5 line
+
 ## [0.5.1](https://github.com/hushink/playact/compare/playact-v0.5.0...playact-v0.5.1) - 2026-12-17
 
 ### Fixed
