@@ -89,7 +89,7 @@ impl<W> TestDriver<W> {
         (0..count).map(|_| self.tick()).collect()
     }
 
-    /// Ticks until a non-`Running` status: `Success`, `Failure`, or `Skipped`.
+    /// Ticks until `Success` or `Failure`.
     ///
     /// Returns the number of ticks (starting at 1) and the terminal status, or
     /// `None` if `max_ticks` is exhausted while the tree is still `Running`.

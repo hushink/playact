@@ -115,8 +115,7 @@ blocking or async driver. This lets timer/event-driven trees avoid per-frame
 polling without changing the synchronous `Node::tick` contract. Entry/exit hook
 nodes built from real nodes emit trace events with
 `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX` so their paths do
-not collide with the wrapped child; configured `PreconditionedNode` `on_start`
-hooks similarly use `trace::PRECONDITION_HOOK_PATH_INDEX`.
+not collide with the wrapped child.
 
 ## Observability notes
 

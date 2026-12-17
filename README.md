@@ -97,9 +97,9 @@ shared-blackboard upgrades) · [engineering notes](crates/playact/docs/engineeri
 
 | Area | Included |
 |---|---|
-| Core | `Status` (`Success`/`Failure`/`Running`/`Skipped`), `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind`, `Preconditions` |
+| Core | `Status`, `Node`, `NodeId`, `Context`, typed `Blackboard`, `Time`, `Kind` |
 | Composites | `Sequence`, `ReactiveSequence`, `Selector`, `ReactiveSelector`, `RandomSelector`, `WeightedRandomSelector`, `RandomSequence`, `WeightedRandomSequence`, `UtilitySelector` (curves/weights), `Parallel`, `MemParallel`, `Race`, `After`, `SimpleParallel`, `IfThenElse`, `Switch`, `Compare`, `CompareKeys` |
-| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown` (`Success`/`Failure`/`Any` trigger), `EntryAction`, `ExitAction`, `StatusMap`, `PreconditionedNode` (BehaviorTree.CPP 4.x preconditions), `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `OnAnyBroadcastEvent`, `Delay`, `RunOnce` |
+| Decorators | `Inverter`, `AlwaysSucceed`, `AlwaysFail`, `Repeat`, `Retry`, `RetryBackoff`, `UntilSuccess`, `UntilFailure`, `While`, `Probability`, `Cooldown` (`Success`/`Failure`/`Any` trigger), `EntryAction`, `ExitAction`, `StatusMap`, `Timeout`, `Limiter`, `Throttle`, `Guard`, `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, `OnAnyBroadcastEvent`, `Delay`, `RunOnce` |
 | Leaves | `Action`, `Condition`, `Wait`, `WaitUntil`, `WaitForEvent`, `WaitForAnyEvent`, `WaitForBroadcastEvent`, `WaitForAnyBroadcastEvent`, `WaitForKeyChange`, `EmitEvent`, `EmitCommand`, `EmitCommandWith`, `PublishBroadcastEvent`, `SetValue`, `ExprSetValue`, `ExprScript`, `TryAction`, `AsyncAction`, `Log`, `Succeed`, `Fail`, `AlwaysRunning`, `Noop` |
 | Composition | Typestate builder, `SubtreeFactory`, `SubtreeSlot`, `SubtreeContract`, `ScopedSubtree` with port remapping, nested `BehaviorTree`, scheduled services |
 | Events & state | Blackboard change listeners (with key/predicate filtering) and versions, broadcast event channels, typed event/command leaves, `OnChange`/`OnConditionChange`/`OnAnyBroadcastEvent`, inline expression engine with writes and scripts, checkpoints, snapshot diffs, scenarios |
@@ -127,7 +127,6 @@ shared-blackboard upgrades) · [engineering notes](crates/playact/docs/engineeri
 
 ```text
 cargo run -p playact --example first_tree
-cargo run -p playact --example skip_and_guard
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -141,8 +140,6 @@ cargo run -p playact --example config_lint --features config,schema,toml,yaml,ro
 
 - `first_tree`: the smallest complete tree from the onboarding guide: a
   ReactiveSelector that heals, attacks, then idles.
-- `skip_and_guard`: compares `Status::Skipped` with `Guard`, `While`,
-  `Condition`, `only_if`, `while_true`, `on_start`, and `StatusMap` remapping.
 - `battle_ai`: deterministic 1D duel between a player and three goblins.
   Demonstrates ReactiveSelector interrupts, Cooldown, Timeout, Inverter, Tracer,
   abort cleanup, and CommandBuffer/Executor separation.

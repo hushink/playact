@@ -111,31 +111,13 @@ fn key_alias_collisions_and_cycles_are_rejected() {
     );
 }
 
-#[cfg(feature = "config")]
-#[test]
-fn precondition_specs_reject_unknown_fields() {
-    use playact::config::TreeSpec;
-
-    let error = TreeSpec::from_json_str(
-        r#"{"version":1,"root":{"type":"preconditioned","skip_if":{"condition":"x","parms":{}},"child":{"type":"succeed"}}}"#,
-    )
-    .expect_err("unknown field in precondition spec must be rejected");
-    assert!(!error.to_string().is_empty());
-}
-
 #[cfg(all(feature = "config", feature = "schema"))]
 #[test]
-fn schema_includes_key_aliases_and_precondition_names() {
+fn schema_includes_key_aliases() {
     use playact::config::NodeRegistry;
     use playact::prelude::*;
 
     let mut registry = NodeRegistry::<()>::new();
-    registry
-        .predicate::<()>("always_skip", |_| |_: &Context<'_, ()>| true)
-        .expect("predicate");
-    registry
-        .action::<()>("mark", |_| |_: &mut Context<'_, ()>| Status::Success)
-        .expect("action");
     registry
         .switch_key(Key::<u32>::new("stats.phase"))
         .expect("switch key");
@@ -143,38 +125,6 @@ fn schema_includes_key_aliases_and_precondition_names() {
         .key_alias("phase", "stats.phase")
         .expect("key alias");
     let schema = registry.json_schema();
-
-    let expr_variants = schema
-        .pointer("/$defs/PreconditionExprSpec/anyOf")
-        .and_then(serde_json::Value::as_array)
-        .expect("PreconditionExprSpec anyOf");
-    let condition_names = expr_variants
-        .iter()
-        .find_map(|variant| variant.pointer("/properties/condition/enum"))
-        .and_then(serde_json::Value::as_array)
-        .expect("precondition condition enum");
-    assert!(
-        condition_names
-            .iter()
-            .any(|value| value.as_str() == Some("always_skip")),
-        "predicate name missing from schema: {condition_names:?}"
-    );
-
-    let action_variants = schema
-        .pointer("/$defs/PreconditionActionSpec/anyOf")
-        .and_then(serde_json::Value::as_array)
-        .expect("PreconditionActionSpec anyOf");
-    let action_names = action_variants
-        .iter()
-        .find_map(|variant| variant.pointer("/properties/action/enum"))
-        .and_then(serde_json::Value::as_array)
-        .expect("precondition action enum");
-    assert!(
-        action_names
-            .iter()
-            .any(|value| value.as_str() == Some("mark")),
-        "action name missing from schema: {action_names:?}"
-    );
 
     let switch_names = schema
         .pointer("/$defs/SpecNode/oneOf")

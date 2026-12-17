@@ -1478,19 +1478,6 @@ impl<W: 'static> NodeRegistry<W> {
         if let Some(step) = schema.pointer_mut("/$defs/AsyncTaskStepSpec") {
             injection.field(step, "task", &async_tasks, &[NodeCategory::AsyncTask]);
         }
-        if let Some(variant) = untagged_object_mut(&mut schema, "PreconditionExprSpec", "condition")
-        {
-            injection.field(
-                variant,
-                "condition",
-                &predicates,
-                &[NodeCategory::Condition, NodeCategory::Predicate],
-            );
-        }
-        if let Some(variant) = untagged_object_mut(&mut schema, "PreconditionActionSpec", "action")
-        {
-            injection.field(variant, "action", &actions, &[NodeCategory::Action]);
-        }
         injection.finish(&mut schema);
         schema
     }
@@ -2440,23 +2427,6 @@ fn sorted_names<V>(map: &HashMap<String, V>) -> Vec<String> {
     let mut names: Vec<String> = map.keys().cloned().collect();
     names.sort();
     names
-}
-
-#[cfg(feature = "schema")]
-fn untagged_object_mut<'a>(
-    schema: &'a mut Value,
-    definition: &str,
-    field: &str,
-) -> Option<&'a mut Value> {
-    schema
-        .pointer_mut(&format!("/$defs/{definition}/anyOf"))?
-        .as_array_mut()?
-        .iter_mut()
-        .find(|variant| {
-            variant
-                .pointer(&format!("/properties/{field}"))
-                .is_some_and(Value::is_object)
-        })
 }
 
 #[cfg(feature = "schema")]

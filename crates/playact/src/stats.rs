@@ -44,8 +44,6 @@ pub struct NodeStats {
     pub failures: u64,
     /// Number of `Running` returns.
     pub running: u64,
-    /// Number of `Skipped` returns.
-    pub skipped: u64,
     /// Number of aborts.
     pub aborts: u64,
     /// Number of reported errors.
@@ -68,7 +66,6 @@ impl NodeStats {
             successes: 0,
             failures: 0,
             running: 0,
-            skipped: 0,
             aborts: 0,
             errors: 0,
             last_status: None,
@@ -96,7 +93,6 @@ impl NodeStats {
             Status::Success => self.successes += 1,
             Status::Failure => self.failures += 1,
             Status::Running => self.running += 1,
-            Status::Skipped => self.skipped += 1,
         }
         self.total_time += elapsed;
         self.max_time = self.max_time.max(elapsed);
@@ -241,22 +237,6 @@ impl StatsTracer {
                 path,
                 node,
                 node.running,
-            );
-        }
-
-        write_metric_header(
-            &mut out,
-            "playact_node_skipped_total",
-            "counter",
-            "Skipped results.",
-        );
-        for (path, node) in &nodes {
-            write_node_metric(
-                &mut out,
-                "playact_node_skipped_total",
-                path,
-                node,
-                node.skipped,
             );
         }
 
@@ -520,7 +500,6 @@ fn status_label(status: Status) -> &'static str {
         Status::Success => "success",
         Status::Failure => "failure",
         Status::Running => "running",
-        Status::Skipped => "skipped",
     }
 }
 

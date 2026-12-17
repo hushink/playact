@@ -371,14 +371,7 @@ fn expand_node(node: &Node, path: &TokenStream2) -> syn::Result<TokenStream2> {
         | "status_map"
         | "scoped"
         | "contract"
-        | "identified"
-        | "precondition"
-        | "failure_if"
-        | "success_if"
-        | "skip_if"
-        | "while_true"
-        | "only_if"
-        | "on_start" => {
+        | "identified" => {
             let args = require_args(node)?;
             let child = require_single_child(node)?;
             let child_call = expand_node(child, path)?;
@@ -489,13 +482,6 @@ fn nearest_node_name(input: &str) -> Option<&'static str> {
         "scoped",
         "contract",
         "identified",
-        "precondition",
-        "failure_if",
-        "success_if",
-        "skip_if",
-        "while_true",
-        "only_if",
-        "on_start",
     ];
     let mut best: Option<(&'static str, usize)> = None;
     for candidate in NODE_NAMES {

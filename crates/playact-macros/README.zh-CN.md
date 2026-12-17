@@ -64,9 +64,7 @@ fn build() -> Result<BehaviorTree<World>, BuildError> {
   `on_condition_change(condition)`、`on_event(key)`、`on_broadcast_event(key)`、
   `on_any_broadcast_event(keys)`、`delay(duration)`、
   `retry_backoff(attempts, initial, max)`、`run_once`、`scoped(...)`、
-  `contract(...)`、`identified(id)`、`precondition(expr)`、`failure_if(cond)`、
-  `success_if(cond)`、`skip_if(cond)`、`while_true(cond)`、`only_if(cond)`、
-  `on_start(closure)`。装饰器块必须且只能包含一个子节点。
+  `contract(...)`、`identified(id)`。装饰器块必须且只能包含一个子节点。
 - 叶子节点：`action(name, closure)`、`condition(name, closure)`、
   `try_action(name, closure)`、`async_action(name, closure)`、
   `async_sequence(steps)`、`async_fallback(steps)`、`async_parallel(steps)`、

@@ -297,9 +297,13 @@ impl<W> Node<W> for ScopedSubtree<W> {
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((was_active, child_state)) =
+        let (was_active, child_state) = if let Some(parsed) =
             crate::snapshot::state::decode::<(bool, Option<Vec<u8>>)>(bytes)
-        else {
+        {
+            parsed
+        } else if let Some(child_state) = crate::snapshot::state::decode::<Option<Vec<u8>>>(bytes) {
+            (false, child_state)
+        } else {
             return false;
         };
         if let Some(child_state) = child_state

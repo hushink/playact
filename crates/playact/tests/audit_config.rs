@@ -46,16 +46,3 @@ fn build_limit_counts_entry_and_exit_action_nodes() {
         "exit_action builds a wrapper, an action node, and the child"
     );
 }
-
-#[test]
-fn build_limit_counts_precondition_on_start_hook() {
-    let registry = registry();
-    let spec = TreeSpec::from_json_str(
-        r#"{"root":{"type":"preconditioned","on_start":{"action":"noop"},"child":{"type":"action","name":"tick"}}}"#,
-    )
-    .expect("parse preconditioned node");
-    assert!(
-        spec.build_with_limits(&registry, two_node_limit()).is_err(),
-        "on_start builds an additional action node"
-    );
-}

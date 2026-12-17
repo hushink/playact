@@ -94,9 +94,7 @@ Bevy/Godot/Unity 插件 crate 会把发布节奏绑定到引擎版本并固化�
 可以在黑板上安装 `WakeSignal`，事件发布时通知阻塞或异步 driver。这样定时/事件驱动
 的树不必每帧轮询，同时保持同步的 `Node::tick` 契约不变。由真实节点构建的
 entry/exit 钩子会产生 trace 事件，路径使用 `trace::ENTRY_HOOK_PATH_INDEX` /
-`trace::EXIT_HOOK_PATH_INDEX`，不会与被包装子节点冲突；配置生成的
-`PreconditionedNode` 的 `on_start` 钩子同样使用
-`trace::PRECONDITION_HOOK_PATH_INDEX`。
+`trace::EXIT_HOOK_PATH_INDEX`，不会与被包装子节点冲突。
 
 ## 可观测性说明
 

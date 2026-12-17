@@ -7,42 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.0](https://github.com/hushink/playact/compare/playact-v0.5.0...playact-v0.6.0) - 2026-12-16
-
-### Added
-
-- [**breaking**] add Status::Skipped and BehaviorTree.CPP preconditions
+## [0.5.1](https://github.com/hushink/playact/compare/playact-v0.5.0...playact-v0.5.1) - 2026-12-17
 
 ### Fixed
 
-- *(test)* gate config-only on_start hook test
-- *(ci)* handle platform-specific symlink and watcher races
-- address second-round repository audit findings
-- address repository audit findings
-- address second-round review findings across engine and CLI
-- address review findings for skipped semantics and preconditions
-
-### Other
-
-- add skip and guard usage examples
-
-### Added
-
-- *(status)* add `Status::Skipped`, `is_skipped()`, `is_completed()`, and mark `Status` non-exhaustive
-- *(precondition)* add BehaviorTree.CPP 4.x `Preconditions` / `PreconditionedNode`, builder and `bt!` macros, config `preconditioned` node, and `AbortReason::Precondition`
-- *(nodes)* propagate `Skipped` through composites, decorators, async nodes, `StatusMap`, and config `status_map`
-- *(observability)* track skipped counts in `StatsTracer`, `NodeStats::skipped`, and inspector; trace configured `on_start` hooks with `PRECONDITION_HOOK_PATH_INDEX`
-
-### Changed
-
-- *(snapshot)* update state encodings for skip-aware composites and async nodes; bump `SNAPSHOT_VERSION` and `NODE_ID_SNAPSHOT_VERSION` to 2 (0.5 snapshots rejected); `PreconditionedNode` snapshots require the same wrapper structure
-- *(status)* `is_terminal()` now includes `Skipped`; use `is_completed()` for `Success`/`Failure` only
-- *(nodes)* `Guard`, `While`, and `Condition` retain their existing `Failure` semantics
-
-### Fixed
-
-- *(nodes)* reset `Repeat`, `Retry`, and `RetryBackoff` progress counters when `Skipped` ends a partial activation
-- *(precondition)* re-evaluate `while_true` while `on_start` is `Running` and abort the hook with `Skipped` when it turns false
+- *(state)* persist blackboard key versions/revisions in checkpoint version 2
+  (legacy version 1 still accepted), reject out-of-range restored metadata, and
+  skip no-op value writes
+- *(snapshot)* encode restored running state for roots and services so abort
+  reaches restored work; accept legacy snapshot version 1
+- *(nodes)* patch restored state for Repeat, ScopedSubtree, RetryBackoff,
+  RunOnce, random/weighted selectors and sequences, MemParallel, event
+  wrappers, and action hooks
+- *(hot-reload)* detect root stamp/content changes without notify events, keep
+  watched missing/oversized includes, and stop retrying failed builds
+- *(async)* make timeout waits robust to spurious wakeups and maximum
+  durations; notify wakers on task panic/abort
+- *(config)* reject trailing JSON, invalid service timings, alias cycles and
+  key/alias collisions, and count synthesized entry/exit action nodes against
+  build limits
+- *(security)* redact remote-config URLs in HTTP errors, sanitize CLI output,
+  bound CLI file reads and include graphs, and refuse to write through symlinks
+- *(inspector)* bound poll time across connections and compare auth tokens
+  with blockwise constant-time logic
+- *(blackboard)* add tracked `Blackboard::modify` and guard revision increments
+  against overflow
 
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 

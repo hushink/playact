@@ -663,7 +663,7 @@ impl<W> BehaviorTree<W> {
         &mut self,
         snapshot: &crate::snapshot::TreeSnapshot,
     ) -> Result<(), crate::snapshot::RestoreError> {
-        if snapshot.version != crate::snapshot::SNAPSHOT_VERSION
+        if !crate::snapshot::is_supported_snapshot_version(snapshot.version)
             || snapshot.services.len() != self.services.len()
         {
             // `apply` reports the precise error without resetting the tree.

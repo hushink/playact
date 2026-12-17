@@ -319,35 +319,6 @@ impl AsyncTask for StatefulRunningTask {
 }
 
 #[test]
-fn async_sequence_and_fallback_state_formats_are_distinct() {
-    let mut sequence = AsyncSequence::<()>::new(vec![AsyncTaskStarter::new(|_| {
-        Box::new(StatefulRunningTask) as Box<dyn AsyncTask>
-    })]);
-    let mut fallback = AsyncFallback::<()>::new(vec![AsyncTaskStarter::new(|_| {
-        Box::new(StatefulRunningTask) as Box<dyn AsyncTask>
-    })]);
-    let old_version = state::encode(&(2u8, 0usize, false, None::<Vec<u8>>));
-    assert!(
-        !sequence.load_state(&old_version),
-        "sequence must reject the old shared format version"
-    );
-    assert!(
-        !fallback.load_state(&old_version),
-        "fallback must reject the old shared format version"
-    );
-    let sequence_state = sequence.save_state().expect("sequence state");
-    assert!(
-        !fallback.load_state(&sequence_state),
-        "fallback must reject sequence state"
-    );
-    let fallback_state = fallback.save_state().expect("fallback state");
-    assert!(
-        !sequence.load_state(&fallback_state),
-        "sequence must reject fallback state"
-    );
-}
-
-#[test]
 fn async_race_invalid_state_does_not_clear_runtime_state() {
     let mut race = AsyncRace::<()>::new(vec![AsyncTaskStarter::new(|_| {
         Box::new(StatefulRunningTask) as Box<dyn AsyncTask>
@@ -357,7 +328,7 @@ fn async_race_invalid_state_does_not_clear_runtime_state() {
     let mut ctx = Context::new(&mut world, &mut board, Time::ZERO);
     assert_eq!(race.tick(&mut ctx), Status::Running);
     let before = race.save_state().expect("race state");
-    let invalid = state::encode(&(2u8, vec![(Some(vec![1u8]), true)]));
+    let invalid = state::encode(&(2u8, vec![Some(vec![1u8])]));
     assert!(!race.load_state(&invalid));
     assert_eq!(
         race.save_state().as_deref(),

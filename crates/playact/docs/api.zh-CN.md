@@ -67,27 +67,21 @@ impl Default for World {
 
 ### `Status`
 
-节点之间只通过四个值通信（`Status` 带 `#[non_exhaustive]`，match 需包含通配分支）：
+节点之间只通过三个值通信：
 
 | 变体 | 含义 | 辅助方法 |
 |---|---|---|
 | `Success` | 完成且成功 | `is_success()` |
 | `Failure` | 失败且不应继续 | `is_failure()` |
 | `Running` | 未完成，下次继续 | `is_running()` |
-| `Skipped` | 未产生 `Success`/`Failure` 的跳过结果；对组合节点是中性结果 | `is_skipped()` |
 
 ```rust
 let world = World::default();
 let status = Status::from_bool(world.hp > 0.0);
-assert_eq!(status.is_completed(), status.is_success() || status.is_failure());
-assert!(Status::Skipped.is_terminal());
+assert_eq!(status.is_terminal(), status.is_success() || status.is_failure());
 ```
 
-`Status::is_completed()` 仅对 `Success` / `Failure` 为 true；`Status::is_terminal()`
-对所有非 `Running` 状态（`Success`、`Failure`、`Skipped`）都为 true。`Skipped`
-既可能在 tick 子节点前返回，也可能在 abort 一个 `Running` 子节点后返回（例如
-`while_true`）。`Status` 刻意不包含 `Idle`：空闲/停止是树的生命周期状态，`tick`
-只返回上述四种状态之一。
+`Status::is_terminal()` 对 `Success` / `Failure` 为 true。
 
 ### `Node<W>`
 
@@ -321,11 +315,6 @@ let mut tree = BehaviorTreeBuilder::<World>::new("guard")
 `mem_parallel(success, failure, ...)`、`if_then_else(condition, then, else)`、
 `race(...)`。
 
-装饰节点新增 `precondition(Preconditions::new()..., ...)` 以及简写方法
-`failure_if`、`success_if`、`skip_if`、`while_true`、`only_if`、`on_start`。
-`status_map(...)` 保持四个参数并透传 `Skipped`；需要映射 `Skipped` 时用
-`status_map_with_skipped(success, failure, running, skipped, ...)`。
-
 装饰：`inverter`、`always_succeed`、`always_fail`、`repeat(times, ...)`、
 `retry(attempts, ...)`、`until_success`、`until_failure`、`guard(condition, ...)`、
 `probability(chance, seed, ...)`、`while_do(condition, ...)`、`cooldown(duration, ...)`、
@@ -436,8 +425,8 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 
 | 装饰器 | 效果 | 场景 |
 |---|---|---|
-| `Inverter` | 交换 Success/Failure，Running 与 Skipped 透传 | "未发现"条件 |
-| `AlwaysSucceed` / `AlwaysFail` | 强制终态（`Skipped` 分别映射为 Success/Failure） | 可选步骤/强制失败探针 |
+| `Inverter` | 交换 Success/Failure，Running 透传 | "未发现"条件 |
+| `AlwaysSucceed` / `AlwaysFail` | 强制终态 | 可选步骤/强制失败探针 |
 | `Repeat(n)` | 子节点成功 n 次；每帧受 `MAX_REPEAT_STEPS_PER_TICK` 与整树 step budget 限制 | 连招、多段攻击 |
 | `Retry(n)` | 失败后重试，最多 n 次，每帧一次尝试 | 不稳定的网络/交互步骤 |
 | `UntilSuccess` / `UntilFailure` | 持续 Running 直到目标结果 | 等待事件结束 |
@@ -450,8 +439,7 @@ let mut tree = BehaviorTreeBuilder::<World>::new("move-and-shoot")
 | `Throttle(window, max)` | 时间窗口内最多 max 个终态结果 | 限流 |
 | `EntryAction` | 每次激活首次 tick 子节点前运行 action；`Running` 会重试，`Failure` 跳过子节点 | 延迟初始化、一次性设置 |
 | `ExitAction` | 子节点终态或被 abort 时运行 action（忽略其返回状态） | 清理、释放锁/瞄准状态 |
-| `StatusMap` | 将子节点 Success/Failure/Running/Skipped 映射为指定状态；Running 映射到终态时会先 abort 子节点 | 适配状态约定、把 Running 当作 Success/Failure |
-| `PreconditionedNode` | 按 `failure_if → success_if → skip_if → while_true → only_if → on_start` 顺序求值；对 describe/trace/children/id 透明，快照要求相同包装层结构 | 跳过/失败/成功门控，BehaviorTree.CPP 风格前置条件 |
+| `StatusMap` | 将子节点 Success/Failure/Running 映射为指定状态；Running 映射到终态时会先 abort 子节点 | 适配状态约定、把 Running 当作 Success/Failure |
 | `OnAnyBroadcastEvent(keys)` | 任一广播通道收到事件时 abort 运行中的子节点 | 多路信号中断 |
 
 `CooldownTrigger` 支持 `Success`（默认）、`Failure` 与 `Any`；可用 builder
@@ -625,7 +613,7 @@ Builder 方法 `.async_sequence`、`.async_fallback`、`.async_parallel`、
 `Context::wake_notifier()`；返回 `false`（默认）的任务保持轮询语义。
 
 由真实节点构建的 entry/exit 钩子节点也会像普通子节点一样产生追踪事件，其路径以
-`trace::ENTRY_HOOK_PATH_INDEX` 或 `trace::EXIT_HOOK_PATH_INDEX` 结尾，与包装的子节点区分。配置生成的 `PreconditionedNode` 的 `on_start` 钩子使用 `trace::PRECONDITION_HOOK_PATH_INDEX`。
+`trace::ENTRY_HOOK_PATH_INDEX` 或 `trace::EXIT_HOOK_PATH_INDEX` 结尾，与包装的子节点区分。
 
 ```rust
 let mut tree = BehaviorTreeBuilder::<World>::new("remote")
@@ -810,7 +798,7 @@ if let Some(divergence) = recorder.diff(&baseline) {
 | `TraceEvent::Abort` | id、name、kind、path、reason、time | 抢占调试 |
 | `TraceEvent::Error` | id、name、kind、path、message、time | 可恢复业务错误 |
 
-`AbortReason`：`Preempted`、`Timeout`、`ParallelDone`、`RaceDone`、`TreeAbort`、`Precondition`。
+`AbortReason`：`Preempted`、`Timeout`、`ParallelDone`、`RaceDone`、`TreeAbort`。
 
 自定义 tracer：
 
@@ -991,9 +979,9 @@ Factory 形状为 `Fn(P) -> TickClosure`。外层 factory 每个节点执行一�
 装饰：`inverter`、`always_succeed`、`always_fail`、`repeat`、`retry`、
 `until_success`、`until_failure`、`probability`、`while`、`guard`、`expr_guard`、
 `expr_while`、`cooldown`（可选 `trigger`：`success`/`failure`/`any`）、
-`entry_action`、`exit_action`、`status_map`、`preconditioned`、`timeout`、
-`limiter`、`throttle`、`on_change`、`on_condition_change`、`on_event`、
-`on_broadcast_event`、`delay`、`retry_backoff`、`run_once`。
+`entry_action`、`exit_action`、`status_map`、`timeout`、`limiter`、`throttle`、
+`on_change`、`on_condition_change`、`on_event`、`on_broadcast_event`、`delay`、
+`retry_backoff`、`run_once`。
 
 叶子：`wait`、`wait_until`、`wait_for_event`、`wait_for_any_event`、
 `wait_for_broadcast_event`、`wait_for_any_broadcast_event`、`wait_for_key_change`、
@@ -1432,14 +1420,6 @@ let mapped = BehaviorTreeBuilder::<()>::new("mapped")
     })
     .build()?;
 
-let pre = Preconditions::<World>::new()
-    .only_if(|ctx| ctx.world_ref().enemy_near)
-    .while_true(|ctx| ctx.world_ref().enemy_near)
-    .on_start(|_| Status::Success);
-let guarded = BehaviorTreeBuilder::<World>::new("guarded")
-    .precondition(pre, |b| b.action("work", |_| Status::Success))
-    .build()?;
-
 let observer = BehaviorTreeBuilder::<()>::new("observer")
     .on_any_broadcast_event(vec![BUS], |b| b.action("hold", |_| Status::Running))
     .build()?;
@@ -1592,7 +1572,7 @@ if !snapshot_diff.is_empty() || !id_diff.is_empty() {
 
 | 模块 | 主要类型 |
 |---|---|
-| `playact` 根 | `Status`、`Node`、`BoxedNode`、`Context`、`Time`、`WakeHint`、`Preconditions`、`PreconditionedNode` |
+| `playact` 根 | `Status`、`Node`、`BoxedNode`、`Context`、`Time`、`WakeHint` |
 | `blackboard` | `Blackboard`、`Key`、`BlackboardChange` |
 | `tree` | `BehaviorTree`、`TreeDescription`、`NodePath` |
 | `builder` | `BehaviorTreeBuilder`、`BranchBuilder` |
@@ -1605,7 +1585,7 @@ if !snapshot_diff.is_empty() || !id_diff.is_empty() {
 | `subtree` / `contract` / `scope` | `SubtreeFactory`、`SubtreeSlot`、`SubtreeContract`、`ScopedSubtree` |
 | `schedule` / `parallel` / `wake` / `random` | `TickSchedule`、`TickScheduler`、`ParallelRunner`、`WakeSignal`、`WakeDriver`、`WakeHint`、`derive_seed` |
 | `snapshot` / `persistence` / `replay` | `TreeSnapshot`、`TreeSnapshotDiff`、`NodeIdSnapshot`、`NodeIdSnapshotDiff`、`BlackboardCodec`、`Checkpoint`、`TraceRecorder`、`Scenario`、`ReplayMismatch` |
-| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`SERVICE_PATH_PREFIX`、`ENTRY_HOOK_PATH_INDEX`、`EXIT_HOOK_PATH_INDEX`、`PRECONDITION_HOOK_PATH_INDEX`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
+| `trace` / `stats` / `diff` | `Tracer`、`TraceEvent`、`SERVICE_PATH_PREFIX`、`ENTRY_HOOK_PATH_INDEX`、`EXIT_HOOK_PATH_INDEX`、`StatsTracer`、`AsyncStatsTracer`、`AsyncStatsHandle`、`SampledTracer`、`TreeDiff`、`DiffHistory` |
 | `reload` | `ReloadReport` |
 | `inspector` | `Inspector`、`InspectorServer` |
 | `config` | `TreeSpec`、`NodeRegistry`、`FsIncludeResolver`、`ConfigMigrator`、`ValidationLimits` |

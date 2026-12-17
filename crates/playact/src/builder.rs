@@ -40,7 +40,6 @@ use crate::leaf::{
     WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
 };
 use crate::node::{BoxedNode, IdentifiedNode, NodeId};
-use crate::precondition::{PreconditionedNode, Preconditions};
 use crate::scope::{ScopedKeySpec, ScopedSubtree};
 use crate::status::Status;
 use crate::subtree::SubtreeFactory;
@@ -148,22 +147,6 @@ impl<W: 'static> BehaviorTreeBuilder<W, Empty> {
             _state: PhantomData,
         }
     }
-}
-
-macro_rules! precondition_shorthand {
-    ($(#[$meta:meta])* $method:ident, $setter:ident) => {
-        $(#[$meta])*
-        pub fn $method<F>(
-            self,
-            condition: F,
-            f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-        ) -> BehaviorTreeBuilder<W, S::Next>
-        where
-            F: for<'a> Fn(&Context<'a, W>) -> bool + Send + 'static,
-        {
-            self.precondition(Preconditions::new().$setter(condition), f)
-        }
-    };
 }
 
 impl<W: 'static, S> BehaviorTreeBuilder<W, S>
@@ -1114,61 +1097,6 @@ where
         self.decorator(f, move |child| Box::new(Guard::new(condition, child)))
     }
 
-    /// Wraps the child with BehaviorTree.CPP-style preconditions; see
-    /// [`Preconditions`].
-    pub fn precondition(
-        self,
-        preconditions: Preconditions<W>,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next> {
-        self.decorator(f, move |child| {
-            Box::new(PreconditionedNode::new(preconditions, child))
-        })
-    }
-
-    precondition_shorthand!(
-        /// Returns `Failure` before ticking the child when the condition holds.
-        failure_if,
-        failure_if
-    );
-
-    precondition_shorthand!(
-        /// Returns `Success` before ticking the child when the condition holds.
-        success_if,
-        success_if
-    );
-
-    precondition_shorthand!(
-        /// Returns `Skipped` before ticking the child when the condition holds.
-        skip_if,
-        skip_if
-    );
-
-    precondition_shorthand!(
-        /// Skips while the condition is false, aborting a running child or
-        /// retrying `on_start` hook if it turns false mid-activation.
-        while_true,
-        while_true
-    );
-
-    precondition_shorthand!(
-        /// Returns `Skipped` before ticking the child when the condition is false.
-        only_if,
-        only_if
-    );
-
-    /// Runs an `on_start` hook before the first child tick of each activation.
-    pub fn on_start<F>(
-        self,
-        hook: F,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next>
-    where
-        F: for<'a> FnMut(&mut Context<'a, W>) -> Status + Send + 'static,
-    {
-        self.precondition(Preconditions::new().on_start(hook), f)
-    }
-
     /// Runs the child with a deterministic probability.
     pub fn probability(
         self,
@@ -1213,7 +1141,7 @@ where
         })
     }
 
-    /// Cooldown after either completed status (`Success` or `Failure`), not `Skipped`.
+    /// Cooldown after any terminal status, whether success or failure.
     pub fn cooldown_on_any(
         self,
         duration: Duration,
@@ -1263,7 +1191,7 @@ where
     }
 
     /// Remaps each child status through the given success/failure/running
-    /// table; skipped results pass through unchanged; see [`StatusMap`].
+    /// table; see [`StatusMap`].
     pub fn status_map(
         self,
         success: Status,
@@ -1277,26 +1205,6 @@ where
                     .map_success(success)
                     .map_failure(failure)
                     .map_running(running),
-            )
-        })
-    }
-
-    /// Remaps every child status, including `Skipped`; see [`StatusMap`].
-    pub fn status_map_with_skipped(
-        self,
-        success: Status,
-        failure: Status,
-        running: Status,
-        skipped: Status,
-        f: impl FnOnce(BranchBuilder<W, Empty>) -> BranchBuilder<W, One>,
-    ) -> BehaviorTreeBuilder<W, S::Next> {
-        self.decorator(f, move |child| {
-            Box::new(
-                StatusMap::new(child)
-                    .map_success(success)
-                    .map_failure(failure)
-                    .map_running(running)
-                    .map_skipped(skipped),
             )
         })
     }

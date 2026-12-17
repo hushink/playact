@@ -15,8 +15,22 @@ use crate::node::{BoxedNode, Kind, Node, NodeId};
 /// Current structural snapshot format version.
 pub const SNAPSHOT_VERSION: u32 = 2;
 
+/// Legacy structural snapshot format accepted for reading.
+const LEGACY_SNAPSHOT_VERSION: u32 = 1;
+
 /// Current ID-keyed snapshot format version.
 pub const NODE_ID_SNAPSHOT_VERSION: u32 = 2;
+
+/// Legacy ID-keyed snapshot format accepted for reading.
+const LEGACY_NODE_ID_SNAPSHOT_VERSION: u32 = 1;
+
+pub(crate) fn is_supported_snapshot_version(version: u32) -> bool {
+    version == LEGACY_SNAPSHOT_VERSION || version == SNAPSHOT_VERSION
+}
+
+pub(crate) fn is_supported_node_id_snapshot_version(version: u32) -> bool {
+    version == LEGACY_NODE_ID_SNAPSHOT_VERSION || version == NODE_ID_SNAPSHOT_VERSION
+}
 
 /// A state snapshot of a behavior tree.
 ///
@@ -452,7 +466,7 @@ pub(crate) fn apply<W>(
     services: &mut [BoxedNode<W>],
     snapshot: &TreeSnapshot,
 ) -> Result<RestoredRunning, RestoreError> {
-    if snapshot.version != SNAPSHOT_VERSION {
+    if !is_supported_snapshot_version(snapshot.version) {
         return Err(RestoreError::UnsupportedVersion {
             found: snapshot.version,
             supported: SNAPSHOT_VERSION,
@@ -694,7 +708,7 @@ pub(crate) fn precheck_by_id<W>(
     snapshot: &NodeIdSnapshot,
     deny_unknown: bool,
 ) -> Result<(), NodeIdSnapshotError> {
-    if snapshot.version != NODE_ID_SNAPSHOT_VERSION {
+    if !is_supported_node_id_snapshot_version(snapshot.version) {
         return Err(NodeIdSnapshotError::UnsupportedVersion {
             found: snapshot.version,
             supported: NODE_ID_SNAPSHOT_VERSION,
@@ -763,7 +777,7 @@ fn apply_by_id_with_policy<W>(
     snapshot: &NodeIdSnapshot,
     deny_unknown: bool,
 ) -> Result<RestoredById, NodeIdSnapshotError> {
-    if snapshot.version != NODE_ID_SNAPSHOT_VERSION {
+    if !is_supported_node_id_snapshot_version(snapshot.version) {
         return Err(NodeIdSnapshotError::UnsupportedVersion {
             found: snapshot.version,
             supported: NODE_ID_SNAPSHOT_VERSION,

@@ -75,7 +75,6 @@ impl<W> Node<W> for Inverter<W> {
             Status::Success => Status::Failure,
             Status::Failure => Status::Success,
             Status::Running => Status::Running,
-            Status::Skipped => Status::Skipped,
         }
     }
 
@@ -142,7 +141,7 @@ impl<W> Node<W> for AlwaysSucceed<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         match ctx.tick_child(0, &mut self.child) {
             Status::Running => Status::Running,
-            Status::Success | Status::Failure | Status::Skipped => Status::Success,
+            Status::Success | Status::Failure => Status::Success,
         }
     }
 
@@ -207,7 +206,7 @@ impl<W> Node<W> for AlwaysFail<W> {
     fn tick(&mut self, ctx: &mut Context<'_, W>) -> Status {
         match ctx.tick_child(0, &mut self.child) {
             Status::Running => Status::Running,
-            Status::Success | Status::Failure | Status::Skipped => Status::Failure,
+            Status::Success | Status::Failure => Status::Failure,
         }
     }
 
@@ -332,12 +331,6 @@ impl<W> Node<W> for Repeat<W> {
                     self.done = 0;
                     return Status::Failure;
                 }
-                Status::Skipped => {
-                    self.child_running = false;
-                    self.done = 0;
-                    self.child.reset();
-                    return Status::Skipped;
-                }
                 Status::Running => {
                     self.child_running = true;
                     return Status::Running;
@@ -391,7 +384,11 @@ impl<W> Node<W> for Repeat<W> {
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((done, child_running)) = state::decode::<(usize, bool)>(bytes) else {
+        let (done, child_running) = if let Some(parsed) = state::decode::<(usize, bool)>(bytes) {
+            parsed
+        } else if let Some(done) = state::decode::<usize>(bytes) {
+            (done, false)
+        } else {
             return false;
         };
         if done > self.times.get() {
@@ -411,11 +408,14 @@ impl<W> Node<W> for Repeat<W> {
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((done, child_running, child)) =
-            state::decode::<(usize, bool, Option<Vec<u8>>)>(bytes)
-        else {
-            return false;
-        };
+        let (done, child_running, child) =
+            if let Some(parsed) = state::decode::<(usize, bool, Option<Vec<u8>>)>(bytes) {
+                parsed
+            } else if let Some((done, child)) = state::decode::<(usize, Option<Vec<u8>>)>(bytes) {
+                (done, false, child)
+            } else {
+                return false;
+            };
         if done > self.times.get() || !load_child_state(&mut self.child, child) {
             return false;
         }
@@ -477,12 +477,6 @@ impl<W> Node<W> for Retry<W> {
                 self.attempts = 0;
                 self.child_running = false;
                 Status::Success
-            }
-            Status::Skipped => {
-                self.child_running = false;
-                self.attempts = 0;
-                self.child.reset();
-                Status::Skipped
             }
             Status::Running => Status::Running,
             Status::Failure => {
@@ -615,11 +609,6 @@ impl<W> Node<W> for UntilSuccess<W> {
                 self.child_running = false;
                 Status::Success
             }
-            Status::Skipped => {
-                self.child_running = false;
-                self.child.reset();
-                Status::Skipped
-            }
             Status::Failure | Status::Running => Status::Running,
         }
     }
@@ -717,11 +706,6 @@ impl<W> Node<W> for UntilFailure<W> {
             Status::Failure => {
                 self.child_running = false;
                 Status::Success
-            }
-            Status::Skipped => {
-                self.child_running = false;
-                self.child.reset();
-                Status::Skipped
             }
             Status::Success | Status::Running => Status::Running,
         }
@@ -1005,10 +989,6 @@ impl<W> Node<W> for While<W> {
         match status {
             Status::Failure => Status::Failure,
             Status::Running => Status::Running,
-            Status::Skipped => {
-                self.child.reset();
-                Status::Skipped
-            }
             Status::Success => Status::Running,
         }
     }
@@ -1092,8 +1072,7 @@ pub enum CooldownTrigger {
     Success,
     /// Start cooldown after `Failure`.
     Failure,
-    /// Start cooldown after either completed status (`Success` or `Failure`).
-    /// `Skipped` does not trigger a cooldown.
+    /// Start cooldown after any terminal status.
     Any,
 }
 
@@ -1112,7 +1091,7 @@ impl CooldownTrigger {
         match self {
             Self::Success => status.is_success(),
             Self::Failure => status.is_failure(),
-            Self::Any => status.is_completed(),
+            Self::Any => status.is_terminal(),
         }
     }
 }
@@ -1121,8 +1100,7 @@ impl CooldownTrigger {
 /// Failure without ticking the child.
 ///
 /// By default the cooldown starts after the child succeeds. Use
-/// [`Cooldown::with_trigger`] to start it after failure or either completed
-/// status (`Success`/`Failure`); skipped results do not trigger a cooldown.
+/// [`Cooldown::with_trigger`] to start it after failure or any terminal status.
 /// The cooldown is per activation: when the engine abandons a Running subtree it
 /// calls `abort → reset`, which clears the timer, matching [`Limiter`]. Store
 /// the timestamp in a blackboard slot if it must survive preemption.
@@ -1446,7 +1424,7 @@ impl<W> Node<W> for Limiter<W> {
         }
 
         let status = ctx.tick_child(0, &mut self.child);
-        if status.is_completed() {
+        if status.is_terminal() {
             self.used += 1;
         }
         status
@@ -1688,7 +1666,7 @@ impl<W> Node<W> for Throttle<W> {
         }
 
         let status = ctx.tick_child(0, &mut self.child);
-        if status.is_completed() {
+        if status.is_terminal() {
             self.used += 1;
         }
         status
@@ -2688,13 +2666,6 @@ impl<W> Node<W> for RetryBackoff<W> {
                 self.child_running = false;
                 Status::Success
             }
-            Status::Skipped => {
-                self.child_running = false;
-                self.attempts = 0;
-                self.next_ready = None;
-                self.child.reset();
-                Status::Skipped
-            }
             Status::Running => Status::Running,
             Status::Failure => {
                 self.child_running = false;
@@ -2866,9 +2837,6 @@ impl<W> Node<W> for RunOnce<W> {
         let status = ctx.tick_child(0, &mut self.child);
         if status.is_running() {
             self.child_running = true;
-        } else if status.is_skipped() {
-            self.child_running = false;
-            self.child.reset();
         } else {
             self.cached = Some(status);
             self.child_running = false;
@@ -3102,11 +3070,6 @@ impl<W> Node<W> for EntryAction<W> {
                     self.active = false;
                     self.entry.reset();
                     return Status::Failure;
-                }
-                Status::Skipped => {
-                    self.active = false;
-                    self.entry.reset();
-                    return Status::Skipped;
                 }
                 Status::Running => return Status::Running,
                 Status::Success => {
@@ -3423,18 +3386,16 @@ impl<W> Node<W> for ExitAction<W> {
 
 /// Remaps each child status through a configurable table.
 ///
-/// By default all four statuses map to themselves. `map_success`,
-/// `map_failure`, `map_running`, and `map_skipped` change the returned status.
-/// When a running child is mapped to a terminal status, the child is aborted
-/// and reset before the mapped status is returned so it starts fresh on the
-/// next activation.
+/// By default all three statuses map to themselves. `map_success`,
+/// `map_failure`, and `map_running` change the returned status. When a running
+/// child is mapped to a terminal status, the child is aborted and reset before
+/// the mapped status is returned so it starts fresh on the next activation.
 pub struct StatusMap<W> {
     name: String,
     child: BoxedNode<W>,
     success: Status,
     failure: Status,
     running: Status,
-    skipped: Status,
     child_running: bool,
 }
 
@@ -3448,7 +3409,6 @@ impl<W> StatusMap<W> {
             success: Status::Success,
             failure: Status::Failure,
             running: Status::Running,
-            skipped: Status::Skipped,
             child_running: false,
         }
     }
@@ -3474,13 +3434,6 @@ impl<W> StatusMap<W> {
         self
     }
 
-    /// Sets the status returned when the child is skipped.
-    #[must_use]
-    pub fn map_skipped(mut self, status: Status) -> Self {
-        self.skipped = status;
-        self
-    }
-
     /// Overrides the display name.
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -3496,7 +3449,6 @@ impl<W> Node<W> for StatusMap<W> {
             Status::Success => self.success,
             Status::Failure => self.failure,
             Status::Running => self.running,
-            Status::Skipped => self.skipped,
         };
         if raw.is_running() {
             if mapped.is_running() {
@@ -3536,7 +3488,6 @@ impl<W> Node<W> for StatusMap<W> {
             (String::from("success"), alloc::format!("{}", self.success)),
             (String::from("failure"), alloc::format!("{}", self.failure)),
             (String::from("running"), alloc::format!("{}", self.running)),
-            (String::from("skipped"), alloc::format!("{}", self.skipped)),
         ]
     }
 

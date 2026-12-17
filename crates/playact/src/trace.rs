@@ -30,8 +30,6 @@ pub enum AbortReason {
     Changed,
     /// A status-mapping decorator turned a running child into a terminal result.
     Mapped,
-    /// A running node's `while_true` precondition became false.
-    Precondition,
 }
 
 impl fmt::Display for AbortReason {
@@ -44,7 +42,6 @@ impl fmt::Display for AbortReason {
             Self::TreeAbort => "tree_abort",
             Self::Changed => "changed",
             Self::Mapped => "mapped",
-            Self::Precondition => "precondition",
         })
     }
 }
@@ -62,9 +59,6 @@ pub const ENTRY_HOOK_PATH_INDEX: usize = usize::MAX - 1;
 
 /// Path segment used for an `ExitAction` hook node in trace events.
 pub const EXIT_HOOK_PATH_INDEX: usize = usize::MAX - 2;
-
-/// Path segment used for a `PreconditionedNode` `on_start` hook node in trace events.
-pub const PRECONDITION_HOOK_PATH_INDEX: usize = usize::MAX - 3;
 
 /// A node-level trace event.
 ///

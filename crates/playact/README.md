@@ -76,102 +76,15 @@ fn main() -> Result<(), BuildError> {
 ### Status
 
 ```rust
-#[non_exhaustive]
 pub enum Status {
     Success,
     Failure,
     Running,
-    Skipped,
 }
 ```
 
 `Status` is the only control-flow protocol between nodes. Business errors are
 mapped to `Failure` by the action; diagnostics belong in a `Tracer`.
-
-- `Skipped` means a node produced neither `Success` nor `Failure`, for example
-  when a precondition skipped it or `while_true` aborted a `Running` child. It is
-  neither success nor failure: `is_completed()` is true only for
-  `Success`/`Failure`, while `is_terminal()` is true for success, failure, and
-  skipped.
-- `Idle` is a lifecycle state (not started or halted), represented by
-  `Option<Status>` / node state; `tick()` never returns `Idle`.
-- Composite semantics for `Skipped`:
-  - `Sequence` / `ReactiveSequence`: skip the child and continue; all children
-    skipped returns `Skipped`.
-  - `Selector` / `ReactiveSelector`: skip the branch and try the next one; all
-    branches skipped returns `Skipped`, otherwise `Failure`.
-  - `Parallel` / `MemParallel` / `AsyncParallel`: skipped results do not count as
-    failures; all skipped returns `Skipped`; with `Threshold::All`, skipped
-    children count as satisfied success slots.
-  - `After`: skipped children do not block later ordered successes; all skipped
-    returns `Skipped`.
-  - `SimpleParallel`, `Race`, async variants, random selectors, and weighted
-    selectors propagate `Skipped` as documented in the API guide.
-- Decorators: `Inverter` propagates `Skipped`; `Repeat`/`Retry`/`Until*` propagate
-  it without counting an attempt; `RunOnce` does not cache it; `Limiter`,
-  `Throttle`, and `Cooldown` do not consume quota or trigger on it; `StatusMap`
-  maps it through `map_skipped` (builder `.status_map_with_skipped`, config
-  `"skipped"`).
-- `Condition` still returns `Success`/`Failure`; `Guard` and `While` keep their
-  existing failure/success semantics. Use preconditions when skip semantics are
-  intended.
-
-### Preconditions
-
-`Preconditions` + `PreconditionedNode` implement BehaviorTree.CPP 4.x-style
-preconditions before a node ticks:
-
-| Predicate | Behaviour |
-|---|---|
-| `failure_if` | return `Failure` immediately when true |
-| `success_if` | return `Success` immediately when true |
-| `skip_if` | return `Skipped` when true |
-| `while_true` | `Skipped` when false before start; aborts a Running child (or retrying `on_start` hook) with `AbortReason::Precondition` and returns `Skipped` when it turns false |
-| `only_if` | return `Skipped` when false |
-| `on_start` | run a hook before the first child tick of each activation (`Success` proceeds, `Running` retries, `Failure`/`Skipped` stop) |
-
-Preconditions are evaluated in that order. Except for `while_true`, they are only
-evaluated when the node is idle/skipped; `while_true` is also re-evaluated while
-an `on_start` hook is retrying. The wrapper is transparent to `describe()`, trace
-paths, children, and ids. Snapshots also store the wrapper's activation state, so
-restoring requires the same preconditioned structure; wrapped and unwrapped
-snapshots are not interchangeable. Configured `on_start` node hooks are traced
-under `trace::PRECONDITION_HOOK_PATH_INDEX`.
-
-```rust
-let mut tree = BehaviorTreeBuilder::<World>::new("attack")
-    .precondition(
-        Preconditions::new()
-            .failure_if(|ctx| ctx.world_ref().stunned)
-            .while_true(|ctx| ctx.world_ref().target_visible),
-        |b| b.action("strike", |_| Status::Success),
-    )
-    .build()?;
-
-// Convenience methods exist for a single predicate:
-let tree = BehaviorTreeBuilder::<World>::new("patrol")
-    .skip_if(|ctx| ctx.world_ref().in_combat, |b| {
-        b.action("patrol", |_| Status::Success)
-    })
-    .build()?;
-```
-
-Configuration uses a `preconditioned` wrapper whose predicate fields accept
-either an inline boolean expression string or `{ "condition": "name", "params": ... }`;
-`on_start` accepts an expression script string or `{ "action": "name", "params": ... }`:
-
-```json
-{
-  "type": "preconditioned",
-  "skip_if": "combat.hp < 30",
-  "while_true": {"condition": "target_visible", "params": {"range": 10}},
-  "on_start": {"action": "play_alert"},
-  "child": {"type": "action", "name": "attack"}
-}
-```
-
-Expression precondition evaluation errors are reported through the tracer and
-fail closed to `Failure`; they never silently become `Skipped`.
 
 ### Node
 
@@ -351,26 +264,17 @@ Key details:
 
 - `Cooldown` starts after the child succeeds by default; `CooldownTrigger::Failure` /
   `Any` (builder `.cooldown_on_failure` / `.cooldown_on_any` or config `trigger`)
-  selects other completed triggers. `Any` matches only `Success`/`Failure`;
-  `Skipped` does not trigger cooldown.
-- `Inverter` passes `Skipped` through unchanged; `AlwaysSucceed`/`AlwaysFail` map
-  `Skipped` to `Success`/`Failure` respectively.
-- `Repeat`, `Retry`, and `RetryBackoff` propagate `Skipped` immediately without
-  counting an attempt and reset the child; `UntilSuccess`/`UntilFailure` also
-  propagate `Skipped`.
+  selects other terminal triggers.
 - `Timeout` times only Running children; `duration = 0` fails on the first tick without
   ticking the child.
 - `Delay` waits virtual time before the child's first tick; `RetryBackoff` retries with
-  exponential virtual-time backoff; `RunOnce` caches the terminal result until reset
-  (but never caches `Skipped`).
+  exponential virtual-time backoff; `RunOnce` caches the terminal result until reset.
 - `EntryAction` runs a hook before the child's first tick per activation (`Running`
-  retries the hook, `Failure`/`Skipped` skips the child); `ExitAction` runs its hook when the child
+  retries the hook, `Failure` skips the child); `ExitAction` runs its hook when the child
   terminates or is aborted (its status is ignored). Hooks built from real nodes are traced
-  with `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`; configured
-  `PreconditionedNode` `on_start` hooks use `trace::PRECONDITION_HOOK_PATH_INDEX`.
-- `StatusMap` remaps Success/Failure/Running/Skipped to configured statuses; mapping a
-  Running child to a terminal status (including `Skipped`) aborts and resets the child
-  first. Use `.status_map_with_skipped(...)` / `.map_skipped(...)` or config `"skipped"`.
+  with `trace::ENTRY_HOOK_PATH_INDEX` / `trace::EXIT_HOOK_PATH_INDEX`.
+- `StatusMap` remaps Success/Failure/Running to configured statuses; mapping a Running
+  child to a terminal status aborts and resets the child first.
 - `OnChange`, `OnConditionChange`, `OnEvent`, `OnBroadcastEvent`, and
   `OnAnyBroadcastEvent` abort a Running child when their watched source changes.
 - `Retry`, `UntilSuccess`, and `UntilFailure` make at most one attempt per tick.
@@ -378,9 +282,7 @@ Key details:
   consumes the tree-wide tick step budget (`BehaviorTree::with_step_budget`);
   nested `Repeat` nodes therefore share one bound instead of multiplying.
 - `Limiter` is a per-activation quota; it resets on global reset and on `abort → reset`.
-  `Skipped` results do not consume quota.
-- `Throttle` limits completed results per time window; `Running` and `Skipped` do not
-  consume quota.
+- `Throttle` limits terminal results per time window; `Running` does not consume quota.
 - `Cooldown` and `Throttle` state is per activation: the engine's
   `abort → reset` on preemption clears it, like `Limiter`. Keep the timestamp or
   window in a blackboard slot if it must survive preemption.
@@ -1243,11 +1145,6 @@ pub trait AsyncTask: Send {
 }
 ```
 
-`AsyncTask::poll()` may return `Skipped`; async composites follow the same
-sequence/fallback/parallel/race tables as their synchronous counterparts and
-propagate `Skipped` when all tasks are skipped. `Skipped` outcomes are persisted
-in async-composite snapshots.
-
 `AsyncAction` polls once per tick and cancels on preemption. Two adapters ship built in:
 
 ```rust
@@ -1362,12 +1259,11 @@ let tree = playact::bt!(World, "player", reactive_selector {
 The DSL covers sequences, selectors, random/weighted/utility selection, `parallel`,
 `mem_parallel`, `race`, `after`, `simple_parallel`, `if_then_else`, `switch`,
 decorators (including observers, filters, cooldowns, delays, hooks, status maps, and
-guards), preconditions (`precondition`, `failure_if`, `success_if`, `skip_if`,
-`while_true`, `only_if`, `on_start`), `action`, `condition`, `try_action`,
-`async_*` nodes, expression nodes, events, commands, `wait*`, `set_value`, `subtree`,
-and `raw(expression)`. Unknown node names report the nearest known keyword; wrong
-child counts report the actual count. The macro still goes through the typestate
-builder, so child-count mistakes are compile errors.
+guards), `action`, `condition`, `try_action`, `async_*` nodes, expression nodes,
+events, commands, `wait*`, `set_value`, `subtree`, and `raw(expression)`. Unknown
+node names report the nearest known keyword; wrong child counts report the actual
+count. The macro still goes through the typestate builder, so child-count mistakes
+are compile errors.
 
 ### Deriving blackboard state
 
@@ -1494,7 +1390,6 @@ cargo check -p playact --no-default-features --target thumbv7em-none-eabihf --li
 
 ```text
 cargo run -p playact --example first_tree
-cargo run -p playact --example skip_and_guard
 cargo run -p playact --example battle_ai
 cargo run -p playact --example battle_ai_config --features config
 cargo run -p playact --example battle_ai_showcase --features hot-reload
@@ -1508,8 +1403,6 @@ cargo run -p playact --example config_lint --features config,schema,toml,yaml,ro
 
 - `first_tree`: the smallest complete tree from the onboarding guide: a
   ReactiveSelector that heals, attacks, then idles.
-- `skip_and_guard`: compares `Status::Skipped` with `Guard`, `While`,
-  `Condition`, `only_if`, `while_true`, `on_start`, and `StatusMap` remapping.
 - `battle_ai`: deterministic 1D duel between a player and three goblins. Shows
   ReactiveSelector interrupts, Cooldown, Timeout, Inverter, Tracer, abort cleanup,
   and CommandBuffer/Executor separation.

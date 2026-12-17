@@ -1,14 +1,11 @@
 //! playact: a type-safe behavior tree engine for game automation.
 //!
-//! The engine knows only four things:
+//! The engine knows only three things:
 //!
-//! - [`Status`]: `Success` / `Failure` / `Running` / `Skipped`, the only
-//!   control-flow protocol between nodes (`Idle` is a lifecycle state, not a
-//!   tick return value);
+//! - [`Status`]: `Success` / `Failure` / `Running`, the only control-flow protocol
+//!   between nodes;
 //! - [`Node`]: every node implements `tick(&mut Context<W>) -> Status`;
-//! - [`Context`]: a borrowed world, a type-safe [`Blackboard`], and [`Time`];
-//! - [`Preconditions`]: optional BehaviorTree.CPP-style preconditions that can
-//!   skip a node or short-circuit it before ticking.
+//! - [`Context`]: a borrowed world, a type-safe [`Blackboard`], and [`Time`].
 //!
 //! # Quick start
 //!
@@ -167,7 +164,6 @@ pub mod node;
 pub mod parallel;
 #[cfg(feature = "blackboard-serde")]
 pub mod persistence;
-pub mod precondition;
 pub mod random;
 pub mod reload;
 #[cfg(feature = "remote-config")]
@@ -241,7 +237,6 @@ pub use parallel::{ParallelRunner, tick_many};
 pub use persistence::{
     BLACKBOARD_SNAPSHOT_VERSION, BlackboardCodec, BlackboardCodecError, Checkpoint, CheckpointError,
 };
-pub use precondition::{PreconditionedNode, Preconditions};
 pub use random::derive_seed;
 pub use reload::ReloadReport;
 #[cfg(feature = "remote-config")]
@@ -316,17 +311,17 @@ pub mod prelude {
         KeySpec, Kind, Limiter, Log, LogLevel, MAX_REPEAT_STEPS_PER_TICK, MemParallel, MovedNode,
         MultiTracer, NODE_ID_SNAPSHOT_VERSION, Node, NodeId, NodeIdSnapshot, NodeIdSnapshotDiff,
         NodeIdSnapshotError, NodePath, Noop, OnAnyBroadcastEvent, OnBroadcastEvent, OnChange,
-        OnConditionChange, OnEvent, Parallel, PreconditionedNode, Preconditions, Probability,
-        PublishBroadcastEvent, Race, RandomSelector, RandomSequence, ReactiveSelector,
-        ReactiveSequence, ReloadReport, RenamedNode, Repeat, RestoreError, Retry, RetryBackoff,
-        RunOnce, SNAPSHOT_VERSION, SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence,
-        SetValue, SimpleParallel, Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot,
-        Succeed, Switch, Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout,
-        TraceEvent, Tracer, TreeDescription, TreeDiff, TreeSnapshot, TreeSnapshotDiff, TryAction,
-        UntilFailure, UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait,
-        WaitForAnyBroadcastEvent, WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent,
-        WaitForKeyChange, WaitUntil, WakeHint, WeightedChild, WeightedRandomSelector,
-        WeightedRandomSequence, While, compile, compile_script,
+        OnConditionChange, OnEvent, Parallel, Probability, PublishBroadcastEvent, Race,
+        RandomSelector, RandomSequence, ReactiveSelector, ReactiveSequence, ReloadReport,
+        RenamedNode, Repeat, RestoreError, Retry, RetryBackoff, RunOnce, SNAPSHOT_VERSION,
+        SampledTracer, ScopedKeySpec, ScopedSubtree, Selector, Sequence, SetValue, SimpleParallel,
+        Status, StatusMap, SubtreeContract, SubtreeFactory, SubtreeSlot, Succeed, Switch,
+        Threshold, Throttle, TickSchedule, TickScheduler, Time, Timeout, TraceEvent, Tracer,
+        TreeDescription, TreeDiff, TreeSnapshot, TreeSnapshotDiff, TryAction, UntilFailure,
+        UntilSuccess, UtilityChild, UtilityCurve, UtilitySelector, Wait, WaitForAnyBroadcastEvent,
+        WaitForAnyEvent, WaitForBroadcastEvent, WaitForEvent, WaitForKeyChange, WaitUntil,
+        WakeHint, WeightedChild, WeightedRandomSelector, WeightedRandomSequence, While, compile,
+        compile_script,
     };
     #[cfg(feature = "std")]
     pub use crate::{

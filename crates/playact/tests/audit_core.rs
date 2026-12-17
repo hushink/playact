@@ -195,23 +195,6 @@ fn init_bounded_keeps_existing_subscription_sequence() {
     }
 }
 
-#[cfg(feature = "test-util")]
-#[test]
-fn test_driver_run_until_terminal_stops_on_skipped() {
-    use playact::testing::TestDriver;
-
-    let tree = BehaviorTreeBuilder::<()>::new("skip")
-        .action("skip", |_| Status::Skipped)
-        .build()
-        .expect("tree");
-    let mut driver = TestDriver::new(tree, ());
-    assert_eq!(
-        driver.run_until_terminal(5),
-        Some((1, Status::Skipped)),
-        "Skipped is a terminal status and must stop the driver"
-    );
-}
-
 #[test]
 fn abort_after_restore_resets_restored_running_root() {
     let mut original = BehaviorTreeBuilder::<()>::new("restore_abort")

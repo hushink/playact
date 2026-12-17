@@ -399,8 +399,7 @@ Compact examples:
 | `run_once` | `child` | `name` | runs the child once and caches its terminal status until reset |
 | `entry_action` | `action`, `child` | `name`, `params` (`null`) | runs a registered action before the child's first tick per activation |
 | `exit_action` | `action`, `child` | `name`, `params` (`null`) | runs a registered action when the child terminates or is aborted |
-| `status_map` | `child` | `name`, `success`, `failure`, `running`, `skipped` | remaps child statuses (`success`/`failure`/`running`/`skipped`, default identity) |
-| `preconditioned` | `child` | `name`, `failure_if`, `success_if`, `skip_if`, `while_true`, `only_if`, `on_start` | BehaviorTree.CPP 4.x preconditions; order is `failure_if → success_if → skip_if → while_true → only_if → on_start` |
+| `status_map` | `child` | `name`, `success`, `failure`, `running` | remaps child statuses (`success`/`failure`/`running`, default identity) |
 | `cooldown` | `duration_ms`, `child` | `name`, `trigger` (`success`; `failure`/`any`) | cooldown after the trigger status |
 | `timeout` | `duration_ms`, `child` | `name` | virtual-time timeout |
 | `limiter` | `max` (`> 0`), `child` | `name` | terminal-result quota |
@@ -426,32 +425,7 @@ Compact examples:
 ```
 
 `guard`, `while`, and `if_then_else` accept predicates registered through
-`NodeRegistry::predicate` or `NodeRegistry::condition`. They retain their
-original semantics (a false guard/while condition fails rather than skips).
-
-`preconditioned` predicate fields (`failure_if`, `success_if`, `skip_if`,
-`while_true`, `only_if`) accept either an inline boolean expression string or
-`{"condition": "name", "params": {...}}` referencing a registered
-`condition`/`predicate`; the expression must have boolean type. `on_start`
-accepts an inline expression-script string or
-`{"action": "name", "params": {...}}` referencing a registered action. `Running`
-from `on_start` retries the hook on the next tick; `Failure`/`Skipped` ends the
-activation without ticking the child. `while_true` is also re-evaluated while an
-`on_start` hook retries; a false result aborts the hook and returns `Skipped`.
-Build errors are reported with the field
-path (for example `root.only_if`), and expression evaluation errors are
-reported through the context error channel and fail closed as `Failure`, never
-as `Skipped`.
-
-```json
-{
-  "type": "preconditioned",
-  "only_if": {"condition": "enemy_near"},
-  "while_true": "combat.hp > 0",
-  "on_start": "combat.phase = 2;",
-  "child": {"type": "action", "name": "attack"}
-}
-```
+`NodeRegistry::predicate` or `NodeRegistry::condition`.
 
 ## Leaves
 
@@ -499,8 +473,7 @@ as `Skipped`.
 {"type": "after", "children": [{"type": "succeed"}, {"type": "succeed"}]}
 {"type": "cooldown", "duration_ms": 1000, "trigger": "failure", "child": {"type": "action", "name": "attack"}}
 {"type": "entry_action", "action": "enter", "child": {"type": "succeed"}}
-{"type": "status_map", "success": "failure", "skipped": "success", "child": {"type": "action", "name": "probe"}}
-{"type": "preconditioned", "skip_if": {"condition": "enemy_near"}, "child": {"type": "action", "name": "attack"}}
+{"type": "status_map", "success": "failure", "child": {"type": "action", "name": "probe"}}
 {"type": "on_any_broadcast_event", "events": ["combat.hit", "combat.stun"], "child": {"type": "always_running"}}
 {"type": "wait_for_any_broadcast_event", "events": ["combat.hit", "combat.stun"]}
 {"type": "expr_script", "script": "if (combat.hp < 30) { combat.hp = clamp(combat.hp + 20, 0, 100); }"}

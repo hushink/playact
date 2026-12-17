@@ -358,8 +358,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 | `run_once` | `child` | `name` | 运行子节点一次并缓存终态直到 reset |
 | `entry_action` | `action`、`child` | `name`、`params`（`null`） | 每次激活首次 tick 子节点前运行注册 action |
 | `exit_action` | `action`、`child` | `name`、`params`（`null`） | 子节点终态或 abort 时运行注册 action |
-| `status_map` | `child` | `name`、`success`、`failure`、`running`、`skipped` | 重映射子节点状态（`success`/`failure`/`running`/`skipped`，默认不变） |
-| `preconditioned` | `child` | `name`、`failure_if`、`success_if`、`skip_if`、`while_true`、`only_if`、`on_start` | BehaviorTree.CPP 4.x 前置条件；顺序为 `failure_if → success_if → skip_if → while_true → only_if → on_start` |
+| `status_map` | `child` | `name`、`success`、`failure`、`running` | 重映射子节点状态（`success`/`failure`/`running`，默认不变） |
 | `cooldown` | `duration_ms`、`child` | `name`、`trigger`（`success`；`failure`/`any`） | 按触发状态进入冷却 |
 | `timeout` | `duration_ms`、`child` | `name` | 虚拟时间超时 |
 | `limiter` | `max`（`> 0`）、`child` | `name` | 终态次数配额 |
@@ -385,28 +384,7 @@ cargo run -p playact-cli -- migrate --explain --json --manifest migrations.json
 ```
 
 `guard`、`while`、`if_then_else` 使用 `NodeRegistry::predicate` 或
-`NodeRegistry::condition` 注册的谓词，并保持原有语义（guard/while 条件为假时
-失败而不是跳过）。
-
-`preconditioned` 的谓词字段（`failure_if`、`success_if`、`skip_if`、
-`while_true`、`only_if`）可写内联布尔表达式字符串，或
-`{"condition": "name", "params": {...}}` 引用已注册的
-`condition`/`predicate`；表达式结果必须为布尔类型。`on_start` 可写内联表达式
-脚本字符串，或 `{"action": "name", "params": {...}}` 引用已注册 action。
-`on_start` 返回 `Running` 时下一帧重试钩子，`Failure`/`Skipped` 时结束激活且不
-tick 子节点；`on_start` 钩子重试期间也会重新求值 `while_true`，为假时 abort 钩子
-并返回 `Skipped`。构建错误会带字段路径（如 `root.only_if`）；表达式求值错误会通过
-context 错误通道上报并按 `Failure` fail-closed，绝不会静默变成 `Skipped`。
-
-```json
-{
-  "type": "preconditioned",
-  "only_if": {"condition": "enemy_near"},
-  "while_true": "combat.hp > 0",
-  "on_start": "combat.phase = 2;",
-  "child": {"type": "action", "name": "attack"}
-}
-```
+`NodeRegistry::condition` 注册的谓词。
 
 ## 叶子节点
 
@@ -454,8 +432,7 @@ context 错误通道上报并按 `Failure` fail-closed，绝不会静默变成 `
 {"type": "after", "children": [{"type": "succeed"}, {"type": "succeed"}]}
 {"type": "cooldown", "duration_ms": 1000, "trigger": "failure", "child": {"type": "action", "name": "attack"}}
 {"type": "entry_action", "action": "enter", "child": {"type": "succeed"}}
-{"type": "status_map", "success": "failure", "skipped": "success", "child": {"type": "action", "name": "probe"}}
-{"type": "preconditioned", "skip_if": {"condition": "enemy_near"}, "child": {"type": "action", "name": "attack"}}
+{"type": "status_map", "success": "failure", "child": {"type": "action", "name": "probe"}}
 {"type": "on_any_broadcast_event", "events": ["combat.hit", "combat.stun"], "child": {"type": "always_running"}}
 {"type": "wait_for_any_broadcast_event", "events": ["combat.hit", "combat.stun"]}
 {"type": "expr_script", "script": "if (combat.hp < 30) { combat.hp = clamp(combat.hp + 20, 0, 100); }"}
