@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/hushink/playact/compare/playact-v0.5.0...playact-v0.5.1) - 2026-12-17
+
+### Fixed
+
+- *(state)* persist blackboard key versions/revisions in checkpoint version 2
+  (legacy version 1 still accepted), reject out-of-range restored metadata, and
+  skip no-op value writes
+- *(snapshot)* encode restored running state for roots and services so abort
+  reaches restored work; accept legacy snapshot version 1
+- *(nodes)* patch restored state for Repeat, ScopedSubtree, RetryBackoff,
+  RunOnce, random/weighted selectors and sequences, MemParallel, event
+  wrappers, and action hooks
+- *(hot-reload)* detect root stamp/content changes without notify events, keep
+  watched missing/oversized includes, and stop retrying failed builds
+- *(async)* make timeout waits robust to spurious wakeups and maximum
+  durations; notify wakers on task panic/abort
+- *(config)* reject trailing JSON, invalid service timings, alias cycles and
+  key/alias collisions, and count synthesized entry/exit action nodes against
+  build limits
+- *(security)* redact remote-config URLs in HTTP errors, sanitize CLI output,
+  bound CLI file reads and include graphs, and refuse to write through symlinks
+- *(inspector)* bound poll time across connections and compare auth tokens
+  with blockwise constant-time logic
+- *(blackboard)* add tracked `Blackboard::modify` and guard revision increments
+  against overflow
+
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 
 ### Added

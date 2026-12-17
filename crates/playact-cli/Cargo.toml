@@ -20,7 +20,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-playact = { version = "0.5.0", path = "../playact", features = ["config", "schema", "toml", "yaml", "ron", "trace-record", "trace-serde"] }
+playact = { version = "0.5.1", path = "../playact", features = ["config", "schema", "toml", "yaml", "ron", "trace-record", "trace-serde"] }
 jsonschema = { workspace = true }
 ron = { workspace = true }
 schemars = { workspace = true }

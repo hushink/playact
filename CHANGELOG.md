@@ -8,6 +8,15 @@ release branches.
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/hushink/playact/compare/playact-v0.5.0...playact-v0.5.1) - 2026-12-17
+
+### Fixed
+
+- Restore the 0.5 series API on the 0.5 line after 0.6.0 and port the
+  skip/precondition-independent audit fixes: snapshot/checkpoint validation,
+  restored-running cleanup, hot-reload/watch improvements, async wake safety,
+  CLI input limits and symlink-safe output, and terminal output sanitization.
+
 ## [0.5.0](https://github.com/hushink/playact/compare/playact-v0.4.0...playact-v0.5.0) - 2026-12-15
 
 ### Added
