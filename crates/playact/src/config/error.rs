@@ -350,6 +350,13 @@ pub enum RegistryError {
         /// Schema being attached, such as `params`.
         target: &'static str,
     },
+    /// A key alias would form a cycle.
+    AliasCycle {
+        /// The alias being registered.
+        alias: String,
+        /// The target the alias points to.
+        target: String,
+    },
 }
 
 impl fmt::Display for RegistryError {
@@ -369,6 +376,9 @@ impl fmt::Display for RegistryError {
                     f,
                     "the {category} category does not support a {target} schema"
                 )
+            }
+            Self::AliasCycle { alias, target } => {
+                write!(f, "key alias `{alias}` -> `{target}` would form a cycle")
             }
         }
     }

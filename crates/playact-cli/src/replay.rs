@@ -2,14 +2,13 @@
 
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
 use std::path::PathBuf;
 
 use playact::{TraceDiff, TraceRecorder};
 use serde::Serialize;
 
 use crate::Outcome;
-use crate::lint::display_path;
+use crate::lint::{display_path, read_limited_string};
 
 pub(crate) const REPLAY_USAGE: &str = "\
 usage: playact replay [--json] EXPECTED ACTUAL
@@ -57,9 +56,9 @@ pub(crate) fn replay_command(arguments: Vec<OsString>) -> Result<Outcome, Box<dy
         return Err(String::from("replay requires EXPECTED and ACTUAL trace files").into());
     }
 
-    let expected_text = fs::read_to_string(&paths[0])
+    let expected_text = read_limited_string(&paths[0])
         .map_err(|error| format!("read `{}`: {error}", display_path(&paths[0])))?;
-    let actual_text = fs::read_to_string(&paths[1])
+    let actual_text = read_limited_string(&paths[1])
         .map_err(|error| format!("read `{}`: {error}", display_path(&paths[1])))?;
     let expected = TraceRecorder::from_json(&expected_text)
         .map_err(|error| format!("parse `{}`: {error}", display_path(&paths[0])))?;

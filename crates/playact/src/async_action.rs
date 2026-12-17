@@ -93,7 +93,7 @@ use crate::error::BuildError;
 use crate::leaf::StateHooks;
 use crate::node::{Kind, Node};
 use crate::snapshot::state;
-use crate::status::Status;
+use crate::status::{Status, status_from_state_byte, status_to_state_byte};
 use crate::time::Time;
 
 const ASYNC_STATE_MAGIC: &[u8; 4] = b"PAAS";
@@ -208,20 +208,35 @@ impl CancellationToken {
     ///
     /// Returns `true` when the token is cancelled, `false` on timeout.
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let cancelled = self
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        let mut cancelled = self
             .inner
             .cancelled
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if *cancelled {
-            return true;
+        loop {
+            if *cancelled {
+                return true;
+            }
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, _) = self
+                    .inner
+                    .wake
+                    .wait_timeout(cancelled, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                cancelled = next;
+            } else {
+                cancelled = self
+                    .inner
+                    .wake
+                    .wait(cancelled)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
         }
-        let (cancelled, _) = self
-            .inner
-            .wake
-            .wait_timeout(cancelled, timeout)
-            .unwrap_or_else(|poison| poison.into_inner());
-        *cancelled
     }
 }
 
@@ -295,11 +310,14 @@ impl ThreadTask {
         let token = cancel.clone();
         let job_wake = wake.clone();
         let job: Job = Box::new(move || {
-            let status = if token.is_cancelled() {
-                Status::Failure
-            } else {
-                work(token)
-            };
+            let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                if token.is_cancelled() {
+                    Status::Failure
+                } else {
+                    work(token)
+                }
+            }))
+            .unwrap_or(Status::Failure);
             let _ = sender.send(status);
             if let Some(wake) = &job_wake {
                 wake();
@@ -335,6 +353,36 @@ impl AsyncTask for ThreadTask {
 impl Drop for ThreadTask {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[cfg(feature = "tokio")]
+struct TaskCompletion {
+    sender: Option<tokio::sync::oneshot::Sender<Status>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(feature = "tokio")]
+impl TaskCompletion {
+    fn send(mut self, status: Status) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(status);
+        }
+        self.wake_now();
+    }
+
+    fn wake_now(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            wake();
+        }
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl Drop for TaskCompletion {
+    fn drop(&mut self) {
+        self.sender.take();
+        self.wake_now();
     }
 }
 
@@ -401,12 +449,13 @@ impl TokioTask {
     {
         let event_driven = wake.is_some();
         let (sender, result) = tokio::sync::oneshot::channel();
+        let completion = TaskCompletion {
+            sender: Some(sender),
+            wake,
+        };
         let join = handle.spawn(async move {
             let status = future.await;
-            let _ = sender.send(status);
-            if let Some(wake) = wake {
-                wake();
-            }
+            completion.send(status);
         });
 
         Self {
@@ -636,23 +685,6 @@ const ASYNC_COMPOSITE_STATE_VERSION: u8 = 1;
 const ASYNC_PARALLEL_STATE_VERSION: u8 = 2;
 const ASYNC_RACE_STATE_VERSION: u8 = 1;
 const ASYNC_TIMEOUT_STATE_VERSION: u8 = 1;
-
-fn status_to_state_byte(status: Status) -> u8 {
-    match status {
-        Status::Success => 0,
-        Status::Failure => 1,
-        Status::Running => 2,
-    }
-}
-
-fn status_from_state_byte(value: u8) -> Option<Status> {
-    match value {
-        0 => Some(Status::Success),
-        1 => Some(Status::Failure),
-        2 => Some(Status::Running),
-        _ => None,
-    }
-}
 
 /// A reusable factory for one async task step used by async composites.
 ///
@@ -1564,6 +1596,25 @@ mod tests {
         assert!(token.wait_timeout(std::time::Duration::from_millis(10)));
     }
 
+    #[test]
+    fn wait_timeout_ignores_spurious_notifications() {
+        let token = super::CancellationToken::new();
+        let waker = token.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            waker.inner.wake.notify_all();
+        });
+        let started = std::time::Instant::now();
+        assert!(!token.wait_timeout(std::time::Duration::from_millis(200)));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "spurious wakeup ended the wait early: {:?}",
+            started.elapsed()
+        );
+        handle.join().expect("waker");
+        assert!(!token.is_cancelled());
+    }
+
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1720,6 +1771,89 @@ mod tests {
         }
 
         assert_eq!(status, Status::Success);
+    }
+
+    #[test]
+    fn thread_task_panic_still_notifies_waker() {
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_in_wake = Arc::clone(&woken);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            woken_in_wake.store(true, Ordering::SeqCst);
+        });
+        let mut task =
+            ThreadTask::spawn_with_wake(|_| panic!("intentional task panic"), Some(wake));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = task.poll();
+            if status != Status::Running {
+                assert_eq!(status, Status::Failure);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "panicking task did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            woken.load(Ordering::SeqCst),
+            "panicking ThreadTask must notify its waker"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_task_panic_still_notifies_waker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let woken = Arc::new(AtomicBool::new(false));
+            let woken_in_wake = Arc::clone(&woken);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                woken_in_wake.store(true, Ordering::SeqCst);
+            });
+            let mut task =
+                TokioTask::spawn_with_wake(async { panic!("intentional panic") }, Some(wake));
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+                if woken.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            assert!(
+                woken.load(Ordering::SeqCst),
+                "panicking TokioTask must notify its waker"
+            );
+            assert_eq!(task.poll(), Status::Failure);
+        });
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_task_abort_still_notifies_waker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let woken = Arc::new(AtomicBool::new(false));
+            let woken_in_wake = Arc::clone(&woken);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                woken_in_wake.store(true, Ordering::SeqCst);
+            });
+            let mut task = TokioTask::spawn_with_wake(std::future::pending::<Status>(), Some(wake));
+            task.cancel();
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+                if woken.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            assert!(
+                woken.load(Ordering::SeqCst),
+                "aborted TokioTask must notify its waker"
+            );
+        });
     }
 
     #[cfg(feature = "tokio")]

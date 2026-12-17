@@ -1,14 +1,13 @@
 //! Mermaid and DOT graphs for configuration files and includes.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use playact::config::MAX_INCLUDE_DEPTH;
 use serde_json::{Map, Value};
 
 use crate::format::Format;
-use crate::lint::{display_path, resolve_base, resolve_include};
+use crate::lint::{display_path, read_limited_string, resolve_base, resolve_include};
 
 /// Output graph language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +42,7 @@ pub(crate) fn render_with_files(
     format: GraphFormat,
 ) -> Result<RenderedGraph, String> {
     let input_format = Format::from_path(input)?;
-    let text = fs::read_to_string(input)
+    let text = read_limited_string(input)
         .map_err(|error| format!("read `{}`: {error}", display_path(input)))?;
     let document = input_format
         .parse_document(&text)
@@ -178,7 +177,7 @@ impl<'a> GraphBuilder<'a> {
             );
             return Ok(());
         }
-        let text = match fs::read_to_string(&target) {
+        let text = match read_limited_string(&target) {
             Ok(text) => text,
             Err(error) => {
                 self.add_error_edge(
@@ -386,6 +385,15 @@ impl FileBuilder<'_> {
         if let Some(otherwise) = object.get("else") {
             self.add_node(otherwise, Some(&id));
         }
+        if let Some(default) = object.get("default") {
+            self.add_node(default, Some(&id));
+        }
+        if let Some(main) = object.get("main") {
+            self.add_node(main, Some(&id));
+        }
+        if let Some(background) = object.get("background") {
+            self.add_node(background, Some(&id));
+        }
         if let Some(children) = object.get("children").and_then(Value::as_array) {
             for child in children {
                 self.add_node(child, Some(&id));
@@ -486,7 +494,7 @@ fn graph_path(path: &Path) -> String {
 }
 
 fn escape_mermaid(text: &str) -> String {
-    sanitize_controls(
+    crate::sanitize_output(
         &text
             .replace('&', "&amp;")
             .replace('"', "&quot;")
@@ -498,20 +506,12 @@ fn escape_mermaid(text: &str) -> String {
 }
 
 fn escape_dot(text: &str) -> String {
-    sanitize_controls(
+    crate::sanitize_output(
         &text
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace(['\r', '\n'], " "),
     )
-}
-
-/// Replaces control characters so a graph written to a terminal cannot carry
-/// escape sequences.
-fn sanitize_controls(text: &str) -> String {
-    text.chars()
-        .map(|ch| if ch.is_control() { '\u{FFFD}' } else { ch })
-        .collect()
 }
 
 #[cfg(test)]

@@ -199,8 +199,9 @@ assert_eq!(board.get(&TARGET), Some(&42));
 |---|---|
 | `set(&Key<T>, value) -> Option<T>` | 插入/替换，返回旧值 |
 | `get(&Key<T>) -> Option<&T>` | 读取 |
-| `get_mut(&Key<T>) -> Option<&mut T>` | 原地修改 |
-| `get_or_insert_with(&Key<T>, f) -> &mut T` | 懒初始化 |
+| `modify(&Key<T>, f) -> Option<R>` | 原地修改并推进 version、通知监听者 |
+| `get_mut(&Key<T>) -> Option<&mut T>` | 借用原地修改；不推进 version、不通知 |
+| `get_or_insert_with(&Key<T>, f) -> &mut T` | 懒初始化；返回后的原地修改不被追踪 |
 | `contains(&Key<T>) -> bool` | 是否存在 |
 | `remove(&Key<T>) -> Option<T>` | 取出 |
 | `clear_key(&Key<T>)` | 删除单个 key |

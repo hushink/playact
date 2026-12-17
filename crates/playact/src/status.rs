@@ -71,6 +71,23 @@ impl fmt::Display for Status {
     }
 }
 
+pub(crate) fn status_to_state_byte(status: Status) -> u8 {
+    match status {
+        Status::Success => 0,
+        Status::Failure => 1,
+        Status::Running => 2,
+    }
+}
+
+pub(crate) fn status_from_state_byte(value: u8) -> Option<Status> {
+    match value {
+        0 => Some(Status::Success),
+        1 => Some(Status::Failure),
+        2 => Some(Status::Running),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

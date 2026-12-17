@@ -1151,18 +1151,8 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
         else {
             return false;
         };
-        if current.is_some_and(|index| index >= self.children.len())
-            || position > order.len()
-            || (current.is_some() && order.is_empty())
-        {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
         self.rng = rng;
         self.order = order;
@@ -1188,19 +1178,8 @@ impl<W> Node<W> for WeightedRandomSelector<W> {
             return false;
         };
 
-        if current.is_some_and(|index| index >= self.children.len())
-            || position > order.len()
-            || (current.is_some() && order.is_empty())
-        {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
 
         if !load_children(&mut self.children, &children) {
@@ -1391,10 +1370,7 @@ impl<W> Node<W> for RandomSequence<W> {
         else {
             return false;
         };
-        if order.len() > self.children.len()
-            || position > order.len()
-            || current.is_some_and(|index| index >= self.children.len())
-        {
+        if !valid_random_state(&order, position, current, self.children.len()) {
             return false;
         }
         let mut seen = alloc::vec![false; self.children.len()];
@@ -1427,10 +1403,7 @@ impl<W> Node<W> for RandomSequence<W> {
         else {
             return false;
         };
-        if order.len() > self.children.len()
-            || position > order.len()
-            || current.is_some_and(|index| index >= self.children.len())
-        {
+        if !valid_random_state(&order, position, current, self.children.len()) {
             return false;
         }
         let mut seen = alloc::vec![false; self.children.len()];
@@ -1448,6 +1421,53 @@ impl<W> Node<W> for RandomSequence<W> {
         self.position = position;
         self.current = current;
         true
+    }
+}
+
+fn valid_random_state(
+    order: &[usize],
+    position: usize,
+    current: Option<usize>,
+    child_count: usize,
+) -> bool {
+    if position > order.len() {
+        return false;
+    }
+    if let Some(index) = current
+        && (index >= child_count || position == 0 || order.get(position - 1) != Some(&index))
+    {
+        return false;
+    }
+    if order.is_empty() {
+        position == 0 && current.is_none()
+    } else {
+        order.len() == child_count
+    }
+}
+
+fn valid_weighted_random_state(
+    order: &[usize],
+    position: usize,
+    current: Option<usize>,
+    weights: &[u32],
+) -> bool {
+    if order.is_empty() {
+        return position == 0 && current.is_none();
+    }
+    let positive = weights.iter().filter(|&&weight| weight > 0).count();
+    if order.len() != positive || position == 0 || position > order.len() {
+        return false;
+    }
+    let mut seen = alloc::vec![false; weights.len()];
+    for &index in order {
+        if index >= weights.len() || weights[index] == 0 || seen[index] {
+            return false;
+        }
+        seen[index] = true;
+    }
+    match current {
+        Some(index) => order[position - 1] == index,
+        None => false,
     }
 }
 
@@ -1668,18 +1688,8 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
         else {
             return false;
         };
-        if order.len() > self.children.len()
-            || position > order.len()
-            || current.is_some_and(|index| index >= self.children.len())
-        {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
         self.rng = rng;
         self.order = order;
@@ -1704,18 +1714,8 @@ impl<W> Node<W> for WeightedRandomSequence<W> {
         else {
             return false;
         };
-        if order.len() > self.children.len()
-            || position > order.len()
-            || current.is_some_and(|index| index >= self.children.len())
-        {
+        if !valid_weighted_random_state(&order, position, current, &self.weights) {
             return false;
-        }
-        let mut seen = alloc::vec![false; self.children.len()];
-        for &index in &order {
-            if index >= seen.len() || seen[index] {
-                return false;
-            }
-            seen[index] = true;
         }
         if !load_children(&mut self.children, &children) {
             return false;
@@ -2996,19 +2996,11 @@ impl<W> Node<W> for MemParallel<W> {
         else {
             return false;
         };
-        if states.len() != self.children.len() || !load_children(&mut self.children, &children) {
+        let Some(converted) = decode_mem_parallel_states(&states, self.children.len()) else {
             return false;
-        }
-
-        let mut converted = Vec::with_capacity(states.len());
-        for value in states {
-            converted.push(match value {
-                0 => MemChildState::Pending,
-                1 => MemChildState::Running,
-                2 => MemChildState::Success,
-                3 => MemChildState::Failure,
-                _ => return false,
-            });
+        };
+        if !load_children(&mut self.children, &children) {
+            return false;
         }
         self.states = converted;
         true

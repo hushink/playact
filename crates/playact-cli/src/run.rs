@@ -2,7 +2,6 @@
 
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
 use std::path::PathBuf;
 
 use playact::config::{FsIncludeResolver, NodeRegistry};
@@ -10,8 +9,10 @@ use playact::{BehaviorTree, Status, Time};
 use serde::Serialize;
 
 use crate::format::Format;
-use crate::lint::{display_path, resolve_base};
+use crate::lint::{display_path, read_limited_string, resolve_base};
 use crate::{Outcome, next_path};
+
+const MAX_RUN_STEPS: u64 = 1_000_000;
 
 pub(crate) const RUN_USAGE: &str = "\
 usage: playact run [--include-base PATH] [--steps N] [--dt-ms MS] [--start-ms MS] [--json] CONFIG
@@ -96,9 +97,12 @@ pub(crate) fn run_command(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn E
     if paths.len() != 1 {
         return Err(String::from("run requires one CONFIG path").into());
     }
+    if steps > MAX_RUN_STEPS {
+        return Err(format!("--steps must be at most {MAX_RUN_STEPS}").into());
+    }
     let path = &paths[0];
     let format = Format::from_path(path)?;
-    let text = fs::read_to_string(path)
+    let text = read_limited_string(path)
         .map_err(|error| format!("read `{}`: {error}", display_path(path)))?;
     let spec = format.parse_spec(&text)?;
     let base = resolve_base(path, include_base.as_deref())?;
@@ -111,11 +115,20 @@ pub(crate) fn run_command(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn E
     for step in 0..steps {
         let time_ms = start_ms.saturating_add(step.saturating_mul(dt_ms));
         let status = tree.tick(&mut world, Time::from_millis(time_ms, dt_ms));
-        ticks.push(TickReport {
-            step: step as usize,
-            time_ms,
-            status: status_name(status),
-        });
+        if json {
+            ticks.push(TickReport {
+                step: step as usize,
+                time_ms,
+                status: status_name(status),
+            });
+        } else {
+            println!(
+                "step {} t={}ms {}",
+                step as usize,
+                time_ms,
+                status_name(status)
+            );
+        }
     }
 
     if json {
@@ -124,10 +137,6 @@ pub(crate) fn run_command(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn E
             ticks,
         };
         println!("{}", serde_json::to_string(&report)?);
-    } else {
-        for tick in &ticks {
-            println!("step {} t={}ms {}", tick.step, tick.time_ms, tick.status);
-        }
     }
     Ok(Outcome::Success)
 }

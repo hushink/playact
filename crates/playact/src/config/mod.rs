@@ -26,7 +26,7 @@ pub mod registry;
 mod yaml;
 
 pub use error::{ConfigBuildError, ConfigBuildErrorKind, ConfigError, RegistryError};
-pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver};
+pub use include::{DEFAULT_INCLUDE_FILE_BYTES, FsIncludeResolver, IncludeResolver, WatchedFile};
 pub use migrate::{ConfigFormat, ConfigMigrator};
 #[cfg(feature = "schema")]
 pub use registry::NodeCategory;
@@ -1267,13 +1267,21 @@ impl TreeSpec {
     /// Parses from a JSON string; errors carry a `serde_path_to_error` path.
     pub fn from_json_str(input: &str) -> Result<Self, ConfigError> {
         let mut deserializer = serde_json::Deserializer::from_str(input);
-        parse_with_path(&mut deserializer)
+        let spec = parse_with_path(&mut deserializer)?;
+        deserializer
+            .end()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(spec)
     }
 
     /// Parses from JSON bytes.
     pub fn from_json_slice(input: &[u8]) -> Result<Self, ConfigError> {
         let mut deserializer = serde_json::Deserializer::from_slice(input);
-        parse_with_path(&mut deserializer)
+        let spec = parse_with_path(&mut deserializer)?;
+        deserializer
+            .end()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        Ok(spec)
     }
 
     /// Parses from a TOML string.
@@ -1341,6 +1349,16 @@ impl TreeSpec {
                 limits,
                 &mut nodes,
             )?;
+        }
+        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
+            return Err(ConfigError::with_path(
+                "service_timings",
+                format!(
+                    "service_timings length {} does not match services length {}",
+                    self.service_timings.len(),
+                    self.services.len()
+                ),
+            ));
         }
         Ok(())
     }

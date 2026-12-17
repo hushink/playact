@@ -106,17 +106,6 @@ impl TreeSpec {
             .at(path)
         })?;
 
-        if !self.service_timings.is_empty() && self.service_timings.len() != self.services.len() {
-            return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
-                message: format!(
-                    "service_timings length {} does not match services length {}",
-                    self.service_timings.len(),
-                    self.services.len()
-                ),
-            })
-            .at("service_timings"));
-        }
-
         let ctx = BuildCtx {
             registry,
             resolver,
@@ -135,23 +124,16 @@ impl TreeSpec {
 
         for (index, service) in self.services.iter().enumerate() {
             let node = build_node(service, &ctx, &format!("services[{index}]"))?;
-            match self
-                .service_timings
-                .get(index)
-                .and_then(|timing| timing.interval_ms)
-            {
-                Some(interval_ms) => {
-                    let delay_ms = self
-                        .service_timings
-                        .get(index)
-                        .map_or(0, |timing| timing.initial_delay_ms);
+            let timing = self.service_timings.get(index);
+            match timing {
+                Some(timing) if timing.interval_ms.is_some() || timing.initial_delay_ms > 0 => {
                     tree.add_service_scheduled(
                         node,
-                        Duration::from_millis(interval_ms),
-                        Duration::from_millis(delay_ms),
+                        Duration::from_millis(timing.interval_ms.unwrap_or(0)),
+                        Duration::from_millis(timing.initial_delay_ms),
                     );
                 }
-                None => tree.add_service(node),
+                _ => tree.add_service(node),
             }
         }
 
@@ -687,6 +669,7 @@ fn build_node<W: 'static>(
             params,
             child,
         } => {
+            ctx.charge_node(&format!("{path}.action"))?;
             let action_node = ctx
                 .registry
                 .build_action(action, params, Vec::new())
@@ -701,6 +684,7 @@ fn build_node<W: 'static>(
             params,
             child,
         } => {
+            ctx.charge_node(&format!("{path}.action"))?;
             let action_node = ctx
                 .registry
                 .build_action(action, params, Vec::new())

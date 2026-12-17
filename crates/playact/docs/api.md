@@ -213,8 +213,9 @@ assert_eq!(board.get(&TARGET), Some(&42));
 |---|---|
 | `set(&Key<T>, value) -> Option<T>` | insert/replace, returning the old value |
 | `get(&Key<T>) -> Option<&T>` | read |
-| `get_mut(&Key<T>) -> Option<&mut T>` | mutate in place |
-| `get_or_insert_with(&Key<T>, f) -> &mut T` | lazily initialize |
+| `modify(&Key<T>, f) -> Option<R>` | mutate in place; bumps version and notifies listeners |
+| `get_mut(&Key<T>) -> Option<&mut T>` | borrow in place; does not bump version or notify |
+| `get_or_insert_with(&Key<T>, f) -> &mut T` | lazily initialize; later in-place edits are untracked |
 | `contains(&Key<T>) -> bool` | presence check |
 | `remove(&Key<T>) -> Option<T>` | take the value |
 | `clear_key(&Key<T>)` | drop one key |

@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::event::{BroadcastEventKey, EventKey, EventSubscription};
 use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
-use crate::status::Status;
+use crate::status::{Status, status_from_state_byte, status_to_state_byte};
 use crate::time::Time;
 use crate::trace::{AbortReason, ENTRY_HOOK_PATH_INDEX, EXIT_HOOK_PATH_INDEX};
 
@@ -380,34 +380,47 @@ impl<W> Node<W> for Repeat<W> {
     }
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&self.done))
+        Some(state::encode(&(self.done, self.child_running)))
     }
 
     fn load_own_state(&mut self, bytes: &[u8]) -> bool {
-        let Some(done) = state::decode::<usize>(bytes) else {
+        let (done, child_running) = if let Some(parsed) = state::decode::<(usize, bool)>(bytes) {
+            parsed
+        } else if let Some(done) = state::decode::<usize>(bytes) {
+            (done, false)
+        } else {
             return false;
         };
         if done > self.times.get() {
             return false;
         }
         self.done = done;
-        self.child_running = false;
+        self.child_running = child_running;
         true
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
-        Some(state::encode(&(self.done, self.child.save_state())))
+        Some(state::encode(&(
+            self.done,
+            self.child_running,
+            self.child.save_state(),
+        )))
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((done, child)) = state::decode::<(usize, Option<Vec<u8>>)>(bytes) else {
-            return false;
-        };
+        let (done, child_running, child) =
+            if let Some(parsed) = state::decode::<(usize, bool, Option<Vec<u8>>)>(bytes) {
+                parsed
+            } else if let Some((done, child)) = state::decode::<(usize, Option<Vec<u8>>)>(bytes) {
+                (done, false, child)
+            } else {
+                return false;
+            };
         if done > self.times.get() || !load_child_state(&mut self.child, child) {
             return false;
         }
         self.done = done;
-        self.child_running = false;
+        self.child_running = child_running;
         true
     }
 }
@@ -2113,6 +2126,24 @@ impl<W, T: Send + Sync + 'static> Node<W> for OnEvent<W, T> {
         self.child_running = child_running;
         true
     }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
+        self.child_running = child_running;
+        true
+    }
 }
 
 /// Aborts a running child when a broadcast event arrives on a subscription.
@@ -2221,6 +2252,25 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnBroadcastEvent<W, T> {
         let Some(child_running) = state::decode::<bool>(bytes) else {
             return false;
         };
+        self.child_running = child_running;
+        self.subscription = None;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
         self.child_running = child_running;
         self.subscription = None;
         true
@@ -2336,6 +2386,25 @@ impl<W, T: Clone + Send + Sync + 'static> Node<W> for OnAnyBroadcastEvent<W, T> 
         let Some(child_running) = state::decode::<bool>(bytes) else {
             return false;
         };
+        self.child_running = child_running;
+        self.subscriptions = None;
+        true
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        Some(state::encode(&(
+            self.child_running,
+            self.child.save_state(),
+        )))
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
+        let Some((child_running, child)) = state::decode::<(bool, Option<Vec<u8>>)>(bytes) else {
+            return false;
+        };
+        if !load_child_state(&mut self.child, child) {
+            return false;
+        }
         self.child_running = child_running;
         self.subscriptions = None;
         true
@@ -2535,13 +2604,38 @@ impl<W> RetryBackoff<W> {
     }
 
     fn delay_for_attempts(&self, attempts: usize) -> Duration {
+        if self.initial_delay.is_zero() || self.max_delay.is_zero() {
+            return Duration::ZERO;
+        }
         let mut delay = self.initial_delay;
         let mut count = 1;
         while count < attempts && delay < self.max_delay {
-            delay = delay.saturating_mul(2).min(self.max_delay);
+            let next = delay.saturating_mul(2).min(self.max_delay);
+            if next == delay {
+                break;
+            }
+            delay = next;
             count += 1;
         }
         delay.min(self.max_delay)
+    }
+
+    fn valid_restored_state(
+        &self,
+        attempts: usize,
+        next_ready: Option<Duration>,
+        child_running: bool,
+    ) -> bool {
+        if attempts > self.max_attempts.get() {
+            return false;
+        }
+        match (attempts, child_running, next_ready) {
+            (0, _, Some(_)) => false,
+            (0, _, None) => true,
+            (_, false, None) => false,
+            (_, true, Some(_)) => false,
+            _ => true,
+        }
     }
 }
 
@@ -2660,7 +2754,7 @@ impl<W> Node<W> for RetryBackoff<W> {
         else {
             return false;
         };
-        if attempts > self.max_attempts.get() {
+        if !self.valid_restored_state(attempts, next_ready, child_running) {
             return false;
         }
         self.attempts = attempts;
@@ -2684,30 +2778,16 @@ impl<W> Node<W> for RetryBackoff<W> {
         else {
             return false;
         };
-        if attempts > self.max_attempts.get() || !load_child_state(&mut self.child, child) {
+        if !self.valid_restored_state(attempts, next_ready, child_running) {
+            return false;
+        }
+        if !load_child_state(&mut self.child, child) {
             return false;
         }
         self.attempts = attempts;
         self.next_ready = next_ready;
         self.child_running = child_running;
         true
-    }
-}
-
-fn status_to_state(status: Status) -> u8 {
-    match status {
-        Status::Success => 0,
-        Status::Failure => 1,
-        Status::Running => 2,
-    }
-}
-
-fn status_from_state(value: u8) -> Option<Status> {
-    match value {
-        0 => Some(Status::Success),
-        1 => Some(Status::Failure),
-        2 => Some(Status::Running),
-        _ => None,
     }
 }
 
@@ -2796,7 +2876,7 @@ impl<W> Node<W> for RunOnce<W> {
 
     fn save_own_state(&self) -> Option<Vec<u8>> {
         Some(state::encode(&(
-            self.cached.map(status_to_state),
+            self.cached.map(status_to_state_byte),
             self.child_running,
         )))
     }
@@ -2805,22 +2885,20 @@ impl<W> Node<W> for RunOnce<W> {
         let Some((cached, child_running)) = state::decode::<(Option<u8>, bool)>(bytes) else {
             return false;
         };
-        let Some(cached) = cached.and_then(status_from_state) else {
-            if cached.is_some() {
-                return false;
-            }
-            self.cached = None;
-            self.child_running = child_running;
-            return true;
+        let Some(cached) = parse_run_once_cache(cached) else {
+            return false;
         };
-        self.cached = Some(cached);
+        if cached.is_some() && child_running {
+            return false;
+        }
+        self.cached = cached;
         self.child_running = child_running;
         true
     }
 
     fn save_state(&self) -> Option<Vec<u8>> {
         Some(state::encode(&(
-            self.cached.map(status_to_state),
+            self.cached.map(status_to_state_byte),
             self.child_running,
             self.child.save_state(),
         )))
@@ -2832,18 +2910,30 @@ impl<W> Node<W> for RunOnce<W> {
         else {
             return false;
         };
+        let Some(cached) = parse_run_once_cache(cached) else {
+            return false;
+        };
+        if cached.is_some() && child_running {
+            return false;
+        }
         if !load_child_state(&mut self.child, child) {
             return false;
         }
-        self.cached = match cached {
-            Some(value) => match status_from_state(value) {
-                Some(status) => Some(status),
-                None => return false,
-            },
-            None => None,
-        };
+        self.cached = cached;
         self.child_running = child_running;
         true
+    }
+}
+
+fn parse_run_once_cache(cached: Option<u8>) -> Option<Option<Status>> {
+    match cached {
+        None => Some(None),
+        Some(value) => match status_from_state_byte(value) {
+            Some(status) if matches!(status, Status::Success | Status::Failure) => {
+                Some(Some(status))
+            }
+            _ => None,
+        },
     }
 }
 
@@ -2879,17 +2969,35 @@ impl<W> ActionHook<W> {
         }
     }
 
-    fn save_own_state(&self) -> Option<Vec<u8>> {
-        match self {
-            Self::Closure(_) => None,
-            Self::Node(node) => node.save_own_state(),
+    fn normalize_time(&mut self, now: Time) {
+        if let Self::Node(node) = self {
+            crate::tree::normalize_time_tree(node, now);
         }
     }
 
-    fn load_own_state(&mut self, bytes: &[u8]) -> bool {
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        if let Self::Node(node) = self {
+            crate::tree::abort_terminal_children(node, ctx);
+        }
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        if let Self::Node(node) = self {
+            node.reseed(seed);
+        }
+    }
+
+    fn save_state(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Closure(_) => None,
+            Self::Node(node) => node.save_state(),
+        }
+    }
+
+    fn load_state(&mut self, bytes: &[u8]) -> bool {
         match self {
             Self::Closure(_) => bytes.is_empty(),
-            Self::Node(node) => node.load_own_state(bytes),
+            Self::Node(node) => node.load_state(bytes),
         }
     }
 }
@@ -3002,6 +3110,22 @@ impl<W> Node<W> for EntryAction<W> {
         self.child.reset();
     }
 
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        self.entry.abort_terminal(ctx);
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        self.entry.normalize_time(now);
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        self.child.reseed(crate::random::derive_seed(seed, 0));
+        self.entry.reseed(crate::random::derive_seed(
+            seed,
+            ENTRY_HOOK_PATH_INDEX as u64,
+        ));
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -3023,7 +3147,7 @@ impl<W> Node<W> for EntryAction<W> {
             self.active,
             self.entry_done,
             self.child_running,
-            self.entry.save_own_state(),
+            self.entry.save_state(),
         )))
     }
 
@@ -3037,7 +3161,7 @@ impl<W> Node<W> for EntryAction<W> {
             return false;
         }
         if let Some(entry_state) = entry_state
-            && !self.entry.load_own_state(&entry_state)
+            && !self.entry.load_state(&entry_state)
         {
             return false;
         }
@@ -3052,7 +3176,7 @@ impl<W> Node<W> for EntryAction<W> {
             self.active,
             self.entry_done,
             self.child_running,
-            self.entry.save_own_state(),
+            self.entry.save_state(),
             self.child.save_state(),
         )))
     }
@@ -3067,7 +3191,7 @@ impl<W> Node<W> for EntryAction<W> {
             return false;
         }
         if let Some(entry_state) = entry_state
-            && !self.entry.load_own_state(&entry_state)
+            && !self.entry.load_state(&entry_state)
         {
             return false;
         }
@@ -3169,6 +3293,22 @@ impl<W> Node<W> for ExitAction<W> {
         self.child.reset();
     }
 
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        self.exit.abort_terminal(ctx);
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        self.exit.normalize_time(now);
+    }
+
+    fn reseed(&mut self, seed: u64) {
+        self.child.reseed(crate::random::derive_seed(seed, 0));
+        self.exit.reseed(crate::random::derive_seed(
+            seed,
+            EXIT_HOOK_PATH_INDEX as u64,
+        ));
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -3189,7 +3329,7 @@ impl<W> Node<W> for ExitAction<W> {
         Some(state::encode(&(
             self.active,
             self.child_running,
-            self.exit.save_own_state(),
+            self.exit.save_state(),
         )))
     }
 
@@ -3203,7 +3343,7 @@ impl<W> Node<W> for ExitAction<W> {
             return false;
         }
         if let Some(exit_state) = exit_state
-            && !self.exit.load_own_state(&exit_state)
+            && !self.exit.load_state(&exit_state)
         {
             return false;
         }
@@ -3216,7 +3356,7 @@ impl<W> Node<W> for ExitAction<W> {
         Some(state::encode(&(
             self.active,
             self.child_running,
-            self.exit.save_own_state(),
+            self.exit.save_state(),
             self.child.save_state(),
         )))
     }
@@ -3231,7 +3371,7 @@ impl<W> Node<W> for ExitAction<W> {
             return false;
         }
         if let Some(exit_state) = exit_state
-            && !self.exit.load_own_state(&exit_state)
+            && !self.exit.load_state(&exit_state)
         {
             return false;
         }

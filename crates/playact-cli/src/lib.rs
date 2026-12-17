@@ -213,7 +213,7 @@ pub fn main_entry() -> ExitCode {
         Ok(Outcome::Success) => ExitCode::SUCCESS,
         Ok(Outcome::Invalid) => ExitCode::FAILURE,
         Err(error) => {
-            eprintln!("playact: {error}");
+            eprintln!("playact: {}", sanitize_output(&error.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -437,15 +437,15 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         println!(
             "converted {} file(s) from {} to {} (root {})",
             outcome.files,
-            lint::display_path(input),
-            lint::display_path(output),
-            lint::display_path(&outcome.root),
+            sanitize_output(&lint::display_path(input)),
+            sanitize_output(&lint::display_path(output)),
+            sanitize_output(&lint::display_path(&outcome.root)),
         );
         return Ok(Outcome::Success);
     }
 
     let output_format = format::Format::from_path(output)?;
-    let text = fs::read_to_string(input)?;
+    let text = lint::read_limited_string(input)?;
     let spec = input_format.parse_spec(&text)?;
     let output_bytes = output_format.serialize_spec(&spec)?;
     let mut protected: Vec<&Path> = vec![input.as_path()];
@@ -455,7 +455,11 @@ fn run_convert(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     }
     ensure_output_not_protected(output, &protected)?;
     write_output(Some(&paths[1]), &output_bytes)?;
-    println!("converted {} -> {}", paths[0].display(), paths[1].display());
+    println!(
+        "converted {} -> {}",
+        sanitize_output(&paths[0].display().to_string()),
+        sanitize_output(&paths[1].display().to_string())
+    );
     Ok(Outcome::Success)
 }
 
@@ -511,8 +515,8 @@ fn run_bundle(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     println!(
         "bundled {} file(s) into {} (root: {})",
         outcome.files,
-        output.display(),
-        outcome.root.display()
+        sanitize_output(&output.display().to_string()),
+        sanitize_output(&outcome.root.display().to_string())
     );
     Ok(Outcome::Success)
 }
@@ -634,6 +638,9 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     let mut failed = false;
 
     for path in &files {
+        if let Err(error) = reject_symlink_components(path, &path.display().to_string()) {
+            return Err(error.into());
+        }
         add_target(&mut targets, path);
         let report = lint::lint_file(&schema, path, include_base.as_deref());
         if !report.valid {
@@ -656,7 +663,10 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             Ok(Some(item)) => pending.push(item),
             Ok(None) => {}
             Err(error) => {
-                eprintln!("playact: {}: {error}", path.display());
+                eprintln!(
+                    "playact: {}",
+                    sanitize_output(&format!("{}: {error}", path.display()))
+                );
                 failed = true;
             }
         }
@@ -667,7 +677,7 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
 
     if check {
         for item in &pending {
-            eprintln!("would reformat {}", item.display);
+            eprintln!("would reformat {}", sanitize_output(&item.display));
         }
         if !pending.is_empty() {
             eprintln!("{} file(s) would be reformatted", pending.len());
@@ -681,7 +691,7 @@ fn run_fmt(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
 
     apply_writes(&pending)?;
     for item in &pending {
-        println!("formatted {}", item.display);
+        println!("formatted {}", sanitize_output(&item.display));
     }
     if pending.len() > 1 {
         println!("formatted {} file(s)", pending.len());
@@ -702,8 +712,8 @@ fn add_target(targets: &mut BTreeMap<PathBuf, PathBuf>, path: &Path) {
 }
 
 fn pending_write(path: &Path, schema: &serde_json::Value) -> Result<Option<PendingWrite>, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("read `{}`: {error}", path.display()))?;
+    let text = lint::read_limited_string(path)
+        .map_err(|error| format!("read `{}`: {error}", path.display()))?;
     let format = format::Format::from_path(path)?;
     let document = format.parse_document(&text)?;
     let spec = format
@@ -752,12 +762,56 @@ pub(crate) fn apply_writes(pending: &[PendingWrite]) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects a write path if any existing component is a symbolic link.
+pub(crate) fn reject_symlink_components(path: &Path, display: &str) -> Result<(), String> {
+    use std::path::Component;
+
+    let mut current = PathBuf::new();
+    // A symlink directly at the filesystem root (for example macOS `/var` and
+    // `/tmp`) is a system-managed alias rather than a user-controlled path
+    // component. Only trusted/admin users can create those entries.
+    let mut at_root = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                at_root = true;
+            }
+            Component::RootDir => {
+                current.push(Component::RootDir.as_os_str());
+                at_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                current.push(component.as_os_str());
+                let is_root_entry = at_root && matches!(component, Component::Normal(_));
+                at_root = false;
+                if is_root_entry {
+                    continue;
+                }
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        return Err(format!(
+                            "write `{display}`: refusing to write through a symbolic link"
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes through a temporary file and an atomic rename for regular files.
 ///
-/// Symbolic links are rejected: following one would let a file in an untrusted
-/// checkout redirect the write outside the intended output path. Special files
-/// (for example `/dev/stdout`) are written directly.
+/// Symbolic links (including symlinked parent directories) are rejected:
+/// following one would let a file in an untrusted checkout redirect the write
+/// outside the intended output path. Special files (for example `/dev/stdout`)
+/// are written directly.
 fn write_replacing(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink_components(path, display)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
         let file_type = metadata.file_type();
         if file_type.is_symlink() {
@@ -1006,10 +1060,13 @@ fn print_format_findings(findings: &[FormatFinding]) {
     let mut would_reformat = 0;
     for finding in findings {
         match &finding.error {
-            Some(error) => eprintln!("playact: {}: {error}", finding.file),
+            Some(error) => eprintln!(
+                "playact: {}",
+                sanitize_output(&format!("{}: {error}", finding.file))
+            ),
             None => {
                 would_reformat += 1;
-                eprintln!("would reformat {}", finding.file);
+                eprintln!("would reformat {}", sanitize_output(&finding.file));
             }
         }
     }
@@ -1177,7 +1234,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             let files = write_schema_directory(directory)?;
             println!(
                 "wrote {files} schema files to {}",
-                lint::display_path(directory)
+                sanitize_output(&lint::display_path(directory))
             );
             return Ok(Outcome::Success);
         }
@@ -1194,7 +1251,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         write_output(Some(&init_manifest), &bytes)?;
         println!(
             "wrote migration manifest {}",
-            lint::display_path(&init_manifest)
+            sanitize_output(&lint::display_path(&init_manifest))
         );
         return Ok(Outcome::Success);
     }
@@ -1272,13 +1329,13 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     if strict_failed {
         eprintln!("strict migration checks failed:");
         for finding in &findings {
-            eprintln!("  {finding}");
+            eprintln!("  {}", sanitize_output(finding));
         }
     }
     if strict_files_failed {
         eprintln!("strict file migration checks failed:");
         for finding in &file_findings {
-            eprintln!("  {finding}");
+            eprintln!("  {}", sanitize_output(finding));
         }
     }
 
@@ -1324,15 +1381,15 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             println!(
                 "staged {} file(s) at {} (root {})",
                 staged.files,
-                lint::display_path(output_dir),
-                lint::display_path(&staged.root)
+                sanitize_output(&lint::display_path(output_dir)),
+                sanitize_output(&lint::display_path(&staged.root))
             );
             if !migrated.is_empty() {
                 println!("migrated {} source file(s)", migrated.len());
             }
         } else if !write_in_place {
             for file in &migrated {
-                eprintln!("would migrate {file}");
+                eprintln!("would migrate {}", sanitize_output(file));
             }
             if migrated.is_empty() {
                 println!(
@@ -1344,7 +1401,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
             }
         } else {
             for file in &migrated {
-                println!("migrated {file}");
+                println!("migrated {}", sanitize_output(file));
             }
             if migrated.is_empty() {
                 println!(
@@ -1363,7 +1420,7 @@ fn run_migrate(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
         }
         if !has_issues && !findings.is_empty() {
             for finding in &findings {
-                eprintln!("warning: migration {finding}");
+                eprintln!("warning: migration {}", sanitize_output(finding));
             }
             eprintln!("{} migration operation(s) had no effect", findings.len());
         }
@@ -1579,7 +1636,7 @@ fn run_diff(arguments: Vec<OsString>) -> Result<Outcome, Box<dyn Error>> {
     if json_output {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        print!("{}", diff::render_human(&result));
+        print!("{}", sanitize_output(&diff::render_human(&result)));
     }
     Ok(if result.is_empty() {
         Outcome::Success
@@ -1677,13 +1734,19 @@ fn watch_loop(
             Ok(next_schema) => match jsonschema::validator_for(&next_schema) {
                 Ok(_) => schema = next_schema,
                 Err(error) => {
-                    eprintln!("playact: invalid schema: {error}");
+                    eprintln!(
+                        "playact: invalid schema: {}",
+                        sanitize_output(&error.to_string())
+                    );
                     stamps = next;
                     continue;
                 }
             },
             Err(error) => {
-                eprintln!("playact: cannot load schema: {error}");
+                eprintln!(
+                    "playact: cannot load schema: {}",
+                    sanitize_output(&error.to_string())
+                );
                 stamps = next;
                 continue;
             }
@@ -1700,6 +1763,7 @@ fn watch_loop(
 fn extend_with_includes(watched: &mut Vec<PathBuf>, reports: &[LintReport]) {
     for report in reports {
         watched.extend(report.included.iter().cloned());
+        watched.extend(report.missing_includes.iter().cloned());
     }
     watched.sort();
     watched.dedup();
@@ -1722,7 +1786,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 fn load_schema(path: Option<&Path>) -> Result<Value, Box<dyn Error>> {
     match path {
         Some(path) => {
-            let text = fs::read_to_string(path)?;
+            let text = lint::read_limited_string(path)?;
             Ok(serde_json::from_str(&text)?)
         }
         None => Ok(TreeSpec::json_schema()),
@@ -1742,10 +1806,14 @@ pub(crate) fn next_path(
 fn write_output(path: Option<&Path>, contents: &[u8]) -> Result<(), Box<dyn Error>> {
     match path {
         Some(path) => {
+            let display = path.display().to_string();
+            if let Err(error) = reject_symlink_components(path, &display) {
+                return Err(error.into());
+            }
             if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            if let Err(error) = write_replacing(path, &path.display().to_string(), contents) {
+            if let Err(error) = write_replacing(path, &display, contents) {
                 return Err(Box::new(std::io::Error::other(error)));
             }
         }
@@ -1911,6 +1979,29 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).expect("remove test directory");
+    }
+
+    #[test]
+    fn watch_includes_missing_include_candidates() {
+        let directory =
+            std::env::temp_dir().join(format!("playact-cli-watch-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create directory");
+        let root = directory.join("root.json");
+        fs::write(
+            &root,
+            r#"{"version":1,"root":{"type":"include","path":"missing.json"}}"#,
+        )
+        .expect("write root");
+        let schema = load_schema(None).expect("schema");
+        let report = crate::lint::lint_file(&schema, &root, None);
+        let mut watched = vec![root.clone()];
+        super::extend_with_includes(&mut watched, &[report]);
+        assert!(
+            watched.iter().any(|path| path.ends_with("missing.json")),
+            "watch list must include missing include candidates: {watched:?}"
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

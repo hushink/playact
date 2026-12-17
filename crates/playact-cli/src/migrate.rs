@@ -15,7 +15,10 @@ use crate::PendingWrite;
 use crate::bundle::relative_include_path;
 use crate::convert::{cleanup_output, prepare_output};
 use crate::format::Format;
-use crate::lint::{self, LintIssue, collect_includes, display_path, resolve_base, resolve_include};
+use crate::lint::{
+    self, LintIssue, collect_includes, display_path, read_limited_bytes, read_limited_string,
+    resolve_base, resolve_include,
+};
 
 const MANIFEST_VERSION: u32 = 1;
 
@@ -759,7 +762,7 @@ impl ManifestLoader {
             path: source.clone(),
             depth,
         });
-        let text = fs::read_to_string(path)
+        let text = read_limited_string(path)
             .map_err(|error| format!("read manifest `{}`: {error}", display_path(path)))?;
         let format = Format::from_path(path)
             .map_err(|error| format!("manifest `{}`: {error}", display_path(path)))?;
@@ -1341,9 +1344,8 @@ impl StageState<'_> {
 fn final_bytes(source: &Path, writes: &BTreeMap<&Path, &PendingWrite>) -> Result<Vec<u8>, String> {
     match writes.get(source) {
         Some(write) => Ok(write.formatted.clone()),
-        None => {
-            fs::read(source).map_err(|error| format!("read `{}`: {error}", display_path(source)))
-        }
+        None => read_limited_bytes(source)
+            .map_err(|error| format!("read `{}`: {error}", display_path(source))),
     }
 }
 
@@ -1466,10 +1468,14 @@ struct RootState<'a> {
 
 impl RootState<'_> {
     fn process_file(&mut self, path: &Path, format: Option<Format>, depth: usize, is_root: bool) {
+        let display = display_path(path);
+        if let Err(message) = crate::reject_symlink_components(path, &display) {
+            self.push_issue(LintIssue::new("io", "", message), &display, is_root);
+            return;
+        }
         let canonical = match path.canonicalize() {
             Ok(canonical) => canonical,
             Err(error) => {
-                let display = display_path(path);
                 self.push_issue(
                     LintIssue::new("io", "", format!("canonicalize: {error}")),
                     &display,
@@ -1478,7 +1484,6 @@ impl RootState<'_> {
                 return;
             }
         };
-        let display = display_path(path);
         self.visited.insert(canonical.clone());
         self.stack.push(canonical.clone());
         self.process_file_inner(&canonical, display, format, depth, is_root);
@@ -1493,8 +1498,23 @@ impl RootState<'_> {
         depth: usize,
         is_root: bool,
     ) {
-        let text = match fs::read_to_string(canonical) {
+        let text = match crate::lint::read_limited_string(canonical) {
             Ok(text) => text,
+            Err(crate::lint::ReadLimitError::TooLarge(bytes)) => {
+                self.push_issue(
+                    LintIssue::new(
+                        "limits",
+                        "",
+                        format!(
+                            "file is {bytes} bytes; limit is {} bytes",
+                            crate::lint::MAX_FILE_BYTES
+                        ),
+                    ),
+                    &display,
+                    is_root,
+                );
+                return;
+            }
             Err(error) => {
                 self.push_issue(
                     LintIssue::new("io", "", error.to_string()),

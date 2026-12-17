@@ -772,7 +772,7 @@ impl<W: 'static> NodeRegistry<W> {
         K: DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.switch_keys, "switch key", &name)?;
+        self.ensure_key_name_available(&self.switch_keys, "switch key", &name)?;
         let factory: SwitchFactory<W> = Box::new(move |display_name, values, children, default| {
             if values.len() != children.len() {
                 return Err(ConfigBuildError::new(ConfigBuildErrorKind::InvalidTree {
@@ -821,7 +821,7 @@ impl<W: 'static> NodeRegistry<W> {
         T: DeserializeOwned + Clone + Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.set_value_keys, "set value key", &name)?;
+        self.ensure_key_name_available(&self.set_value_keys, "set value key", &name)?;
         let factory: SetValueFactory<W> = Box::new(move |display_name, value| {
             let value: T = serde_json::from_value(value.clone()).map_err(|error| {
                 ConfigBuildError::new(ConfigBuildErrorKind::InvalidParams {
@@ -844,7 +844,7 @@ impl<W: 'static> NodeRegistry<W> {
         T: ExprConvert + Send + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.expr_keys, "expression key", &name)?;
+        self.ensure_key_name_available(&self.expr_keys, "expression key", &name)?;
         self.expr_keys.insert(name, Arc::new(key));
         Ok(())
     }
@@ -891,7 +891,41 @@ impl<W: 'static> NodeRegistry<W> {
                 name: alias,
             });
         }
+        if alias == target || self.alias_reaches(target, &alias) {
+            return Err(RegistryError::AliasCycle {
+                alias,
+                target: target.to_string(),
+            });
+        }
         self.aliases.insert(alias, target.to_string());
+        Ok(())
+    }
+
+    fn alias_reaches(&self, start: &str, needle: &str) -> bool {
+        let mut current = start;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(target) = self.aliases.get(current) {
+            if target == needle || !seen.insert(current) {
+                return true;
+            }
+            current = target;
+        }
+        false
+    }
+
+    fn ensure_key_name_available<V>(
+        &self,
+        map: &HashMap<String, V>,
+        category: &'static str,
+        name: &str,
+    ) -> Result<(), RegistryError> {
+        ensure_name_available(map, category, name)?;
+        if self.aliases.contains_key(name) {
+            return Err(RegistryError::Duplicate {
+                category,
+                name: name.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -917,7 +951,7 @@ impl<W: 'static> NodeRegistry<W> {
         T: DeserializeOwned + PartialOrd + Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.compare_keys, "compare key", &name)?;
+        self.ensure_key_name_available(&self.compare_keys, "compare key", &name)?;
         let key_for_factory = key;
         let factory: CompareFactory<W> = Box::new(move |display_name, op, value| {
             let expected: T = serde_json::from_value(value.clone()).map_err(|error| {
@@ -952,7 +986,7 @@ impl<W: 'static> NodeRegistry<W> {
         T: Clone + DeserializeOwned + Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.event_keys, "event key", &name)?;
+        self.ensure_key_name_available(&self.event_keys, "event key", &name)?;
         self.event_keys.insert(
             name,
             Arc::new(EventRegistrationImpl::<W, T> {
@@ -971,7 +1005,7 @@ impl<W: 'static> NodeRegistry<W> {
         C: Clone + DeserializeOwned + Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.command_keys, "command key", &name)?;
+        self.ensure_key_name_available(&self.command_keys, "command key", &name)?;
         self.command_keys.insert(
             name,
             Arc::new(CommandRegistrationImpl::<W, C> {
@@ -991,7 +1025,7 @@ impl<W: 'static> NodeRegistry<W> {
         T: Clone + DeserializeOwned + Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.broadcast_event_keys, "broadcast event key", &name)?;
+        self.ensure_key_name_available(&self.broadcast_event_keys, "broadcast event key", &name)?;
         self.broadcast_event_keys.insert(
             name,
             Arc::new(BroadcastEventRegistrationImpl::<W, T> {
@@ -1010,7 +1044,7 @@ impl<W: 'static> NodeRegistry<W> {
         T: Send + Sync + 'static,
     {
         let name = String::from(key.name());
-        ensure_name_available(&self.watch_keys, "watch key", &name)?;
+        self.ensure_key_name_available(&self.watch_keys, "watch key", &name)?;
         self.watch_keys.insert(
             name,
             Arc::new(WatchRegistrationImpl::<W, T> {
@@ -1028,7 +1062,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// `registry.contract_key(&TARGET)?`.
     pub fn contract_key(&mut self, key: &'static dyn KeySpec) -> Result<(), RegistryError> {
         let name = String::from(key.name());
-        ensure_name_available(&self.contract_keys, "contract key", &name)?;
+        self.ensure_key_name_available(&self.contract_keys, "contract key", &name)?;
         self.contract_keys.insert(name, key);
         Ok(())
     }
@@ -1040,7 +1074,7 @@ impl<W: 'static> NodeRegistry<W> {
     /// static key reference: `registry.scoped_key(&TARGET)?`.
     pub fn scoped_key(&mut self, key: &'static dyn ScopedKeySpec) -> Result<(), RegistryError> {
         let name = String::from(key.name());
-        ensure_name_available(&self.scoped_keys, "scoped key", &name)?;
+        self.ensure_key_name_available(&self.scoped_keys, "scoped key", &name)?;
         self.scoped_keys.insert(name, key);
         Ok(())
     }
@@ -1209,17 +1243,17 @@ impl<W: 'static> NodeRegistry<W> {
         predicates.sort();
         predicates.dedup();
         let scores = sorted_names(&self.scores);
-        let switch_keys = sorted_names(&self.switch_keys);
-        let set_value_keys = sorted_names(&self.set_value_keys);
-        let compare_keys = sorted_names(&self.compare_keys);
-        let expr_keys = sorted_names(&self.expr_keys);
-        let event_keys = sorted_names(&self.event_keys);
-        let command_keys = sorted_names(&self.command_keys);
-        let broadcast_event_keys = sorted_names(&self.broadcast_event_keys);
+        let switch_keys = self.names_with_aliases(&self.switch_keys);
+        let set_value_keys = self.names_with_aliases(&self.set_value_keys);
+        let compare_keys = self.names_with_aliases(&self.compare_keys);
+        let expr_keys = self.names_with_aliases(&self.expr_keys);
+        let event_keys = self.names_with_aliases(&self.event_keys);
+        let command_keys = self.names_with_aliases(&self.command_keys);
+        let broadcast_event_keys = self.names_with_aliases(&self.broadcast_event_keys);
         let async_tasks = sorted_names(&self.async_tasks);
-        let watch_keys = sorted_names(&self.watch_keys);
-        let scoped_keys = sorted_names(&self.scoped_keys);
-        let contract_keys = sorted_names(&self.contract_keys);
+        let watch_keys = self.names_with_aliases(&self.watch_keys);
+        let scoped_keys = self.names_with_aliases(&self.scoped_keys);
+        let contract_keys = self.names_with_aliases(&self.contract_keys);
         let custom = sorted_names(&self.custom);
         let subtrees = sorted_names(&self.subtrees);
 
@@ -1725,18 +1759,31 @@ impl<W: 'static> NodeRegistry<W> {
             NodeCategory::Score => sorted_names(&self.scores),
             NodeCategory::Custom => sorted_names(&self.custom),
             NodeCategory::Subtree => sorted_names(&self.subtrees),
-            NodeCategory::SwitchKey => sorted_names(&self.switch_keys),
-            NodeCategory::SetValueKey => sorted_names(&self.set_value_keys),
-            NodeCategory::CompareKey => sorted_names(&self.compare_keys),
-            NodeCategory::ExprKey => sorted_names(&self.expr_keys),
-            NodeCategory::EventKey => sorted_names(&self.event_keys),
-            NodeCategory::CommandKey => sorted_names(&self.command_keys),
+            NodeCategory::SwitchKey => self.names_with_aliases(&self.switch_keys),
+            NodeCategory::SetValueKey => self.names_with_aliases(&self.set_value_keys),
+            NodeCategory::CompareKey => self.names_with_aliases(&self.compare_keys),
+            NodeCategory::ExprKey => self.names_with_aliases(&self.expr_keys),
+            NodeCategory::EventKey => self.names_with_aliases(&self.event_keys),
+            NodeCategory::CommandKey => self.names_with_aliases(&self.command_keys),
             NodeCategory::AsyncTask => sorted_names(&self.async_tasks),
-            NodeCategory::BroadcastEventKey => sorted_names(&self.broadcast_event_keys),
-            NodeCategory::WatchKey => sorted_names(&self.watch_keys),
-            NodeCategory::ScopedKey => sorted_names(&self.scoped_keys),
-            NodeCategory::ContractKey => sorted_names(&self.contract_keys),
+            NodeCategory::BroadcastEventKey => self.names_with_aliases(&self.broadcast_event_keys),
+            NodeCategory::WatchKey => self.names_with_aliases(&self.watch_keys),
+            NodeCategory::ScopedKey => self.names_with_aliases(&self.scoped_keys),
+            NodeCategory::ContractKey => self.names_with_aliases(&self.contract_keys),
         }
+    }
+
+    #[cfg(feature = "schema")]
+    fn names_with_aliases<V>(&self, map: &HashMap<String, V>) -> Vec<String> {
+        let mut names = sorted_names(map);
+        for alias in self.aliases.keys() {
+            if map.contains_key(&self.resolve_key_name(alias)) {
+                names.push(alias.clone());
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
     }
 
     pub(crate) fn build_action(

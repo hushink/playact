@@ -11,7 +11,9 @@ use crate::context::Context;
 use crate::node::{BoxedNode, Kind, Node};
 use crate::snapshot::state;
 use crate::status::Status;
+use crate::time::Time;
 use crate::trace::AbortReason;
+use crate::tree::{abort_terminal_children, normalize_time_tree};
 
 /// A cloneable subtree factory that produces repeatable instances.
 ///
@@ -316,12 +318,12 @@ where
             return false;
         }
 
-        self.clear_local_state();
-        match key_bytes {
+        let restored = match key_bytes {
             None => {
-                self.active = None;
-                self.running = false;
-                true
+                if running || child_state.is_some() {
+                    return false;
+                }
+                None
             }
             Some(key_bytes) => {
                 let Some(key) = self.decode_key(&key_bytes) else {
@@ -333,11 +335,21 @@ where
                 {
                     return false;
                 }
+                Some((key, child))
+            }
+        };
+        self.clear_local_state();
+        match restored {
+            Some((key, child)) => {
                 self.active = Some((key, child));
                 self.running = running;
-                true
+            }
+            None => {
+                self.active = None;
+                self.running = false;
             }
         }
+        true
     }
 }
 
@@ -381,6 +393,24 @@ where
 
     fn abort(&mut self, ctx: &mut Context<'_, W>) {
         self.drop_active(ctx);
+    }
+
+    fn abort_terminal(&mut self, ctx: &mut Context<'_, W>) {
+        if let Some((_, child)) = &mut self.active {
+            abort_terminal_children(child, ctx);
+        }
+        for (_, child) in &mut self.cache {
+            abort_terminal_children(child, ctx);
+        }
+    }
+
+    fn normalize_time(&mut self, now: Time) {
+        if let Some((_, child)) = &mut self.active {
+            normalize_time_tree(child, now);
+        }
+        for (_, child) in &mut self.cache {
+            normalize_time_tree(child, now);
+        }
     }
 
     fn reset(&mut self) {
